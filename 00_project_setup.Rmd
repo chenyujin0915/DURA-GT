@@ -1,0 +1,127 @@
+---
+title: "DURA-GT | 00 Project setup"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  seed: 20261228
+  install_missing: true
+  update_lock: false
+---
+
+Place both R Markdown files in the project root or its `Rmd/` subdirectory. In RStudio, knit 00 before 01. If the rendering packages are missing, run `install.packages(c("rmarkdown", "knitr"))` in the R console first. Rendering from the command line also requires Pandoc.
+
+The first run creates the RStudio project, shared configuration and dependency lockfile. Later runs preserve the lockfile by default. Set `update_lock: true` only when recording a deliberate change to the software environment.
+
+## 1. Project paths and run settings
+
+```{r setup}
+knitr::opts_chunk$set(error = FALSE, echo = FALSE)
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+
+stopifnot(length(params$seed) == 1L, is.numeric(params$seed),
+          is.finite(params$seed), params$seed >= 0,
+          params$seed <= .Machine$integer.max, params$seed == floor(params$seed))
+
+cfg <- list(
+  seed = as.integer(params$seed),
+  raw = "data/raw",
+  frozen = "data/frozen",
+  updates = "data/registry_updates",
+  logs = "logs",
+  registry_api = "https://clinicaltrials.gov/api/v2/studies/",
+  packages = c("knitr", "rmarkdown", "renv", "digest", "jsonlite")
+)
+set.seed(cfg$seed)
+
+dirs <- c(
+  "Rmd", "R", "config", "docs", cfg$logs, cfg$raw, cfg$frozen, cfg$updates,
+  "data/extraction", "data/interim", "data/processed", "data/analysis",
+  file.path("results", c("descriptive", "models", "simulation", "validation",
+                         "sensitivity", "diagnostics")),
+  file.path("output", c("tables", "figures", "supplement"))
+)
+for (d in dirs) {
+  if (!dir.exists(path(d))) dir.create(path(d), recursive = TRUE)
+}
+bad <- dirs[!dir.exists(path(dirs)) | file.access(path(dirs), 2) != 0]
+if (length(bad)) stop("Unable to create or write to these directories: ", paste(bad, collapse = ", "))
+
+if (!length(list.files(root, pattern = "[.]Rproj$", ignore.case = TRUE))) {
+  writeLines(c("Version: 1.0", "", "RestoreWorkspace: No", "SaveWorkspace: No",
+               "AlwaysSaveHistory: No", "Encoding: UTF-8", "UseSpacesForTab: Yes",
+               "NumSpacesForTab: 2"), path("DURA-GT.Rproj"))
+}
+knitr::kable(data.frame(
+  item = c("Project root", "Raw inputs", "Frozen snapshots", "Run logs"),
+  location = c(basename(root), cfg$raw, cfg$frozen, cfg$logs)
+), col.names = c("Purpose", "Directory"))
+```
+
+## 2. Dependencies and version checks
+
+The setup installs missing packages from CRAN unless `install_missing` is false. It records the packages required for stages 00 and 01 and their dependencies in `renv.lock`. The setup preserves the active R library and startup files.
+
+```{r dependencies}
+missing_packages <- function(x) x[!vapply(x, requireNamespace, logical(1), quietly = TRUE)]
+need <- missing_packages(cfg$packages)
+if (length(need) && isTRUE(params$install_missing)) {
+  install.packages(need, repos = "https://cloud.r-project.org", dependencies = NA)
+}
+need <- missing_packages(cfg$packages)
+if (length(need)) stop("Install or repair these packages: ", paste(need, collapse = ", "))
+
+lock <- path("renv.lock")
+if (!file.exists(lock) || isTRUE(params$update_lock)) {
+  packages <- cfg$packages
+  if (file.exists(lock)) {
+    # Keep dependencies added by later stages when updating the lockfile.
+    packages <- union(packages, names(renv::lockfile_read(lock)$Packages))
+    absent <- setdiff(packages, rownames(installed.packages()))
+    if (length(absent)) stop("Restore locked packages before updating: ", paste(absent, collapse = ", "))
+  }
+  state <- renv::snapshot(project = root, packages = packages, lockfile = NULL,
+                          repos = c(CRAN = "https://cloud.r-project.org"), prompt = FALSE)
+  stopifnot(all(packages %in% names(state$Packages)))
+  renv::lockfile_write(state, file = lock)
+}
+
+locked <- renv::lockfile_read(lock)
+versions <- vapply(locked$Packages, function(p) p$Version, character(1))
+current <- vapply(names(versions), function(p) {
+  tryCatch(packageDescription(p, fields = "Version"), error = function(e) NA_character_)
+}, character(1))
+audit <- data.frame(package = c("R", names(versions)),
+                    locked = c(locked$R$Version, unname(versions)),
+                    installed = c(as.character(getRversion()), unname(current)))
+audit$match <- !is.na(audit$installed) & audit$installed == audit$locked
+write.csv(audit, path(cfg$logs, "00_versions.csv"), row.names = FALSE)
+if (!all(audit$match)) {
+  warning("Installed versions differ from the lockfile. Review logs/00_versions.csv.")
+}
+knitr::kable(audit[audit$package %in% c("R", cfg$packages) | !audit$match, ],
+             row.names = FALSE)
+```
+
+## 3. Save the shared configuration
+
+```{r save-config}
+config_file <- path("config", "project.rds")
+saveRDS(cfg, config_file, version = 3)
+stopifnot(identical(readRDS(config_file), cfg))
+writeLines(capture.output(sessionInfo()), path(cfg$logs, "00_session.txt"))
+knitr::kable(data.frame(
+  item = c("Random seed", "Project directories", "Locked packages", "Version mismatches"),
+  value = c(cfg$seed, length(dirs), length(versions), sum(!audit$match))
+))
+```
+
+Place `all materials.zip` and `additive materials.zip` in `data/raw/`. Leave the archives intact. Stage 01 also accepts extracted folders. Store audit reports and analysis outputs outside the raw data directory.
+
+Stage 01 reads the relative paths and random seed from `config/project.rds`. Later stages should read the same configuration and set the seed in each new session. To restore the environment on another computer, install renv, run `renv::restore(project = ".")` from the project root and check the version log.

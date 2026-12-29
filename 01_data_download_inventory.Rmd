@@ -1,0 +1,368 @@
+---
+title: "DURA-GT | 01 Source inventory and data freeze"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+  require_baseline: true
+  refresh_registry: false
+---
+
+Run 00 first. Place `all materials.zip` and `additive materials.zip` in `data/raw/`. Stage 01 reads ZIP archives and extracted files. Keep only raw study materials in this directory. The inventory lists every source path, while the snapshot stores one copy of each unique file.
+
+The default run is offline. Version `v1` requires all files in the SHA256 reference table at the end of this Rmd. New files receive content-based IDs. Use a new `snapshot_id` when the file set changes. If a later version intentionally replaces or removes baseline files, also set `require_baseline: false`. Previous snapshots stay intact.
+
+## 1. Load project settings
+
+```{r setup}
+knitr::opts_chunk$set(error = FALSE, echo = FALSE)
+input <- knitr::current_input(dir = TRUE)
+if (is.null(input)) {
+  input <- if (file.exists("01_data_download_inventory.Rmd")) {
+    "01_data_download_inventory.Rmd"
+  } else "Rmd/01_data_download_inventory.Rmd"
+}
+input <- normalizePath(input, mustWork = TRUE)
+folder <- dirname(input)
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+config_file <- path("config", "project.rds")
+if (!file.exists(config_file)) stop("Run 00 in this project first.")
+cfg <- readRDS(config_file)
+set.seed(cfg$seed)
+for (p in c("digest", "jsonlite")) {
+  if (!requireNamespace(p, quietly = TRUE)) stop("Run 00 to install ", p)
+}
+version_id <- params$snapshot_id
+stopifnot(is.character(version_id), length(version_id) == 1L,
+          grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", version_id),
+          is.logical(params$require_baseline), !is.na(params$require_baseline),
+          is.logical(params$refresh_registry), !is.na(params$refresh_registry))
+raw_dir <- path(cfg$raw)
+target <- path(cfg$frozen, version_id)
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+csv <- function(x, f) write.csv(x, f, row.names = FALSE, na = "", fileEncoding = "UTF-8")
+read_table <- function(f) {
+  read.csv(f, fileEncoding = "UTF-8-BOM", colClasses = "character",
+           check.names = FALSE, na.strings = NULL, fill = FALSE)
+}
+knitr::kable(data.frame(Snapshot = version_id, Input = cfg$raw, Refresh = params$refresh_registry))
+```
+
+## 2. Inventory source files and ZIP members
+
+The scan skips system metadata and preserves original member paths. Each archive and each extracted file receives a separate SHA256 checksum. Nested ZIP archives and unreadable inputs stop the scan.
+
+```{r inventory}
+is_material <- function(x) {
+  !grepl("(^|/)(__MACOSX/|[.]|Thumbs[.]db$|desktop[.]ini$)|/$", x, ignore.case = TRUE)
+}
+ext <- function(x) tolower(tools::file_ext(x))
+work <- tempfile("dura_")
+stopifnot(dir.create(work))
+
+# Separate temporary folders prevent name collisions and handle colons in member names.
+copy_member <- function(zip, member, dest, size) {
+  tmp <- tempfile(tmpdir = work)
+  stopifnot(dir.create(tmp))
+  on.exit(unlink(tmp, recursive = TRUE))
+  extracted <- unzip(zip, files = member, exdir = tmp, junkpaths = TRUE)
+  if (length(extracted) != 1L || !file.exists(extracted) ||
+      file.size(extracted) != size || !file.rename(extracted, dest)) {
+    stop("Incomplete extraction of ZIP member: ", member)
+  }
+}
+
+scan_input <- function(rel) {
+  f <- file.path(raw_dir, rel)
+  container_hash <- sha(f)
+  if (ext(rel) == "zip") {
+    index <- unzip(f, list = TRUE)
+    index <- index[is_material(index$Name), , drop = FALSE]
+    if (!nrow(index) || anyDuplicated(index$Name)) stop("Empty archive or duplicate member paths: ", rel)
+    if (any(ext(index$Name) == "zip")) stop("Extract the outer archive first: ", rel)
+    files <- tempfile(tmpdir = work, pattern = rep("item_", nrow(index)))
+    for (i in seq_along(files)) {
+      copy_member(f, index$Name[i], files[i], index$Length[i])
+    }
+    member <- index$Name
+  } else {
+    files <- f
+    member <- ""
+  }
+  data.frame(input_file = rel, input_sha256 = container_hash, member = member,
+             file_name = basename(ifelse(nzchar(member), member, rel)),
+             bytes = file.size(files), sha256 = unname(vapply(files, sha, "")),
+             local = files, stringsAsFactors = FALSE)
+}
+
+inputs <- list.files(raw_dir, recursive = TRUE)
+inputs <- sort(inputs[is_material(inputs)], method = "radix")
+if (!length(inputs)) stop("Place all materials.zip and additive materials.zip in data/raw/ and rerun 01.")
+inv <- do.call(rbind, lapply(inputs, scan_input))
+inv$type <- ext(inv$file_name)
+inv$duplicate <- duplicated(inv$sha256)
+knitr::kable(as.data.frame(table(inv$input_file)), col.names = c("Input source", "Files"))
+```
+
+## 3. Assign source IDs and verify baseline coverage
+
+The F series retains the original audit IDs. The S series identifies supplemental materials. IDs follow file contents, so renaming an archive leaves the IDs unchanged. Each ID represents a file. Stage 02 will link reports to studies and cohorts.
+
+```{r reference}
+lines <- readLines(input, encoding = "UTF-8", warn = FALSE)
+first <- match("<!-- DURA_BASELINE", lines)
+last <- match("DURA_BASELINE -->", lines)
+stopifnot(!is.na(first), !is.na(last), last > first + 1L)
+ref <- read.delim(text = lines[(first + 1L):(last - 1L)], sep = "|", quote = "",
+                  colClasses = "character")
+stopifnot(nrow(ref) > 0, !anyDuplicated(ref$id), !anyDuplicated(ref$sha256),
+          all(grepl("^[0-9a-f]{64}$", ref$sha256)))
+pos <- match(inv$sha256, ref$sha256)
+inv$source_id <- ifelse(is.na(pos), paste0("U", substr(inv$sha256, 1, 20)), ref$id[pos])
+inv$baseline <- !is.na(pos)
+inv$baseline_name <- ref$name[pos]
+missing_ref <- ref[!ref$sha256 %in% inv$sha256, ]
+csv(missing_ref, path(cfg$logs, "01_missing_baseline.csv"))
+inventory <- inv[setdiff(names(inv), "local")]
+csv(inventory, path(cfg$logs, "01_latest_inventory.csv"))
+unique_files <- inv[!inv$duplicate, ]
+stopifnot(!anyDuplicated(unique_files$source_id))
+knitr::kable(data.frame(Baseline = nrow(ref), Matched = nrow(ref) - nrow(missing_ref),
+                        Missing = nrow(missing_ref), New = sum(!unique_files$baseline)))
+```
+
+## 4. Check file structure and trial identifiers
+
+The checks cover file size, PDF headers and end markers, required DOCX components, and agreement between trial IDs in the JSON files and the study index. Later stages will verify extracted values, denominators and clinical definitions.
+
+```{r checks}
+registry_id <- function(f) {
+  obj <- jsonlite::fromJSON(f, simplifyVector = FALSE)
+  id <- obj$protocolSection$identificationModule$nctId
+  if (length(id) != 1L || !grepl("^NCT[0-9]{8}$", id)) stop("Invalid trial identifier")
+  id
+}
+
+check_file <- function(f, name, type) {
+  if (!file.size(f)) stop("Empty file")
+  id <- ""
+  if (type == "pdf") {
+    con <- file(f, "rb")
+    on.exit(close(con))
+    start <- readBin(con, "raw", 5L)
+    seek(con, max(0, file.size(f) - 4096), origin = "start")
+    end <- readBin(con, "raw", 4096L)
+    if (!identical(start, charToRaw("%PDF-")) ||
+        !length(grepRaw("%%EOF", end, fixed = TRUE))) stop("Invalid PDF header or end marker")
+  } else if (type == "docx") {
+    entries <- unzip(f, list = TRUE)$Name
+    if (!all(c("[Content_Types].xml", "word/document.xml") %in% entries)) {
+      stop("Missing required DOCX components")
+    }
+  } else if (type == "json") {
+    id <- registry_id(f)
+    if (grepl("^NCT[0-9]{8}", name) && substr(name, 1, 11) != id) {
+      stop("Trial identifier differs from the filename")
+    }
+  } else if (type == "csv") {
+    x <- read_table(f)
+    if (!nrow(x) || anyDuplicated(names(x))) stop("Empty CSV or duplicate column names")
+  } else if (type %in% c("html", "txt")) {
+    if (!length(readLines(f, n = 1L, warn = FALSE))) stop("Unreadable text file")
+  } else stop("Unsupported input format: ", type)
+  id
+}
+
+checks <- do.call(rbind, lapply(seq_len(nrow(inv)), function(i) {
+  result <- tryCatch(check_file(inv$local[i], inv$file_name[i], inv$type[i]),
+                     error = function(e) e)
+  ok <- !inherits(result, "error")
+  data.frame(source_id = inv$source_id[i], file_name = inv$file_name[i],
+             baseline = inv$baseline[i], duplicate = inv$duplicate[i],
+             nct_id = if (ok) result else "", passed = ok,
+             issue = if (ok) "" else conditionMessage(result))
+}))
+csv(checks, path(cfg$logs, "01_latest_checks.csv"))
+if (any(!checks$passed)) stop("File checks failed. Review logs/01_latest_checks.csv.")
+if (nrow(missing_ref) && (params$require_baseline || version_id == "v1")) {
+  stop("Baseline files are missing or have changed. Review logs/01_missing_baseline.csv.")
+}
+
+sources <- unique_files[c("source_id", "file_name", "type", "bytes", "sha256", "baseline")]
+sources$nct_id <- checks$nct_id[!inv$duplicate]
+sources$source_url <- ifelse(nzchar(sources$nct_id),
+                             paste0(cfg$registry_api, sources$nct_id), "")
+sources$frozen_path <- file.path("files", paste0(sources$source_id, ".", sources$type))
+ids <- sources$nct_id[nzchar(sources$nct_id)]
+if (anyDuplicated(ids)) stop("Separate different JSON versions of the same trial before proceeding.")
+index_file <- unique_files$local[unique_files$file_name == "01_studies.csv" |
+                                   unique_files$baseline_name %in% "01_studies.csv"]
+if (length(index_file) > 1L) stop("Multiple versions of the study index found.")
+if (length(index_file)) {
+  studies <- read_table(index_file)
+  if (!"nct_id" %in% names(studies) || anyDuplicated(studies$nct_id) ||
+      !setequal(studies$nct_id, ids)) stop("Trial IDs differ between the study index and JSON files.")
+}
+knitr::kable(data.frame(Passed = sum(checks$passed), Duplicates = sum(inv$duplicate),
+                        Trial_IDs = length(ids), Index_checked = length(index_file) == 1L))
+```
+
+## 5. Freeze the source files and inventory
+
+Each snapshot has its own directory under `data/frozen/`. The file inventory retains all source paths, the source registry lists unique files by SHA256, and the integrity table records each check. Resolve each `frozen_path` relative to the selected snapshot directory.
+
+```{r freeze}
+tables <- list(file_inventory = inventory, source_registry = sources,
+               file_integrity_check = checks)
+verify_snapshot <- function(folder) {
+  manifest <- read_table(file.path(folder, "manifest.csv"))
+  wanted <- c(paste0(names(tables), ".csv"), sources$frozen_path)
+  if (!setequal(manifest$path, wanted) || anyDuplicated(manifest$path)) {
+    stop("The file set has changed. Review the inputs and choose a new snapshot_id.")
+  }
+  files <- file.path(folder, manifest$path)
+  if (!all(file.exists(files)) || any(vapply(files, sha, "") != manifest$sha256)) {
+    stop("A frozen file is missing or has changed. The existing snapshot was preserved.")
+  }
+  hashes <- manifest$sha256[match(sources$frozen_path, manifest$path)]
+  if (!identical(hashes, sources$sha256)) stop("Input content has changed. Choose a new snapshot_id.")
+}
+
+freeze <- function() {
+  if (dir.exists(target)) {
+    verify_snapshot(target)
+    return("Existing snapshot verified and preserved")
+  }
+  # Verify the staged copy on the same file system before publishing the snapshot.
+  tmp <- tempfile("staging_", tmpdir = path(cfg$frozen))
+  on.exit(unlink(tmp, recursive = TRUE))
+  dir.create(file.path(tmp, "files"), recursive = TRUE)
+  if (!all(file.copy(unique_files$local, file.path(tmp, sources$frozen_path)))) {
+    stop("Failed to copy source files")
+  }
+  for (nm in names(tables)) csv(tables[[nm]], file.path(tmp, paste0(nm, ".csv")))
+  paths <- c(paste0(names(tables), ".csv"), sources$frozen_path)
+  manifest <- data.frame(path = paths, sha256 = unname(vapply(file.path(tmp, paths), sha, "")))
+  csv(manifest, file.path(tmp, "manifest.csv"))
+  verify_snapshot(tmp)
+  if (file.exists(target) || !file.rename(tmp, target)) stop("Failed to publish the snapshot")
+  "New snapshot created"
+}
+status <- freeze()
+unlink(work, recursive = TRUE)
+writeLines(capture.output(sessionInfo()), path(cfg$logs, "01_session.txt"))
+knitr::kable(data.frame(
+  item = c("Snapshot", "Status", "Input records", "Duplicate records", "Unique files",
+           "Baseline matches", "Missing baseline files", "Trial JSON files"),
+  value = c(version_id, status, nrow(inv), sum(inv$duplicate), nrow(sources),
+            sum(sources$baseline), nrow(missing_ref), length(ids))
+))
+knitr::kable(as.data.frame(table(sources$type)), col.names = c("Format", "Unique files"))
+```
+
+The snapshot directory is `r file.path(cfg$frozen, version_id)`. Use `source_registry.csv` as the file index for stage 02. A rerun writes the current inventory and checks to `logs/` and preserves the original snapshot.
+
+## 6. Optional registry refresh
+
+Set `refresh_registry: true` to download the current public records for the identified trials. The refresh checks trial IDs, compares SHA256 checksums and logs any errors. It saves the results separately in `data/registry_updates/`. Review the corresponding summary tables before adopting updated records.
+
+```{r refresh}
+if (params$refresh_registry && length(ids)) {
+  out <- tempfile(paste0(version_id, "_", format(Sys.time(), "%Y%m%d_%H%M%S"), "_"),
+                  tmpdir = path(cfg$updates))
+  stopifnot(dir.create(out))
+  fetch_one <- function(id) {
+    dest <- file.path(out, paste0(id, ".json"))
+    tmp <- tempfile(tmpdir = out)
+    on.exit(unlink(tmp))
+    url <- paste0(cfg$registry_api, id)
+    old <- sources$sha256[match(id, sources$nct_id)]
+    tryCatch({
+      code <- download.file(url, tmp, mode = "wb", quiet = TRUE)
+      if (code != 0L || registry_id(tmp) != id) stop("Download failed or trial ID mismatch")
+      new <- sha(tmp)
+      if (!file.rename(tmp, dest)) stop("Failed to save the downloaded file")
+      data.frame(nct_id = id, url = url, old_sha256 = old, new_sha256 = new,
+                 status = if (new == old) "unchanged" else "changed")
+    }, error = function(e) {
+      data.frame(nct_id = id, url = url, old_sha256 = old, new_sha256 = "",
+                 status = conditionMessage(e))
+    })
+  }
+  updates <- do.call(rbind, lapply(ids, fetch_one))
+  csv(updates, file.path(out, "update_log.csv"))
+  knitr::kable(updates[c("nct_id", "status")])
+}
+```
+
+<!-- DURA_BASELINE
+id|name|sha256
+F01|GENEr8-1-2.pdf|5001a231b8951054b38efbf0f2049dc089147f4c662b9d87f3f427937ab9befa
+F02|GENEr8-1-3.pdf|73b0cc9a83f1aa73551d9d895633413d903bc2418d07733763916ea1277fa94c
+F03|HOPE-B.pdf|744bd6d60c95588e3e33a2493bbd3d054360cf83fe2a1831fc78ba733c1e1bc5
+F04|GENEr8-1-1.pdf|b02aad39e0b4dbb3eefef955d2d0f067b7249f92baddca929280a7c8aca7abef
+F05|270-201.pdf|aa3cc06cf93734f8ca38bea2dcf68eea2fe37a89304a103ee192a1cbbf6acb35
+F06|scAAV2:8-LP1-hFIXco-sm.pdf|0e08bd107705283cba5157ee2a14082080259af6333de3bd472910f9974d1815
+F07|SPK-8011sm.pdf|4492d81ba7c8aafde275e0a72e408081358a6bf07e5f269de536e210427f598b
+F08|GENEr8-1-2sm.docx|f1a32951679723132c357dde1d52e2d7f671944e209d548d7d0720e3e6fee790
+F09|scAAV2:8-LP1-hFIXco.pdf|1c3f5257f3c536566f4aee485557e6798b110a301d136fb6625f8bdd37e3ca89
+F10|Etranacogene Phase 2b-1sm.pdf|8f84e1b0e64daeefd1640cab7663ef78c1c2245fdc5219af255c9f8d8d17c26b
+F11|Etranacogene Phase 2b-1.pdf|c181b10f264295bcc5b60cd2bbb9494a68a0b1012340dd41130558e9601022f9
+F12|ALTA-1.pdf|b4869309de6cb3425a38afb18cb3a12ba2e25103f7e0286cb2860bffae1f04c8
+F13|Fidanacogene.pdf|01b063d98fb6fad8acc5f1d51fba02573087f317f3b0979d410a24f50f89478b
+F14|Etranacogene Phase 2b-2.pdf|bc8e8a0757c8a4bb0a733add58c0b0e7a5a1a760bb4b3394500a6fa9de7c327b
+F15|ALTA-2.pdf|d4211376c2055ab933b3ee7dd3d5a75f3c3af05fb3d6fc7c8b82c2ee09f6ad07
+F16|SPK-8011.pdf|b263fd02e93720bb85ef68c133e3da3e35187a908969b055e8d53b02a0ebb6a8
+F17|Etranacogene Phase 2b-2sm.pdf|51d8f55ce1815482721fe2645fd58465b584d5b6da98046d22e03a80e23a15ea
+F18|ALTA-1sm.pdf|a664109a75db931da64da05183e63872da3d2dc0fc0901de2af98e4f9b70540d
+F19|Fidanacogene-sm.pdf|6c7d7ad812a63a6bb644dfde0420784f052af4fc24922a6228517b8b8399bf35
+F20|GENEr8-1-3sm.docx|b28a2ff8dec002f4be25da599028ad8ecbbf5c859617cd76576ebd2a5d3cb7b4
+F21|05_regulatory.csv|a6e190070142e978a9e6ba074461436ede636619a15e34594042e729a03c249f
+F22|01_studies.csv|ba4e81ceb4b8d3c9fe786d72044df72b3e5ff557965351058b7504ff6fc99dab
+F23|DURA_GT_Downloads.html|93a4f3763c2798f57731b293910b8605e0fe80fa000afdc2dda7a9f76b78ddc1
+F24|04_publications.csv|fdd1b5b751d5638605557675f700f1d7a056cf587d2fd4c045bb96613fb0c441
+F25|README.txt|44b28c8a3100023e282ae81fca96d273777c3aea86ab275302b58c4ebb946bbe
+F26|02_outcomes.csv|bbfa9f754c56f18769852819ecd1eec46a850a60191cddcd0ad2870166cae1d2
+F27|03_measurements.csv|968319693b97d0c54f7380f6e18c5dd12e4033e8c3963c53220aae2a37c909fe
+F28|Monitoring of Recombinant Human Factor IX Padua Activity.pdf|fc1482fee0f387b81092ec6135c452fddea41533637f906b53d3884090d04eaa
+F29|Field Study and Correlative Studies of FIX-R338L.pdf|160a033691b5468b9ce71536db86bf204dbc3c995344658df819657d65aa5086
+F30|Rosen et al., 2020.pdf|47d0a093c035a67f654243e2d1b234b15f9b2c13c4ec9b54d7b622c3bfde317a
+F31|Factor IX-Padua Activity Assay Discrepancies.pdf|88d460e106d2b5671577097ccd6962afd8168ac21b08a0a36797ecedf62e41ae
+F32|EMA_Beqvez_EPAR.pdf|4be02214294db58a868fda5a1fdde4e6a393f66b4a61d0be74bd09c774c7199e
+F33|FDA_Roctavian_Summary.pdf|bb469bde84485bb35fcc10fac3701a313fb0a73d52807fd5e10a96a025775fd8
+F34|EMA_Hemgenix_EPAR.pdf|4dba4d93c49d29fff54de16459a64adba5aa71b08e36384bebd4fe20a5364aba
+F35|FDA_Roctavian_Clinical_review.pdf|1cdef3ead846fa9c0ba5e5b8beccaf3b3d82380d317c52643f1dbba586a7e6e7
+F36|FDA_Hemgenix_Clinical_review.pdf|9501f48b3fa218adc64ebabe129202c7528c4d5c0174ea1504802186484a116e
+F37|EMA_Roctavian_EPAR.pdf|84425b316dcf857e1dd74dfc67c7ad7bbf740cfbefaed8f92ce926e1deaf552f
+F38|FDA_Beqvez_Summary.pdf|4c9932338a778634dea99f31f3fb794a8e257c93a480ba45a2774399800753c2
+F39|FDA_Hemgenix_Summary.pdf|4a055e7042ffea05c01b381c4aff0474a907fa90397bf21c2fc38c89eeab0aa7
+F40|FDA_Beqvez_Clinical_review.pdf|e937c3c4ac80accad2156ac304670dc4be37203982335720382a90e78133a333
+F41|NCT00979238.json|d073384a65bfda435fbb0307072e1452faa9cbacaf23e655d6a8e8f56c2f7902
+F42|NCT05768386.json|9cc4f4a1420cce4909b8b45d0215952fbca2d85c3d1eb7592b9ec459d965336d
+F43|NCT03370913.json|946cc56883575517e7f1ad6293f2ce4d0773cb5dfca137636bf0121159e689a5
+F44|NCT03432520.json|a2304a4b60cbdaa643e669190adc9d38edd66c803176ff68e6dfaf7185d32a20
+F45|NCT03489291.json|12742c28f0cc81d770cbddd7768becb0ad8fabda0bbe1a79dbf1fb3374f95139
+F46|NCT03569891.json|bf9592a098f9abb74eeeb8722fc8559082ec30a1ce732ec3fec13028fcb88a1b
+F47|NCT03061201.json|e341a7f091a1d453cfd4df50fa7e6683b03f7d08d081c9d1cf9c9624a2e7290e
+F48|NCT03587116.json|a98fc67c7729c16da2242f579d87a0edc84fb2195c84d2058aaff0f39319bc0e
+F49|NCT04323098.json|8d0c66a5ba1b508fb75671023127f588d834ec87143d656d88646610cc720625
+F50|NCT02576795.json|9cdac37a1a86eafe1c09e94ca1b298a2194a80792d4f2f350f897b41b6d09f88
+F51|NCT03307980.json|1fa3db670ecd49196729be173d4265de53a4d7326592ac87f53f7e31ddebd223
+F52|NCT03861273.json|faad6bc9157bae2807c8e89b1789f113939502eac497c21bd861fdb44ec2c4a4
+F53|NCT03392974.json|1f495f7b6013d85008d09a91d56bc107f1414c4a906355151174ecf2b1ec3bd7
+F54|NCT03003533.json|4b4f79f99ca5d7e246181da7241aaa37058d707e3287d0f4993a7a9b833418e1
+F55|NCT03520712.json|d2c0741073db5887bc9e968327ff16c1eec822b29e3fe053afcd437ff763a1ea
+F56|NCT02484092.json|e12cd7d8266c2b58f10f4c621412efa5eda0a9749e823038f13f78306db0de2d
+F57|NCT04370054.json|4516c09e4d84c1aa05b6c5179c8c07c001f59fc5c338fe8dea130d977393dc40
+S01|NEJMoa2514332.pdf|28498709c952c817a6db3ac8c1208197eb4fc5ba4b6d55baf0144cd0cbc318e9
+S02|bloodadvances.2026020506-s01.pdf|3bdcac13a78e199f21eac25d69d4763b76053193b8831d9f9ab1c4aa2428f20f
+S03|nejmoa2514332_appendix.pdf|33e4e4b7a3b76ef803834194b5cfa240546ca25bdaff9b42080f192a5eb40ba7
+S04|nejmoa2514332_data-sharing.pdf|a69b85a98334c69bfb1363f09d174c9fb57aebb9fbf9ecd3383a5e89f1c944f5
+S05|nejmoa2514332_disclosures.pdf|e1fbd8148ebada0a4cae54823981677d988b5b2e370925dfb10e93dfe51343f5
+S06|nejmoa2514332_protocol.pdf|f766f56de4b1c4a794f3a93f9f42929444adfb8261ea3eda3d6405bc16fe98bb
+DURA_BASELINE -->
