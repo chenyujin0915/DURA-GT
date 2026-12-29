@@ -1,0 +1,602 @@
+---
+title: "DURA-GT | 03 Data cleaning and harmonization"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+  weeks_per_year: 52
+  cutpoints: [3, 5, 10, 40]
+  training_years: [2, 3, 5]
+---
+
+This stage preserves source values, separates compatible measurement scales and
+prepares one row per extracted target for the quality audit. All derived fields
+are reproducible from the selected workbook and the stage 02 map.
+
+## 1. Check the input version and record identities
+
+The workbook and frozen file manifest must match their stage 02 hashes.
+Each target retains one primary evidence link. Additional references stay
+in the provenance table.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(error = FALSE, echo = FALSE)
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (!file.exists(path("config", "project.rds"))) stop("Open the project and run stage 00 first.")
+cfg <- readRDS(path("config", "project.rds"))
+set.seed(cfg$seed)
+if (is.null(input)) {
+  params <- list(snapshot_id = "v1", weeks_per_year = 52,
+                 cutpoints = c(3, 5, 10, 40), training_years = c(2, 3, 5))
+}
+id <- params$snapshot_id
+weeks <- as.numeric(params$weeks_per_year)
+cuts <- sort(unique(as.numeric(unlist(params$cutpoints))))
+years <- sort(unique(as.numeric(unlist(params$training_years))))
+stopifnot(length(id) == 1L, grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id),
+          length(weeks) == 1L, is.finite(weeks), weeks > 0,
+          length(cuts) > 0, all(is.finite(cuts) & cuts > 0),
+          length(years) > 0, all(is.finite(years) & years > 0))
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+map_file <- path("data", "interim", "02_mapping", id, "mapping.rds")
+if (!file.exists(map_file)) stop("Run stage 02 for snapshot ", id)
+map <- readRDS(map_file)
+info <- map$input_manifest
+dir_in <- path("data", "extraction")
+book <- file.path(dir_in, info$workbook)
+manifest <- path(cfg$frozen, id, "manifest.csv")
+if (nrow(info) != 1L || info$snapshot != id || !file.exists(book) ||
+    sha(book) != info$workbook_sha256 || !file.exists(manifest) ||
+    sha(manifest) != info$manifest_sha256) stop("Input version mismatch. Check stages 01 and 02.")
+tables <- c("01_Trial", "02_Cohort", "03_Activity", "04_Threshold", "05_Bleeding",
+            "06_Events", "07_Provenance", "08_Historical", "File_Index", "Review_Log")
+ids <- c("study_id", "cohort_id", "activity_id", "threshold_id", "bleeding_id",
+         "event_id", "evidence_id", "prediction_id", "source_id", "issue_id")
+read_export <- function() {
+  if (requireNamespace("readxl", quietly = TRUE)) {
+    return(lapply(tables, function(s) as.data.frame(readxl::read_excel(
+      book, sheet = s, col_types = "text", trim_ws = FALSE, .name_repair = "check_unique"))))
+  }
+  archive <- file.path(dir_in, paste0("DURA_GT_Extraction_Audit_", id, ".zip"))
+  if (!file.exists(archive)) stop("Install readxl or supply the matching audit ZIP.")
+  tmp <- tempfile()
+  dir.create(tmp)
+  on.exit(unlink(tmp, recursive = TRUE))
+  members <- paste0("raw/", tables, ".csv")
+  unzip(archive, files = c(members, "SHA256SUMS"), exdir = tmp)
+  hashes <- readLines(file.path(tmp, "SHA256SUMS"))
+  expected <- setNames(substr(hashes, 1, 64), substring(hashes, 67))
+  paths <- file.path(tmp, members)
+  if (!identical(unname(expected[c(info$workbook, members)]),
+                 unname(vapply(c(book, paths), sha, "")))) stop("Unverified CSV export.")
+  lapply(paths, read.csv, colClasses = "character", check.names = FALSE,
+         na.strings = NULL, fileEncoding = "UTF-8-BOM")
+}
+raw <- setNames(read_export(), tables)
+for (i in seq_along(raw)) {
+  x <- raw[[i]]
+  x[is.na(x)] <- ""
+  x <- x[rowSums(x != "") > 0, , drop = FALSE]
+  if (!ids[i] %in% names(x) || any(!nzchar(x[[ids[i]]])) ||
+      anyDuplicated(x[[ids[i]]])) stop("Missing or duplicate key in ", tables[i])
+  raw[[i]] <- x
+}
+lookup <- function(x, key) {
+  j <- match(x, key)
+  if (anyNA(j) || anyDuplicated(key)) stop("Invalid stage 02 linkage.")
+  j
+}
+rm02 <- map$record_map
+ev <- map$evidence_map
+stopifnot(setequal(raw[[7]]$evidence_id, ev$evidence_id),
+          setequal(raw[[9]]$source_id, map$source_map$source_id))
+```
+
+## 2. Apply the data dictionary and preserve provenance
+
+Only dictionary-defined numeric and date columns are converted. Blank values
+remain missing. Textual identifiers, measured zeros and assigned zeros retain
+their original meanings. The RDS bundle includes the source tables as text.
+
+```{r types}
+int_fields <- c("n_enrolled", "n_treated", "overlap_n", "n_cohort", "n_infused",
+    "n_specimens", "n_laboratories", "n_analyzed", "n_observed", "n_imputed", "n_missing",
+    "n_blq", "n_zero", "n_paired", "overlap_previous_n", "n_category", "n_above", "n_below",
+    "n_total", "rounding_precision", "event_count", "zero_bleed_n", "n_affected", "n_events",
+    "n_at_risk", "pdf_page", "reported_decimals", "publication_year")
+nn_fields <- c("followup_max", "dose_value", "age_years", "lloq", "sd", "se", "iqr_width",
+    "person_years", "digitization_error", "training_end", "target_time", "prediction_year")
+num_fields <- c("time_value", "window_start", "window_end", "time_week", "time_year",
+    "blq_value", "mean", "median", "q1", "q3", "minimum", "maximum", "lower_bound",
+    "upper_bound", "pair_estimate", "dependence_value", "threshold_value", "upper_value",
+    "estimate", "assigned_value", "point_estimate")
+pc_fields <- c("interval_level_pct", "percent_raw", "zero_bleed_pct", "risk_pct")
+pr_fields <- c("proportion_above", "km_probability")
+dt_fields <- c("release_date", "extraction_date", "verified_date", "publication_date",
+    "review_date")
+typed <- lapply(raw, function(x) {
+  fields <- c(int_fields, nn_fields, num_fields, pc_fields, pr_fields, dt_fields)
+  for (f in intersect(names(x), fields)) {
+    v <- trimws(x[[f]])
+    v[v == ""] <- NA_character_
+    if (f %in% dt_fields) {
+      y <- as.Date(v, format = "%Y-%m-%d")
+      bad <- is.na(y) | format(y) != v
+    } else {
+      y <- suppressWarnings(as.numeric(v))
+      bad <- !is.finite(y)
+      if (f %in% int_fields) bad <- bad | y != trunc(y) | y > .Machine$integer.max
+      if (f %in% c(int_fields, nn_fields, pc_fields, pr_fields)) bad <- bad | y < 0
+      if (f %in% pc_fields) bad <- bad | y > 100
+      if (f %in% pr_fields) bad <- bad | y > 1
+    }
+    if (any(bad & !is.na(v))) stop("Invalid ", f, " in ", x[[1]][which(bad & !is.na(v))[1]])
+    x[[f]] <- if (f %in% int_fields) as.integer(y) else y
+  }
+  x
+})
+append_fields <- function(x, y) cbind(x, y[setdiff(names(y), names(x))])
+prov <- append_fields(typed[[7]], ev[lookup(typed[[7]]$evidence_id, ev$evidence_id), ])
+sources <- append_fields(typed[[9]], map$source_map[
+  lookup(typed[[9]]$source_id, map$source_map$source_id), ])
+attach_map <- function(i) {
+  x <- typed[[i]]
+  z <- rm02[rm02$target_table == tables[i], ]
+  z <- z[lookup(x[[ids[i]]], z$target_id), ]
+  p <- prov[lookup(x$evidence_id, prov$evidence_id), ]
+  stopifnot(all(x$evidence_id == z$evidence_id), all(p$target_id == z$target_id),
+            all(p$target_table == tables[i]), all(p$source_id == z$source_id))
+  x <- append_fields(x, z)
+  x$release_date <- p$release_date
+  x$source_cutoff_raw <- p$source_cutoff_raw
+  x$source_type <- sources$source_type[lookup(x$source_id, sources$source_id)]
+  if (i > 1) {
+    trial <- typed[[1]]
+    x <- append_fields(x, trial[match(x$study_id, trial$study_id),
+                                c("trial_name", "factor_type", "product_name")])
+  }
+  if (i > 2) {
+    co <- typed[[2]]
+    x <- append_fields(x, co[match(x$cohort_id, co$cohort_id),
+      c("cohort_label", "cohort_type", "cohort_role", "parent_cohort_id",
+        "overlap_status", "n_cohort", "dose_value", "dose_unit", "dose_label")])
+    panel <- i == 3 & x$cohort_id == ""
+    if (any(panel)) {
+      stopifnot(all(x$record_basis[panel] == "calibration_only"))
+      x$factor_type[panel] <- x$panel_factor[panel]
+    }
+    stopifnot(!anyNA(x$cohort_label[!panel]), !anyNA(x$factor_type[!panel]))
+  }
+  rownames(x) <- NULL
+  x
+}
+targets <- c(1:6, 8)
+data03 <- setNames(lapply(targets, attach_map),
+                   c("trial", "cohort", "activity", "threshold", "bleeding", "events", "historical"))
+stopifnot(sum(vapply(data03, nrow, 0L)) == nrow(rm02))
+knitr::kable(data.frame(Table = names(data03), Targets = unname(vapply(data03, nrow, 0L))))
+```
+
+## 3. Separate visit labels, interval limits and information dates
+
+A nominal year uses the configured trial weeks per year or 12 months. Explicit
+window limits take precedence. A point represents a reported visit. An annual
+label alone supplies no exact upper limit. Numbered months and years describe
+periods, so their first period number is kept separately from an exact start.
+Source release dates remain separate from observation dates and study cutoffs.
+
+```{r timing}
+to_year <- function(v, u) {
+  scale <- c(day = 7 * weeks, week = weeks, month = 12, year = 1)
+  if (any(!is.na(v) & !u %in% names(scale))) stop("Unrecognized time unit.")
+  v / unname(scale[u])
+}
+fill <- function(x, y) ifelse(is.na(x), y, x)
+time_fields <- function(x) {
+  nominal <- to_year(x$time_value, x$time_unit)
+  x$nominal_year <- fill(x$time_year, fill(nominal, x$time_week / weeks))
+  x$nominal_week <- x$nominal_year * weeks
+  x$time_conflict <- (!is.na(nominal) & !is.na(x$nominal_year) &
+    abs(nominal - x$nominal_year) > 1e-8) | (!is.na(x$time_week) &
+    abs(x$time_week - x$nominal_week) > 1e-8)
+  lo <- to_year(x$window_start, x$time_unit)
+  hi <- to_year(x$window_end, x$time_unit)
+  label <- tolower(trimws(x$time_label))
+  x$phase <- if ("period" %in% names(x)) x$period else
+    ifelse(x$window_type == "not_applicable", "not_applicable",
+    ifelse(label %in% c("baseline", "lead-in", "pre") | x$nominal_year %in% 0,
+           "pre_infusion", "post_infusion"))
+  point <- x$window_type == "point" & !is.na(x$nominal_year)
+  origin <- ifelse(!is.na(lo) | !is.na(hi), "reported_limits", "unresolved")
+  idx <- point & origin == "unresolved"
+  lo[idx] <- hi[idx] <- x$nominal_year[idx]
+  origin[idx] <- "point"
+  parse <- origin == "unresolved" & x$phase == "post_infusion" & x$time_origin == "Infusion"
+  capture <- function(pattern, group) {
+    hit <- parse & grepl(pattern, label)
+    ans <- rep(NA_real_, nrow(x))
+    ans[hit] <- as.numeric(sub(pattern, paste0("\\", group), label[hit]))
+    ans
+  }
+  mix <- ".*week ([0-9]+) (to|through) month ([0-9]+).*"
+  lo <- fill(lo, capture(mix, 1) / weeks)
+  hi <- fill(hi, capture(mix, 3) / 12)
+  span <- ".*weeks? ([0-9]+) (though|through|up to|to) week ([0-9]+).*"
+  lo <- fill(lo, capture(span, 1) / weeks)
+  hi <- fill(hi, capture(span, 3) / weeks)
+  lo <- fill(lo, capture(".*week ([0-9]+) (to restart|and beyond|through at least).*", 1) / weeks)
+  for (unit in c("week", "month", "year")) {
+    end <- capture(paste0(".*up to ", unit, " ([0-9]+).*"), 1)
+    hi <- fill(hi, to_year(end, unit))
+  }
+  origin[parse & (!is.na(lo) | !is.na(hi))] <- "label_limits"
+  period <- "^(months|years) ([0-9]+)-([0-9]+).*"
+  x$first_period <- capture(period, 2)
+  x$last_period <- capture(period, 3)
+  numbered <- !is.na(x$last_period)
+  x$period_unit <- ifelse(numbered, ifelse(startsWith(label, "months"), "month", "year"), "")
+  x$period_end_year <- to_year(x$last_period, x$period_unit)
+  origin[numbered] <- "numbered_periods"
+  x$start_year <- lo
+  x$end_year <- hi
+  x$window_basis <- origin
+  x$time_conflict <- x$time_conflict | (!is.na(lo) & !is.na(hi) & lo > hi)
+  x
+}
+data03[3:6] <- lapply(data03[3:6], time_fields)
+knitr::kable(as.data.frame.matrix(table(data03$activity$window_type,
+                                        data03$activity$window_basis)))
+```
+
+## 4. Standardize activity, assays and paired evidence
+
+IU/mL converts to IU/dL by a factor of 100. Percent of normal stays on its
+reported scale. Calibration ratios and regression slopes retain their original
+direction. A shared group label or equal sample size does not establish a
+within-person pair. No missing assay, quantification limit or result is imputed.
+
+```{r assays}
+policies <- function(x) {
+  rule <- tolower(x$exogenous_rule)
+  split_rule <- grepl("shl.*ehl", rule)
+  x$exclusion_hours <- ifelse(split_rule, NA_real_,
+    ifelse(grepl("72 h", rule), 72, ifelse(grepl("96 h", rule), 96,
+    ifelse(grepl("10 days", rule), 240, NA_real_))))
+  x$shl_hours <- ifelse(grepl("shl 72 hours", rule), 72, NA_real_)
+  x$ehl_hours <- ifelse(grepl("ehl 5 days", rule), 120, NA_real_)
+  x$exclusion_half_lives <- ifelse(grepl("five fix half-lives", rule), 5, NA_real_)
+  x$restart_policy <- ifelse(nzchar(x$post_restart), x$post_restart, "unreported")
+  x
+}
+standardize <- function(x) {
+  x <- policies(x)
+  mult <- c(IU_dL = 1, IU_mL = 100, percent_normal = 1, ratio = 1)
+  x$multiplier <- unname(mult[x$activity_unit])
+  if (anyNA(x$multiplier)) stop("Review unmapped activity units.")
+  x$unit_std <- ifelse(x$activity_unit == "IU_mL", "IU_dL", x$activity_unit)
+  fields <- c("mean", "median", "sd", "se", "q1", "q3", "iqr_width", "minimum",
+              "maximum", "lower_bound", "upper_bound", "lloq", "blq_value",
+              "threshold_value", "upper_value")
+  for (f in intersect(fields, names(x))) x[[paste0(f, "_std")]] <- x[[f]] * x$multiplier
+  x$assay_std <- toupper(trimws(x$assay))
+  x$assay_std[x$assay_std %in% c("", "UNKNOWN")] <- "unknown"
+  x$reagent_std <- gsub("[[:space:]]+", " ", trimws(x$reagent))
+  x$reagent_std[tolower(x$reagent_std) %in% c("actin-fsl", "actin fsl")] <- "Actin FSL"
+  x$reagent_std[x$reagent_std == ""] <- "unreported"
+  x$reagent_mixed <- grepl("thereafter| vs ", x$reagent_std)
+  x$assay_key <- paste(x$factor_type, x$assay_std, x$reagent_std, sep = " | ")
+  x$blq_policy <- ifelse(nzchar(x$blq_rule), x$blq_rule, "unreported")
+  x
+}
+a <- standardize(data03$activity)
+th <- standardize(data03$threshold)
+a$clinical <- a$record_basis == "clinical_activity"
+a$summary_type <- ifelse(!a$clinical, a$pair_statistic,
+  ifelse(nzchar(a$mean_type), paste0(a$mean_type, "_mean"),
+  ifelse(!is.na(a$median), "median", "other")))
+a$time_series_role <- ifelse(!a$clinical, "calibration",
+  ifelse(a$phase == "pre_infusion", "baseline", a$measure_type))
+collapse <- function(v) paste(sort(unique(v[nzchar(v) & !is.na(v)])), collapse = " | ")
+per_group <- function(x, key, fun) {
+  if (!nrow(x)) return(data.frame())
+  ans <- do.call(rbind, lapply(split(x, x[[key]]), fun))
+  rownames(ans) <- NULL
+  ans
+}
+pairs <- per_group(a[nzchar(a$pair_id), ], "pair_id", function(z) {
+  data.frame(pair_id = z$pair_id[1], basis = collapse(z$pair_basis),
+    members = collapse(z$activity_id), n_records = nrow(z), assays = collapse(z$assay_key),
+    direction = collapse(z$pair_direction), statistic = collapse(z$pair_statistic),
+    same_n = if (nrow(z) > 1 && !anyNA(z$n_analyzed)) length(unique(z$n_analyzed)) == 1 else NA,
+    n_cohorts = length(unique(z$cohort_id[nzchar(z$cohort_id)])), any_hold = any(z$hold))
+})
+knitr::kable(as.data.frame.matrix(table(a$time_series_role, a$unit_std)))
+```
+
+## 5. Preserve the reported threshold comparisons
+
+Bounds below refer to the count at or above a cut among classified observations.
+The full denominator also reports the confirmed fraction and an upper bound
+allowing all unclassified participants to qualify. Status categories carry no
+measured activity. Percent-only partitions never generate integer counts.
+These descriptive checks use no distributional assumptions or fitted models.
+
+```{r thresholds}
+th$category_label_std <- trimws(th$category_label)
+th$reported_n <- fill(th$n_category, fill(th$n_above, th$n_below))
+th$fraction_printed <- th$percent_raw / 100
+th$fraction_count <- ifelse(th$n_total > 0, th$reported_n / th$n_total, NA_real_)
+th$is_band <- th$category_type == "band"
+th$is_status <- th$category_type %in% c("missing_or_contaminated", "lack_of_efficacy")
+th$lower_std <- th$upper_std <- NA_real_
+th$lower_closed <- th$upper_closed <- NA
+left <- th$threshold_operator %in% c("lt", "le")
+right <- th$threshold_operator %in% c("gt", "ge")
+th$lower_std[left] <- -Inf
+th$upper_std[left] <- th$threshold_value_std[left]
+th$lower_std[right] <- th$threshold_value_std[right]
+th$upper_std[right] <- ifelse(th$upper_operator[right] == "", Inf, th$upper_value_std[right])
+th$lower_closed[left | right] <- th$threshold_operator[left | right] == "ge"
+th$upper_closed[left] <- th$threshold_operator[left] == "le"
+th$upper_closed[right] <- th$upper_operator[right] == "le"
+part_bounds <- function(z) {
+  band <- z[z$is_band, ]
+  total <- z$n_total[1]
+  n <- sum(band$n_category)
+  status <- sum(z$n_category[z$is_status])
+  fields <- c("cohort_id", "summary_set_id", "unit_std", "assay_key", "n_total",
+              "time_origin", "window_type", "nominal_year", "start_year", "end_year",
+              "analysis_population", "within_person")
+  consistent <- nrow(unique(z[fields])) == 1 && !is.na(total) && total > 0
+  ord <- order(band$lower_std, band$upper_std)
+  prev <- head(ord, -1)
+  next_band <- tail(ord, -1)
+  disjoint <- isTRUE(all(band$upper_std[prev] < band$lower_std[next_band] |
+    (band$upper_std[prev] == band$lower_std[next_band] &
+       !(band$upper_closed[prev] & band$lower_closed[next_band]))))
+  valid <- consistent && disjoint && nrow(band) > 0 && all(z$is_band | z$is_status) &&
+    all(z$observed_or_reconstructed == "reported") && !anyNA(z$n_category) &&
+    n > 0 && n + status == total && all(band$upper_operator %in% c("", "lt", "le")) &&
+    isTRUE(all(band$lower_std < band$upper_std))
+  result <- data.frame(partition_id = z$partition_id[1], cohort_id = z$cohort_id[1],
+    summary_set_id = z$summary_set_id[1], source_id = collapse(z$source_id),
+    members = collapse(z$threshold_id), unit_std = z$unit_std[1],
+    cut_ge = cuts, n_total = total, n_classified = n, n_status = status,
+    count_status = if (valid) "reconciled" else if (all(is.na(z$n_category)) &&
+      all(!is.na(z$percent_raw))) "percent_only" else "review",
+    any_hold = any(z$hold), n_ge_min = NA_real_, n_ge_max = NA_real_)
+  if (valid) {
+    result$n_ge_min <- vapply(cuts, function(k)
+      sum(band$n_category[band$lower_std >= k]), numeric(1))
+    result$n_ge_max <- vapply(cuts, function(k)
+      sum(band$n_category[band$upper_std > k |
+        (band$upper_std == k & band$upper_closed)]), numeric(1))
+  }
+  result
+}
+bounds <- per_group(th[th$partition_type == "exclusive", ], "partition_id", part_bounds)
+bounds <- transform(bounds,
+  p_ge_min_classified = n_ge_min / n_classified,
+  p_ge_max_classified = n_ge_max / n_classified,
+  p_ge_confirmed_total = n_ge_min / n_total,
+  p_ge_max_total = (n_ge_max + n_status) / n_total)
+knitr::kable(as.data.frame(table(unique(bounds[c("partition_id", "count_status")])$count_status)),
+             col.names = c("Count status", "Exclusive partitions"))
+```
+
+The following rows show uncertainty from bands crossing a cutoff or from
+participants without measured categories. Both limits count classified
+participants. The total includes everyone in the reported partition.
+
+```{r count-details}
+uncertain <- subset(bounds, count_status == "reconciled" & (n_ge_min != n_ge_max | n_status > 0))
+knitr::kable(uncertain[c("partition_id", "unit_std", "cut_ge", "n_ge_min",
+                         "n_ge_max", "n_classified", "n_total")], row.names = FALSE)
+```
+
+## 6. Distinguish bleeding, events and historical forecasts
+
+Reported estimates retain their estimation method, exposure, denominator and
+population. A cohort and year match is a review candidate only. No automatic
+participant linkage or forecast scoring occurs here.
+
+```{r outcomes}
+trial <- data03$trial
+trial$followup_year <- to_year(trial$followup_max, trial$followup_unit)
+b <- policies(data03$bleeding)
+b$metric_std <- b$metric
+change <- b$metric == "other" & grepl("^change ", b$bleed_definition, ignore.case = TRUE)
+response <- b$metric == "other" & tolower(b$estimate_unit) == "participants"
+b$metric_std[change] <- "ABR_change"
+b$metric_std[response] <- "response_count"
+b$unit_std <- unname(c(ABR = "bleeds_per_year", ABR_change = "bleeds_per_year",
+  zero_bleeds = "percent", bleed_count = "bleeds", response_count = "participants")[b$metric_std])
+b$zero_fraction_printed <- b$zero_bleed_pct / 100
+b$zero_fraction_count <- ifelse(b$n_analyzed > 0, b$zero_bleed_n / b$n_analyzed, NA_real_)
+e <- data03$events
+e$crude_probability <- ifelse(e$event_metric == "crude_risk", e$risk_pct / 100, NA_real_)
+e$survival_probability <- ifelse(e$event_metric == "KM_survival", e$km_probability, NA_real_)
+h <- data03$historical
+h$training_year <- to_year(h$training_end, h$training_unit)
+h$target_year <- to_year(h$target_time, h$target_unit)
+h$estimate_unit_std <- ifelse(h$estimate_unit == "IU/dL", "IU_dL", h$estimate_unit)
+obs <- match(h$observed_id, a$activity_id)
+obs[h$observed_table != "03_Activity" | h$observed_id == ""] <- NA_integer_
+h$observed_year <- a$nominal_year[obs]
+h$observed_release <- a$release_date[obs]
+h$release_order_ok <- h$publication_date < h$observed_release
+h$unit_match <- h$estimate_unit_std == a$unit_std[obs]
+data03[c("trial", "activity", "threshold", "bleeding", "events", "historical")] <-
+  list(trial, a, th, b, e, h)
+knitr::kable(as.data.frame(table(b$metric_std)), col.names = c("Bleeding metric", "Records"))
+```
+
+## 7. Prepare comparison sets without pooling observations
+
+Threshold links require an explicit shared summary set. The bleeding review
+screen uses nominal time and cohort only. The time screen flags observations
+spanning a training boundary, including annual summaries ending after their
+nominal year. Availability, family splits and source holds require separate
+checks before fitting.
+
+```{r screens}
+clinical <- a[a$clinical & a$measure_type == "absolute", ]
+links <- merge(th[c("summary_set_id", "threshold_id", "cohort_id", "n_total", "unit_std",
+  "assay_key", "nominal_year", "time_label", "within_person", "window_type", "hold")],
+  clinical[nzchar(clinical$summary_set_id), c("summary_set_id", "activity_id",
+    "cohort_id", "n_analyzed", "unit_std", "assay_key", "nominal_year", "time_label",
+    "within_person", "window_type", "hold")], by = "summary_set_id", all.x = TRUE,
+  suffixes = c("_threshold", "_activity"))
+links$same_n <- links$n_total == links$n_analyzed
+links$same_nominal <- links$nominal_year_threshold == links$nominal_year_activity
+for (f in c("unit_std", "assay_key", "cohort_id", "within_person", "window_type")) {
+  links[[paste0("same_", f)]] <- links[[paste0(f, "_threshold")]] == links[[paste0(f, "_activity")]]
+}
+links$link_status <- ifelse(is.na(links$activity_id), "no_shared_set", "review_shared_set")
+dims <- c("cohort_id", "nominal_year", "window_type", "n_analyzed",
+          "analysis_population", "restart_policy", "start_year", "end_year", "hold")
+bleed_screen <- merge(
+  b[b$phase == "post_infusion" & !is.na(b$nominal_year), c("bleeding_id", "metric_std", dims)],
+  clinical[!is.na(clinical$nominal_year), c("activity_id", "assay_key", dims)],
+  by = c("cohort_id", "nominal_year"), suffixes = c("_bleeding", "_activity"))
+bleed_screen$same_n <- with(bleed_screen, n_analyzed_bleeding == n_analyzed_activity)
+bleed_screen$same_limits <- with(bleed_screen,
+  start_year_bleeding == start_year_activity & end_year_bleeding == end_year_activity)
+bleed_screen$same_restart <- with(bleed_screen, restart_policy_bleeding == restart_policy_activity &
+  !restart_policy_bleeding %in% c("unclear", "unreported", "not_applicable"))
+screen_time <- function(k) {
+  z <- a[a$clinical, c("activity_id", "family_id", "cohort_id", "source_id", "release_date",
+    "time_series_role", "window_type", "nominal_year", "start_year", "end_year",
+    "time_conflict", "hold", "alternate")]
+  z$cutoff_year <- k
+  z$window_relation <- with(z,
+    ifelse(time_conflict, "review",
+    ifelse(time_series_role == "baseline", "baseline",
+    ifelse(!is.na(start_year) & start_year > k, "after_cutoff",
+    ifelse(is.na(end_year), "end_unknown",
+    ifelse(end_year <= k, "by_cutoff",
+    ifelse(is.na(start_year), "ends_later", "crosses_cutoff")))))))
+  z$nominal_by_actual_later <- with(z, !is.na(nominal_year) & nominal_year <= k &
+                                    !is.na(end_year) & end_year > k)
+  z
+}
+time_screen <- do.call(rbind, lapply(years, screen_time))
+cell_fields <- c("cohort_id", "unit_std", "assay_key", "measure_type", "window_type",
+                 "nominal_year", "start_year", "end_year", "within_person", "summary_type")
+cell_key <- do.call(paste, c(a[cell_fields], sep = "|"))
+unknown <- is.na(a$nominal_year) & is.na(a$start_year) & is.na(a$end_year)
+cell_key[unknown] <- paste(cell_key[unknown], a$time_label[unknown], sep = "|")
+repeated <- a$clinical & (duplicated(cell_key) | duplicated(cell_key, fromLast = TRUE))
+cell_review <- a[repeated, c("activity_id", "source_id", "evidence_id", cell_fields,
+  "analysis_population", "n_analyzed", "review_group", "hold", "alternate")]
+cell_review$cell_key <- cell_key[repeated]
+knitr::kable(as.data.frame.matrix(table(time_screen$window_relation, time_screen$cutoff_year)))
+```
+
+## 8. Reconcile the release and carry forward review items
+
+The review queue preserves every mapping hold, field conflict and duplicate
+candidate. Multiple reasons per target are expected. Unresolved window ends
+stay outside cutoff-specific training until adjudicated. A flagged field
+does not invalidate other fields on the same record.
+
+```{r checks}
+flag <- function(x, condition, reason) {
+  z <- x[which(condition), c("target_table", "target_id", "source_id", "evidence_id")]
+  z$reason <- rep(reason, nrow(z))
+  z
+}
+queue <- rbind(
+  flag(rm02, rm02$hold, "stage02_hold"),
+  flag(rm02, rm02$field_conflict, "field_conflict"),
+  flag(rm02, rm02$mapping_status == "review_overlap", "cohort_overlap"),
+  flag(rm02, nzchar(rm02$review_group), "stage02_repeated_cell"),
+  flag(a, repeated, "harmonized_cell"),
+  flag(a, a$clinical & is.na(a$end_year), "unknown_window_end"),
+  flag(a, a$clinical & a$assay_std == "unknown", "unknown_assay"),
+  flag(th, th$partition_id %in% bounds$partition_id[bounds$count_status == "review"],
+       "partition_review"),
+  flag(b, is.na(b$unit_std), "unmapped_bleeding_unit"),
+  do.call(rbind, lapply(data03[3:6], function(z) flag(z, z$time_conflict, "time_conflict")))
+)
+rownames(queue) <- NULL
+for (j in seq_along(targets)) {
+  i <- targets[j]
+  z <- data03[[j]]
+  stopifnot(identical(z$target_id, raw[[i]][[ids[i]]]),
+            identical(z$evidence_id, raw[[i]]$evidence_id),
+            identical(z[names(typed[[i]])], typed[[i]]))
+}
+stopifnot(nrow(prov) == nrow(ev), !anyDuplicated(prov$evidence_id),
+          sum(vapply(data03, function(x) sum(x$hold), 0L)) == sum(rm02$hold),
+          all(a$record_basis %in% c("calibration_only", "clinical_activity")),
+          !any(a$activity_id[!a$clinical] %in% time_screen$activity_id),
+          nrow(time_screen) == sum(a$clinical) * length(years),
+          all(th$threshold_id %in% links$threshold_id),
+          all(is.na(bounds$n_ge_min[bounds$count_status != "reconciled"])),
+          all(with(subset(bounds, count_status == "reconciled"),
+                   n_ge_min >= 0 & n_ge_min <= n_ge_max & n_ge_max <= n_classified &
+                   n_classified + n_status == n_total)))
+part <- bounds[!duplicated(bounds$partition_id), ]
+counts <- c("Source files" = nrow(sources), "Extracted targets" = nrow(rm02),
+  "Evidence links" = nrow(prov), "Activity records" = nrow(a),
+  "Clinical activity" = sum(a$clinical), "Calibration only" = sum(!a$clinical),
+  "Clinical IU/dL" = sum(a$clinical & a$unit_std == "IU_dL"),
+  "Clinical percent of normal" = sum(a$clinical & a$unit_std == "percent_normal"),
+  "Clinical windows with unknown end" = sum(a$clinical & is.na(a$end_year)),
+  "Threshold records" = nrow(th), "Exclusive partitions" = nrow(part),
+  "Reconciled count partitions" = sum(part$count_status == "reconciled"),
+  "Percent-only partitions" = sum(part$count_status == "percent_only"),
+  "Threshold rows with shared activity set" = length(unique(links$threshold_id[!is.na(links$activity_id)])),
+  "Bleeding records" = nrow(b), "Event records" = nrow(e), "Historical predictions" = nrow(h),
+  "Held primary records" = sum(rm02$hold), "Field conflicts" = sum(rm02$field_conflict),
+  "Stage 02 repeated cell groups" = length(unique(rm02$review_group[nzchar(rm02$review_group)])))
+summary03 <- data.frame(item = names(counts), value = unname(counts))
+knitr::kable(summary03, col.names = c("Harmonization check", "Count"))
+```
+
+Review reasons overlap. A target with two flags contributes to both rows.
+
+```{r review}
+knitr::kable(as.data.frame(table(queue$reason)), col.names = c("Review reason", "Targets"))
+```
+
+## 9. Save the inputs for stage 04
+
+The snapshot directory contains one CSV per table and a single RDS bundle
+with all tables, source text and parameters. Use the RDS for analysis to
+preserve dates, missing values and numeric precision. The working tables
+contain alternate releases and held targets. They precede analytic selection.
+
+```{r export}
+inputs <- info
+inputs$mapping_sha256 <- sha(map_file)
+inputs$reader03 <- if (requireNamespace("readxl", quietly = TRUE)) "readxl" else "verified_csv"
+inputs$weeks_per_year <- weeks
+inputs$cutpoints <- paste(cuts, collapse = ",")
+inputs$training_years <- paste(years, collapse = ",")
+output <- c(data03, list(provenance = prov, sources = sources, review_log = typed[[10]],
+  pair_index = pairs, threshold_bounds = bounds, threshold_links = links,
+  bleeding_screen = bleed_screen, time_screen = time_screen, cell_review = cell_review,
+  review_queue = queue, run_summary = summary03, input_manifest = inputs))
+out <- path("data", "interim", "03_harmonization", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+for (nm in names(output)) {
+  write.csv(output[[nm]], file.path(out, paste0(nm, ".csv")),
+            row.names = FALSE, na = "", fileEncoding = "UTF-8")
+}
+settings <- list(snapshot_id = id, weeks_per_year = weeks, cutpoints = cuts, training_years = years)
+bundle <- c(output, list(raw = raw, parameters = settings))
+dest <- file.path(out, "harmonized.rds")
+saveRDS(bundle, dest)
+stopifnot(identical(readRDS(dest), bundle))
+capture.output(sessionInfo(), file = path(cfg$logs, paste0("03_session_", id, ".txt")))
+if (is.null(input)) print(summary03, row.names = FALSE)
+```

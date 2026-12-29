@@ -1,0 +1,796 @@
+---
+title: "DURA-GT | 04 Data quality audit"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+---
+
+This report audits the frozen source files, primary targets, individual
+measurements and linked evidence. The release preserves the original values
+and carries analysis restrictions at the record, field and comparison level.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE)
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (is.null(input)) params <- list(snapshot_id = "v1")
+id <- params$snapshot_id
+stopifnot(length(id) == 1L, grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id))
+cfg <- readRDS(path("config", "project.rds"))
+set.seed(cfg$seed)
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+frozen <- path(cfg$frozen, id)
+file02 <- path("data", "interim", "02_mapping", id, "mapping.rds")
+file03 <- path("data", "interim", "03_harmonization", id, "harmonized.rds")
+if (!all(file.exists(c(file02, file03)))) stop("Run stages 02 and 03 for this snapshot.")
+z <- readRDS(file03)
+m <- readRDS(file02)
+info <- z$input_manifest
+manifest <- file.path(frozen, "manifest.csv")
+book <- path("data", "extraction", info$workbook)
+stopifnot(nrow(info) == 1L, info$snapshot == id, z$parameters$snapshot_id == id,
+          sha(file02) == info$mapping_sha256, sha(manifest) == info$manifest_sha256,
+          sha(book) == info$workbook_sha256, info$workbook_sha256 == m$input_manifest$workbook_sha256)
+files <- read.csv(manifest, colClasses = "character")
+stopifnot(!anyDuplicated(files$path), !any(grepl("(^/|^[A-Za-z]:|[.][.]/)", files$path)))
+paths <- file.path(frozen, files$path)
+if (!all(file.exists(paths))) stop("Missing frozen file. Check stage 01.")
+files$observed_sha256 <- unname(vapply(paths, sha, ""))
+if (any(files$observed_sha256 != files$sha256)) stop("Frozen file checksum mismatch.")
+locate <- function(v, keys) {
+  i <- match(v, keys)
+  if (anyNA(i) || anyDuplicated(keys)) stop("Missing or ambiguous reference.")
+  i
+}
+has <- function(x) !is.na(x) & nzchar(trimws(x))
+join <- function(x) paste(sort(unique(x[has(x)])), collapse = " | ")
+group_rows <- function(x, by, fun) {
+  if (!nrow(x)) return(data.frame())
+  y <- do.call(rbind, lapply(split(x, by, drop = TRUE), fun))
+  rownames(y) <- NULL
+  y
+}
+tab <- function(x) knitr::kable(x, row.names = FALSE)
+src <- z$sources
+p <- z$provenance
+tr <- z$trial
+co <- z$cohort
+a <- z$activity
+th <- z$threshold
+b <- z$bleeding
+e <- z$events
+h <- z$historical
+r <- m$record_map
+tables <- z[c("trial", "cohort", "activity", "threshold", "bleeding", "events", "historical")]
+keys <- c("study_id", "cohort_id", "activity_id", "threshold_id", "bleeding_id", "event_id", "prediction_id")
+stopifnot(!anyDuplicated(src$source_id), !anyDuplicated(src$frozen_path),
+          all(src$sha256 == files$sha256[locate(src$frozen_path, files$path)]),
+          all(src$sha256 == z$raw$File_Index$sha256[locate(src$source_id, z$raw$File_Index$source_id)]),
+          setequal(src$source_id, m$source_map$source_id),
+          !anyDuplicated(r$target_id), !anyDuplicated(p$evidence_id), all(has(p$evidence_id)),
+          setequal(p$evidence_id, m$evidence_map$evidence_id),
+          all(co$study_id %in% tr$study_id), all(co$parent_cohort_id[has(co$parent_cohort_id)] %in% co$cohort_id))
+check_original <- function(x, sheet, key) {
+  original <- z$raw[[sheet]]
+  stopifnot(nrow(original) == nrow(x), all(names(original) %in% names(x)), !anyDuplicated(x[[key]]))
+  original <- original[locate(x[[key]], original[[key]]), ]
+  for (field in names(original)) {
+    v <- original[[field]]
+    typed <- x[[field]]
+    if (is.numeric(typed)) v <- as.numeric(v)
+    if (inherits(typed, "Date")) v <- as.Date(v, format = "%Y-%m-%d")
+    if (!isTRUE(all.equal(typed, v, check.attributes = FALSE))) {
+      stop("Source field changed in ", sheet, " / ", field)
+    }
+  }
+}
+check_original(p, "07_Provenance", "evidence_id")
+check_original(src, "File_Index", "source_id")
+check_original(z$review_log, "Review_Log", "issue_id")
+for (i in seq_along(tables)) {
+  x <- tables[[i]]
+  j <- locate(x[[keys[i]]], r$target_id)
+  check_original(x, x$target_table[1], keys[i])
+  stopifnot(!anyDuplicated(x$target_id), all(has(x$target_id)), all(x$target_id == r$target_id[j]),
+            all(x$target_table == r$target_table[j]), all(x$evidence_id == r$evidence_id[j]),
+            all(x$source_id == r$source_id[j]), all(x$hold == r$hold[j]),
+            all(x$decision == r$decision[j]), all(x$alternate == r$alternate[j]))
+  if (i >= 3L) {
+    use <- has(x$cohort_id)
+    if (any(!use)) stopifnot(i == 3L, all(!x$clinical[!use]), all(has(x$panel_id[!use])))
+    k <- locate(x$cohort_id[use], co$cohort_id)
+    stopifnot(all(x$study_id[use] == co$study_id[k]), all(x$family_id[use] == co$family_id[k]))
+  }
+}
+primary <- p[p$evidence_role == "primary", ]
+pr <- primary[locate(r$target_id, primary$target_id), ]
+stopifnot(setequal(unlist(lapply(tables, function(x) x$target_id)), r$target_id),
+          sum(vapply(tables, nrow, 0L)) == nrow(r), nrow(primary) == nrow(r),
+          all(pr$evidence_id == r$evidence_id), all(pr$source_id == r$source_id),
+          all(p$target_table == r$target_table[locate(p$target_id, r$target_id)]))
+s <- locate(p$source_id, src$source_id)
+trace <- p[c("target_table", "target_id", "evidence_id", "source_id", "evidence_role",
+             "field_scope", "locator", "pdf_page", "json_path", "extraction_method",
+             "verification_status", "release_date", "extraction_date", "verified_date")]
+trace$format <- src$format[s]
+trace$locator_ok <- has(p$locator) & has(p$raw_statistic) &
+  (trace$format != "pdf" | (!is.na(p$pdf_page) & p$pdf_page > 0)) &
+  (trace$format != "json" | has(p$json_path))
+trace$date_conflict <- (p$release_date > p$extraction_date & !is.na(p$release_date)) |
+  (!is.na(p$verified_date) & p$verified_date < p$extraction_date)
+trace$digitization_ok <- p$extraction_method != "digitized" |
+  (has(p$digitization_tool) & has(p$error_basis) & is.finite(p$digitization_error) & p$digitization_error >= 0)
+trace$missing_release_date <- is.na(p$release_date)
+```
+
+## 1. File integrity and evidence coverage
+
+The manifest hashes and input versions matched. A locator check confirms a
+recorded address. Manual source checks below cover specified passages only.
+A missing exact release date excludes a row from date-based backtesting.
+
+```{r coverage}
+knitr::kable(as.data.frame.matrix(table(trace$target_table, trace$evidence_role)))
+```
+
+## 2. Registry verification
+
+Registry paths use zero-based indices. Denominators are read by group ID
+within each outcome, with class-specific counts taking precedence. Registry
+time summaries are checked against their text fields. Module links receive
+a path and registration check without a numerical comparison.
+
+```{r registry}
+reg <- m$registration_map
+docs <- setNames(lapply(reg$source_id, function(k) {
+  jsonlite::read_json(file.path(frozen, src$frozen_path[match(k, src$source_id)]))
+}), reg$source_id)
+number <- function(x) if (length(x)) suppressWarnings(as.numeric(x[1])) else NA_real_
+same <- function(x, y) isTRUE(all.equal(as.numeric(x), as.numeric(y), tolerance = 1e-8))
+lookup_path <- function(doc, address) {
+  for (token in strsplit(address, ".", fixed = TRUE)[[1]]) {
+    field <- sub("[[].*$", "", token)
+    doc <- doc[[field]]
+    if (field != token) {
+      k <- as.integer(gsub("[^0-9]", "", substring(token, nchar(field) + 1))) + 1L
+      if (is.na(k) || k > length(doc)) return(NULL)
+      doc <- doc[[k]]
+    }
+    if (is.null(doc)) break
+  }
+  doc
+}
+denom <- function(obj, group) {
+  for (d in obj$denoms) {
+    for (v in d$counts) if (identical(v$groupId, group)) return(number(v$value))
+  }
+  NA_real_
+}
+pool <- setNames(tables, unique(vapply(tables, function(x) x$target_table[1], "")))
+registry_check <- function(i) {
+  doc <- docs[[p$source_id[i]]]
+  addr <- p$json_path[i]
+  node <- lookup_path(doc, addr)
+  nct <- doc$protocolSection$identificationModule$nctId
+  entry <- data.frame(evidence_id = p$evidence_id[i], target_id = p$target_id[i],
+    source_id = p$source_id[i], path_ok = !is.null(node), nct_ok = identical(nct, p$source_nct_id[i]),
+    measurement = grepl("measurements[", addr, fixed = TRUE), group_id = "",
+    group_ok = NA, field = "", original = NA_real_, extracted = NA_real_,
+    original_n = NA_real_, extracted_n = NA_real_, value_ok = NA, spread_ok = NA, n_ok = NA)
+  if (!entry$measurement || !entry$path_ok) return(entry)
+  x <- pool[[p$target_table[i]]]
+  x <- x[match(entry$target_id, x$target_id), ]
+  outcome <- lookup_path(doc, sub("[.]classes.*$", "", addr))
+  cl <- lookup_path(doc, sub("[.]categories.*$", "", addr))
+  entry$group_id <- node$groupId
+  entry$group_ok <- grepl(node$groupId, p$locator[i], fixed = TRUE) &&
+    node$groupId %in% vapply(outcome$groups, function(g) g$id, "")
+  entry$original_n <- denom(cl, node$groupId)
+  if (is.na(entry$original_n)) entry$original_n <- denom(outcome, node$groupId)
+  entry$extracted_n <- x$n_analyzed
+  entry$n_ok <- same(entry$original_n, entry$extracted_n) && !is.na(entry$original_n)
+  f <- switch(x$target_table,
+    "03_Activity" = if (outcome$paramType == "MEDIAN") "median" else "mean",
+    "04_Threshold" = if (grepl("percent", outcome$unitOfMeasure, ignore.case = TRUE)) "percent_raw" else
+      if (x$is_band) "n_category" else if (x$threshold_operator %in% c("ge", "gt")) "n_above" else "n_below",
+    "05_Bleeding" = "estimate",
+    "06_Events" = switch(x$event_metric, time_summary = "time_summary_raw",
+                         crude_risk = "risk_pct", "n_affected"))
+  entry$field <- f
+  entry$original <- number(node$value)
+  entry$extracted <- if (f == "time_summary_raw") number(sub(" .*", "", x[[f]])) else x[[f]]
+  entry$value_ok <- is.finite(entry$original) && same(entry$original, entry$extracted)
+  if (length(outcome$dispersionType) && has(outcome$dispersionType)) {
+    fields <- switch(outcome$dispersionType, "Standard Deviation" = "sd", "Standard Error" = "se",
+      "95% Confidence Interval" = c("lower_bound", "upper_bound"),
+      "Full Range" = c("minimum", "maximum"), "Inter-Quartile Range" = c("q1", "q3"))
+    if (length(fields) && all(fields %in% names(x))) {
+      vals <- if (length(fields) == 1L) number(node$spread) else
+        c(number(node$lowerLimit), number(node$upperLimit))
+      entry$spread_ok <- same(vals, unlist(x[fields]))
+    }
+  }
+  entry
+}
+registry <- do.call(rbind, lapply(which(has(p$json_path)), registry_check))
+registry$pass <- with(registry, path_ok & nct_ok & (!measurement |
+  (group_ok & value_ok & n_ok & !spread_ok %in% FALSE)))
+tab(as.data.frame(table(registry$measurement, registry$pass), responseName = "Links",
+                  dnn = c("Measurement", "Passed")))
+```
+
+## 3. Source-specific decisions
+
+Only tracking cohorts with an exact protocol identifier match and no posted
+results qualify for a replacement locator. The initial address is preserved.
+The FDA window rule below is tied to the reviewed document hash, physical page,
+table and visit. It never propagates to other populations or releases by date.
+A width around a named week does not define two exact endpoints.
+
+```{r decisions}
+registry$original_path <- p$json_path[match(registry$evidence_id, p$evidence_id)]
+registry$audit_path <- registry$original_path
+registry$corrected <- FALSE
+for (i in which(!registry$path_ok & !registry$measurement & registry$nct_ok)) {
+  j <- match(registry$target_id[i], co$cohort_id)
+  if (is.na(j) || co$cohort_role[j] != "tracking") next
+  doc <- docs[[registry$source_id[i]]]
+  addr <- "protocolSection.identificationModule.orgStudyIdInfo.id"
+  label <- lookup_path(doc, addr)
+  if (identical(doc$hasResults, FALSE) && identical(label, co$cohort_label[j]) &&
+      identical(label, p$raw_statistic[match(registry$evidence_id[i], p$evidence_id)])) {
+    registry$audit_path[i] <- addr
+    registry$corrected[i] <- TRUE
+  }
+}
+registry$verified <- (registry$pass | registry$corrected) %in% TRUE
+trace$audit_path <- trace$json_path
+trace$audit_path[match(registry$evidence_id, trace$evidence_id)] <- registry$audit_path
+trace$address_ok <- trace$locator_ok & !trace$evidence_id %in% registry$evidence_id[!registry$verified]
+trace$pass <- trace$address_ok & trace$digitization_ok & !trace$date_conflict
+trace$pass[is.na(trace$pass)] <- FALSE
+reviewed_pdf <- "1cdef3ead846fa9c0ba5e5b8beccaf3b3d82380d317c52643f1dbba586a7e6e7"
+footnote <- data.frame(month = c(6, 12, 24, 36), start = c(23, 49, NA, NA),
+                       end = c(26, 52, NA, NA), width = c(4, 4, 4, 6),
+                       center = c(NA, NA, 104, 156))
+w <- a[a$clinical, c("target_id", "evidence_id", "source_id", "cohort_id", "family_id",
+  "time_label", "time_unit", "time_value", "window_type", "nominal_year", "start_year",
+  "end_year", "phase", "time_conflict", "hold", "alternate")]
+j <- match(w$evidence_id, p$evidence_id)
+w$locator <- p$locator[j]
+w$page <- p$pdf_page[j]
+w$source_sha256 <- src$sha256[match(w$source_id, src$source_id)]
+k <- match(w$time_value, footnote$month)
+reviewed <- w$source_sha256 == reviewed_pdf & w$page == 52 & startsWith(w$locator, "Table 11 ") &
+  w$time_unit == "month" & w$window_type == "visit_window" & !is.na(k)
+k[!reviewed | is.na(reviewed)] <- NA_integer_
+w$width_weeks <- footnote$width[k]
+w$center_week <- footnote$center[k]
+w$review_start_week <- footnote$start[k]
+w$review_end_week <- footnote$end[k]
+w$audit_start <- w$start_year
+w$audit_end <- w$end_year
+fixed <- !is.na(w$review_end_week) & is.na(w$end_year) & is.na(w$start_year)
+w$audit_start[fixed] <- w$review_start_week[fixed] / z$parameters$weeks_per_year
+w$audit_end[fixed] <- w$review_end_week[fixed] / z$parameters$weeks_per_year
+w$decision <- ifelse(fixed, "table_footnote", ifelse(!is.na(w$audit_end), "as_extracted",
+              ifelse(!is.na(w$center_week), "width_only", "end_unresolved")))
+w$timing_ok <- !w$time_conflict & is.finite(w$audit_end) &
+  (is.na(w$audit_start) | w$audit_start <= w$audit_end)
+tab(as.data.frame(table(w$decision), responseName = "Records", dnn = "Window decision"))
+```
+
+## 4. Numerical consistency and denominators
+
+Participant counts are checked within the relevant cohort. Laboratory samples,
+episode counts, Kaplan-Meier probabilities and person-time have different
+denominators. An increase in observed participants at a later visit is allowed.
+Missing denominators are never replaced with the original arm size.
+
+```{r numbers}
+flag <- function(x, condition, code, action = "block") {
+  y <- x[which(condition), c("target_table", "target_id", "source_id", "evidence_id")]
+  y$code <- rep(code, nrow(y))
+  y$action <- rep(action, nrow(y))
+  y
+}
+count_fields <- c("n_enrolled", "n_treated", "n_cohort", "n_infused", "n_analyzed",
+  "n_observed", "n_imputed", "n_missing", "n_paired", "n_blq", "n_zero", "n_specimens",
+  "n_laboratories", "n_category", "n_above", "n_below", "n_total", "n_events",
+  "n_affected", "n_at_risk", "zero_bleed_n", "event_count", "overlap_n", "overlap_previous_n")
+check_values <- function(x) {
+  problems <- list()
+  for (f in intersect(names(x), count_fields)) {
+    v <- x[[f]]
+    problems[[f]] <- flag(x, !is.na(v) & (!is.finite(v) | v < 0 | v != trunc(v)), paste0("count_", f))
+  }
+  for (f in intersect(names(x), c("sd", "se", "iqr_width", "lloq", "person_years"))) {
+    problems[[f]] <- flag(x, x[[f]] < 0, paste0("negative_", f))
+  }
+  for (f in intersect(names(x), c("zero_bleed_pct", "risk_pct", "percent_raw", "interval_level_pct",
+                                 "proportion_above", "km_probability"))) {
+    cap <- if (f %in% c("proportion_above", "km_probability")) 1 else 100
+    problems[[f]] <- flag(x, x[[f]] < 0 | x[[f]] > cap, paste0("range_", f))
+  }
+  if ("lower_bound" %in% names(x)) {
+    problems$bounds <- flag(x, x$lower_bound > x$upper_bound, "reversed_interval")
+  }
+  if ("n_analyzed" %in% names(x)) {
+    human <- x$denominator_basis != "specimens"
+    problems$size <- flag(x, human & (x$n_analyzed > x$n_cohort | x$n_analyzed <= 0),
+                          "invalid_participant_denominator")
+    problems$components <- flag(x, x$n_observed > x$n_analyzed | x$n_imputed > x$n_analyzed |
+      x$n_observed + x$n_imputed != x$n_analyzed, "participant_accounting")
+    problems$missing <- flag(x, human & is.na(x$n_analyzed), "no_endpoint_n", "no_count_weight")
+    problems$time <- flag(x, x$time_conflict, "inconsistent_time")
+  }
+  do.call(rbind, problems)
+}
+quant <- a[c("minimum", "q1", "median", "q3", "maximum")]
+bad_order <- apply(quant, 1, function(v) any(diff(v[!is.na(v)]) < 0))
+issues <- do.call(rbind, lapply(tables, check_values))
+issues <- rbind(issues,
+  flag(tr, tr$n_treated > tr$n_enrolled, "treated_above_enrolled"),
+  flag(co, co$n_infused > co$n_cohort, "infused_above_cohort"),
+  flag(a, bad_order | a$mean < a$minimum | a$mean > a$maximum, "summary_order"),
+  flag(a, a$clinical & a$measure_type == "absolute" & (a$mean < 0 | a$median < 0 | a$minimum < 0),
+       "negative_absolute_activity"),
+  flag(a, a$n_blq > a$n_analyzed | a$n_zero > a$n_analyzed, "low_count_above_n"),
+  flag(a, a$clinical & a$assay_std == "unknown", "assay_unknown", "no_assay_model"),
+  flag(a, a$clinical & !a$target_id %in% w$target_id[w$timing_ok], "window_end", "no_time_training"),
+  flag(a, !a$clinical & (!has(a$pair_direction) | !is.finite(a$pair_estimate) |
+                          !has(a$panel_id)), "incomplete_calibration"),
+  flag(b, b$zero_bleed_n > b$n_analyzed | (b$metric_std == "ABR" & b$estimate < 0),
+       "invalid_bleeding_value"),
+  flag(e, e$n_affected > e$n_analyzed | e$n_affected > e$n_at_risk, "event_count_above_n"),
+  flag(e, e$event_metric == "KM_survival" & (is.na(e$km_probability) | !has(e$km_definition)),
+       "incomplete_survival"),
+  flag(r, r$hold, "inherited_hold", "hold"),
+  flag(r, r$field_conflict, "conflicting_field", "mask_field"),
+  flag(r, r$alternate, "alternate_release", "separate_version"),
+  flag(r, r$target_id %in% trace$target_id[!trace$pass], "source_check_failed"),
+  flag(r, has(r$cohort_id) & r$cohort_id %in% co$cohort_id[co$mapping_status == "review_overlap"],
+       "unresolved_overlap", "hold"))
+denominators <- do.call(rbind, lapply(list(a, th, b, e), function(x)
+  x[c("target_table", "target_id", "source_id", "cohort_id", "time_label", "denominator_basis",
+      "n_cohort", "n_analyzed", "n_observed", "n_imputed", "n_missing")]))
+denominators$unit <- ifelse(denominators$denominator_basis == "specimens", "specimens", "participants")
+denominators$unit[denominators$target_id %in% e$event_id[e$event_metric == "KM_survival"]] <- "risk_set"
+tab(as.data.frame(table(denominators$unit, is.na(denominators$n_analyzed)),
+  responseName = "Records", dnn = c("Unit", "Missing endpoint N")))
+```
+
+## 5. Rounding, category boundaries and summary sets
+
+For a percentage printed to d decimal places, the tolerance is half a unit
+in the last place. Ties are allowed on both sides. Integer ranges test
+feasibility only. No implied count enters the observations. An open endpoint
+on both adjacent bands is retained as a gap. Status categories contribute to
+the full denominator without being assigned a measured activity.
+
+```{r partitions}
+pct_check <- function(x, pct, n, count, digits) {
+  keep <- which(!is.na(pct))
+  recorded <- digits
+  fallback <- nchar(sub("^[^.]*[.]?", "", as.character(pct)))
+  digits[is.na(digits)] <- fallback[is.na(digits)]
+  tol <- 0.5 * 10^(-digits)
+  low <- pmax(0, ceiling((pct - tol) * n / 100 - 1e-8))
+  high <- pmin(n, floor((pct + tol) * n / 100 + 1e-8))
+  data.frame(target_id = x$target_id, source_id = x$source_id, percent = pct,
+    denominator = n, reported_count = count, digits = digits,
+    precision_basis = ifelse(is.na(recorded), "stored_digits", "reported"),
+    min_compatible = low, max_compatible = high,
+    feasible = n > 0 & low <= high & (is.na(count) | (count >= low & count <= high)))[keep, ]
+}
+precision <- function(x) pr$reported_decimals[match(x$target_id, pr$target_id)]
+pct <- rbind(pct_check(th, th$percent_raw, th$n_total, th$reported_n, th$rounding_precision),
+             pct_check(b, b$zero_bleed_pct, b$n_analyzed, b$zero_bleed_n, precision(b)),
+             pct_check(e, e$risk_pct, e$n_analyzed, e$n_affected, precision(e)))
+exclusive <- th[th$partition_type == "exclusive", ]
+partition <- group_rows(exclusive, exclusive$partition_id, function(x) {
+  bands <- x[x$is_band, ]
+  bands <- bands[order(bands$lower_std, bands$upper_std), ]
+  i <- seq_len(max(0, nrow(bands) - 1L))
+  left <- bands$upper_std[i]
+  right <- bands$lower_std[i + 1L]
+  both <- bands$upper_closed[i] + bands$lower_closed[i + 1L]
+  overlap <- any(left > right | (left == right & both == 2))
+  gap <- any(left < right | (left == right & both == 0))
+  dims <- c("cohort_id", "summary_set_id", "analysis_population", "assay_key", "unit_std",
+            "within_person", "nominal_year", "window_type", "denominator_basis", "n_total")
+  total <- x$n_total[1]
+  rows <- pct[pct$target_id %in% x$target_id, ]
+  counts <- all(!is.na(x$n_category))
+  percent <- all(is.na(x$n_category)) && nrow(rows) == nrow(x)
+  feasible <- if (counts) sum(x$n_category) == total else
+    percent && sum(rows$min_compatible) <= total && sum(rows$max_compatible) >= total
+  ok <- nrow(unique(x[dims])) == 1 && nrow(bands) > 0 && all(x$is_band | x$is_status) &&
+    all(bands$lower_std < bands$upper_std) && !overlap && total > 0 &&
+    feasible && all(rows$feasible)
+  data.frame(partition_id = x$partition_id[1], summary_set_id = x$summary_set_id[1],
+    source_id = join(x$source_id), n_total = total, n_classified = sum(bands$n_category),
+    n_status = sum(x$n_category[x$is_status]), count_sum = sum(x$n_category),
+    percent_sum = sum(x$percent_raw), basis = if (counts) "counts" else if (percent)
+      "percent_only" else "incomplete", overlap = overlap, internal_gap = gap,
+    pass = isTRUE(ok), members = join(x$target_id))
+})
+bad_part <- partition$partition_id[!partition$pass]
+single <- th[th$partition_type == "single", ]
+nested <- data.frame(lower_id = character(), higher_id = character(), pass = logical())
+strata <- c("summary_set_id", "cohort_id", "analysis_population", "denominator_basis",
+            "time_label", "within_person", "unit_std", "assay_key", "threshold_operator", "n_total")
+for (i in seq_len(nrow(single))) {
+  match_set <- Reduce("&", lapply(single[strata], function(v) v == v[i]))
+  for (j in which(match_set & single$threshold_value_std > single$threshold_value_std[i])) {
+    v <- single$reported_n[c(i, j)]
+    if (anyNA(v)) next
+    upper <- single$threshold_operator[i] %in% c("gt", "ge")
+    nested <- rbind(nested, data.frame(lower_id = single$target_id[i], higher_id = single$target_id[j],
+      pass = if (upper) v[1] >= v[2] else v[1] <= v[2]))
+  }
+}
+links <- z$threshold_links
+u <- match(links$threshold_id, th$target_id)
+v <- match(links$activity_id, a$target_id)
+limits_ok <- !is.na(th$start_year[u]) & !is.na(th$end_year[u]) &
+  th$start_year[u] == a$start_year[v] & th$end_year[u] == a$end_year[v]
+links$time_match <- links$same_nominal %in% TRUE | limits_ok %in% TRUE
+links$compatible <- !is.na(v) & links$same_n & links$same_unit_std & links$same_assay_key &
+  links$same_cohort_id & links$same_within_person & links$same_window_type & links$time_match
+links$compatible[is.na(links$compatible)] <- FALSE
+links$review <- ifelse(is.na(v), "no_shared_set",
+  ifelse(links$compatible, "shared_set_check_dependence", "check_definition"))
+links$candidates <- vapply(u, function(i) {
+  if (is.na(th$nominal_year[i])) return("")
+  keep <- a$clinical & a$measure_type == "absolute" & a$cohort_id == th$cohort_id[i] &
+    a$nominal_year == th$nominal_year[i] & a$unit_std == th$unit_std[i] &
+    a$assay_key == th$assay_key[i] & a$within_person == th$within_person[i]
+  join(a$target_id[which(keep)])
+}, "")
+links$review[is.na(v) & has(links$candidates)] <- "possible_match_no_auto_link"
+issues <- rbind(issues,
+  flag(r, r$target_id %in% pct$target_id[!pct$feasible %in% TRUE], "percentage_check", "review"),
+  flag(th, th$n_total <= 0 | th$reported_n > th$n_total | th$n_analyzed != th$n_total,
+       "threshold_denominator"),
+  flag(th, th$partition_id %in% bad_part, "invalid_partition"),
+  flag(th, th$target_id %in% c(nested$lower_id[!nested$pass], nested$higher_id[!nested$pass]),
+       "nonmonotone_counts"),
+  flag(th, th$target_id %in% links$threshold_id[!links$compatible], "summary_link", "no_direct_validation"),
+  flag(th, th$partition_id %in% partition$partition_id[partition$internal_gap],
+       "printed_boundary_gap", "preserve_operators"))
+tab(partition[c("partition_id", "n_total", "count_sum", "percent_sum", "basis", "internal_gap", "pass")])
+```
+
+## 6. Repeated reports, cohorts and assay pairs
+
+Stage 02 designations determine the preferred record within a repeated group.
+Different estimates from reports of the same participants never create extra
+independent samples. Matched alternative releases are available for sensitivity
+analysis as whole versions. No threshold operator is silently changed.
+
+```{r versions}
+reps <- r[has(r$review_group), ]
+versions <- group_rows(reps, reps$review_group, function(x) {
+  y <- pool[[x$target_table[1]]]
+  y <- y[match(x$target_id, y$target_id), ]
+  primary <- !x$hold & !x$alternate
+  fields <- intersect(c("mean", "sd", "median", "estimate", "lower_bound", "upper_bound",
+                        "n_category", "percent_raw"), names(y))
+  differs <- fields[vapply(y[fields], function(v) length(unique(v[!is.na(v)])) > 1L, logical(1))]
+  rule <- if (sum(primary) != 1L) "hold_for_selection" else
+    if (length(unique(y$n_analyzed)) > 1L) "different_denominators" else
+    if (any(x$extraction_method == "digitized")) "separate_digitization" else
+    if (length(differs)) "different_estimates" else "consistent_common_fields"
+  data.frame(review_group = x$review_group[1], selected = join(x$target_id[primary]),
+    other = join(x$target_id[!primary]), sources = join(y$source_id),
+    differing_fields = join(differs), decision = rule)
+})
+cells <- z$cell_review
+cells$review <- character(nrow(cells))
+for (idx in split(seq_len(nrow(cells)), cells$cell_key)) {
+  y <- a[match(cells$activity_id[idx], a$target_id), ]
+  labels <- tolower(y$time_label)
+  distinct <- any(grepl("peak activity", labels)) && any(grepl("steady-state", labels))
+  cells$review[idx] <- if (distinct) "distinct_estimands" else
+    if (sum(!y$hold & !y$alternate) > 1L) "select_one_source_profile" else "retain_version_priority"
+}
+links$version_candidate <- vapply(u, function(i) {
+  k <- which(a$clinical & a$measure_type == "absolute" & a$source_id == th$source_id[i] &
+    a$cohort_id == th$cohort_id[i] & a$time_label == th$time_label[i] &
+    a$unit_std == th$unit_std[i] & a$assay_key == th$assay_key[i] &
+    a$within_person == th$within_person[i] & a$window_type == th$window_type[i] &
+    a$analysis_population == th$analysis_population[i] & a$denominator_basis == th$denominator_basis[i] &
+    a$n_analyzed == th$n_total[i] & !a$hold)
+  if (length(k) == 1L && th$alternate[i]) a$target_id[k] else ""
+}, "")
+links$review[is.na(v) & has(links$version_candidate)] <- "same_release_alternate_candidate"
+pair <- a[has(a$pair_id), ]
+pairs <- group_rows(pair, pair$pair_id, function(x) {
+  group <- all(x$pair_basis == "group_only")
+  aligned <- nrow(unique(x[c("cohort_id", "unit_std", "measure_type", "nominal_year",
+    "start_year", "end_year", "window_type", "within_person")])) == 1L
+  valid <- if (group) aligned && nrow(x) >= 2 && length(unique(x$assay_key)) >= 2 else
+    all(!x$clinical & x$pair_basis == "same_specimens" & has(x$pair_direction) &
+        has(x$pair_statistic) & is.finite(x$pair_estimate))
+  data.frame(pair_id = x$pair_id[1], basis = join(x$pair_basis), members = join(x$activity_id),
+    group_n_differs = group && length(unique(x$n_analyzed)) > 1L,
+    any_hold = any(x$hold), any_alternate = any(x$alternate), pass = valid)
+})
+overlap <- m$cohort_overlap
+overlap$joint_use_review <- !startsWith(overlap$relation, "distinct_")
+stopifnot(all(c(overlap$cohort_a, overlap$cohort_b) %in% co$cohort_id))
+conflicts <- p[p$target_id %in% r$target_id[r$field_conflict],
+  c("target_id", "evidence_id", "source_id", "locator", "pdf_page", "field_scope", "raw_statistic")]
+masked <- r[r$field_conflict, c("target_id", "target_table", "conflict_fields")]
+for (i in seq_len(nrow(masked))) {
+  x <- pool[[masked$target_table[i]]]
+  pos <- match(masked$target_id[i], x$target_id)
+  for (field in trimws(strsplit(masked$conflict_fields[i], "[,|;]")[[1]])) {
+    if (!field %in% names(x)) stop("Unrecognized conflicting field.")
+    for (f in intersect(c(field, paste0(field, "_std")), names(x))) x[[f]][pos] <- NA
+  }
+  pool[[masked$target_table[i]]] <- x
+}
+hist <- h[c("target_id", "observed_table", "observed_id", "observed_field", "training_year",
+            "target_year", "observed_year", "publication_date", "observed_release", "hold")]
+hist$observation_found <- vapply(seq_len(nrow(h)), function(i) {
+  x <- pool[[h$observed_table[i]]]
+  j <- match(h$observed_id[i], x$target_id)
+  f <- h$observed_field[i]
+  !is.na(j) && f %in% names(x) && !is.na(x[[f]][j]) && !x$hold[j]
+}, logical(1))
+hist$scoring_ready <- with(hist, !hold & observation_found & training_year < target_year &
+  target_year == observed_year & publication_date < observed_release & h$unit_match &
+  h$alignment == "aligned") %in% TRUE
+bleed <- z$bleeding_screen
+bleed$review <- with(bleed, ifelse(is.na(same_n), "denominator_unknown",
+  ifelse(!same_n, "different_denominators",
+  ifelse(!same_limits %in% TRUE | !same_restart, "window_or_restart_review", "population_review"))))
+issues <- rbind(issues,
+  flag(r, r$review_group %in% versions$review_group[versions$decision == "hold_for_selection"],
+       "duplicate_selection", "hold"),
+  flag(a, a$activity_id %in% cells$activity_id[cells$review == "select_one_source_profile"],
+       "source_profile", "no_joint_weight"),
+  flag(a, a$pair_id %in% pairs$pair_id[!pairs$pass], "pair_definition", "no_pair"),
+  flag(h, !hist$scoring_ready, "forecast_requirements", "no_scoring"))
+tab(as.data.frame(table(links$review), responseName = "Threshold rows", dnn = "Link review"))
+```
+
+The original release includes multiple sources for some trial visits. Review
+these comparisons within family, population and source version. A group-only
+comparison never supplies an individual paired variance.
+
+```{r repeated}
+tab(versions)
+```
+
+## 7. Digitization and source checks
+
+When the extraction audit archive is present, both readings are checked against
+the archived deltas and the stored precision. A second reading of the same
+plot is a repeatability check. Digitized values remain a separate version.
+
+```{r digitization}
+archive <- path("data", "extraction", paste0("DURA_GT_Extraction_Audit_", id, ".zip"))
+digit <- a[a$extraction_method == "digitized",
+           c("target_id", "source_id", "time_label", "n_analyzed", "mean", "median", "q1", "q3")]
+digit$reads_verified <- digit$rounding_changes <- digit$cut_changes <- rep(NA, nrow(digit))
+read_chart <- function() {
+  tmp <- tempfile()
+  dir.create(tmp)
+  on.exit(unlink(tmp, recursive = TRUE))
+  member <- "audit/chart_reads.csv"
+  unzip(archive, files = c(member, "SHA256SUMS"), exdir = tmp)
+  hashes <- readLines(file.path(tmp, "SHA256SUMS"))
+  sums <- setNames(substr(hashes, 1, 64), substring(hashes, 67))
+  f <- file.path(tmp, member)
+  stopifnot(sums[[info$workbook]] == info$workbook_sha256, sums[[member]] == sha(f))
+  read.csv(f, stringsAsFactors = FALSE)
+}
+if (file.exists(archive) && nrow(digit)) {
+  readings <- read_chart()
+  readings <- readings[locate(digit$target_id, readings$activity_id), ]
+  stats <- c("mean", "median", "q1", "q3")
+  first <- as.matrix(readings[paste0("read1.", stats)])
+  second <- as.matrix(readings[paste0("read2.", stats)])
+  delta <- apply(abs(first - second), 1, max)
+  err <- pr$digitization_error[match(digit$target_id, pr$target_id)]
+  digit$max_delta <- delta
+  digit$reads_verified <- readings$source_id == digit$source_id &
+    readings$n == digit$n_analyzed & readings$visit == digit$time_label &
+    abs(delta - readings$max_abs_delta) < 1e-6 & abs(delta - err) < 1e-6 &
+    rowSums(abs(first - as.matrix(digit[stats])) > 0.05 + 1e-8) == 0
+  digit$rounding_changes <- rowSums(round(first, 1) != round(second, 1)) > 0
+  digit$cut_changes <- Reduce("|", lapply(z$parameters$cutpoints, function(k)
+    rowSums((first >= k) != (second >= k)) > 0))
+}
+issues <- rbind(issues,
+  flag(a, a$target_id %in% digit$target_id[!digit$reads_verified %in% TRUE], "plot_read_check", "no_plot_use"),
+  flag(a, a$target_id %in% digit$target_id[digit$rounding_changes | digit$cut_changes],
+       "plot_read_variation", "review_plot"))
+tab(as.data.frame(table(digit$reads_verified, useNA = "ifany"), responseName = "Records",
+                  dnn = "Plot reads verified"))
+```
+
+## 8. Analysis restrictions and time eligibility
+
+Descriptive records preserve the complete evidence base. Model-specific
+selection still requires a matching estimand, eligible cohort, source version
+and dependence structure. The time screen checks timing alone. It does not
+authorize joint weighting, calibration borrowing or use in historical forecasts.
+
+```{r restrict}
+rownames(issues) <- NULL
+gate <- r[c("target_id", "target_table", "source_id", "evidence_id", "study_id",
+            "cohort_id", "family_id", "eligibility", "review_group", "hold", "alternate",
+            "field_conflict", "conflict_fields", "decision", "verification_status")]
+marked <- function(actions) gate$target_id %in% issues$target_id[issues$action %in% actions]
+gate$blocked <- marked(c("block", "hold", "review"))
+gate$source_choice_needed <- marked("no_joint_weight")
+gate$exact_release_known <- !is.na(pr$release_date)
+gate$cohort_role <- co$cohort_role[match(gate$cohort_id, co$cohort_id)]
+gate$disposition <- "candidate"
+gate$disposition[gate$eligibility == "supporting" | gate$cohort_role %in% c("tracking", "excluded")] <- "context"
+gate$disposition[gate$target_id %in% a$activity_id[!a$clinical]] <- "calibration_only"
+gate$disposition[gate$alternate] <- "alternate"
+gate$disposition[gate$source_choice_needed & !gate$alternate] <- "source_selection"
+gate$disposition[gate$blocked] <- "hold"
+gate$restrictions <- vapply(gate$target_id, function(k) join(issues$action[issues$target_id == k]), "")
+gate$primary_candidate <- gate$disposition == "candidate"
+gate$primary_candidate[gate$target_table %in% c("01_Trial", "02_Cohort", "08_Historical")] <- FALSE
+time <- z$time_screen
+i <- locate(time$activity_id, w$target_id)
+time$original_relation <- time$window_relation
+time$start_year <- w$audit_start[i]
+time$end_year <- w$audit_end[i]
+time$window_decision <- w$decision[i]
+time$window_relation <- with(time, ifelse(!w$timing_ok[i], "unresolved",
+  ifelse(time_series_role == "baseline", "baseline",
+  ifelse(end_year <= cutoff_year, "by_cutoff",
+  ifelse(is.na(start_year), "ends_later",
+  ifelse(start_year > cutoff_year, "after_cutoff", "crosses_cutoff"))))))
+time$nominal_by_actual_later <- with(time, !is.na(nominal_year) & nominal_year <= cutoff_year &
+                                      !is.na(end_year) & end_year > cutoff_year)
+i <- locate(time$activity_id, gate$target_id)
+time$timing_pass <- time$window_relation == "by_cutoff"
+time$primary_time_screen <- time$timing_pass & gate$primary_candidate[i] &
+  time$time_series_role == "absolute" & !time$activity_id %in% a$activity_id[a$assay_std == "unknown"]
+time$exact_release_known <- gate$exact_release_known[i]
+audit_tables <- setNames(pool, names(tables))
+for (nm in names(audit_tables)) {
+  x <- audit_tables[[nm]]
+  j <- locate(x$target_id, gate$target_id)
+  audit_tables[[nm]] <- cbind(x, gate[j, c("disposition", "blocked", "restrictions",
+                                            "primary_candidate", "exact_release_known")])
+}
+i <- match(a$target_id, w$target_id)
+audit_tables$activity$audit_start_year <- w$audit_start[i]
+audit_tables$activity$audit_end_year <- w$audit_end[i]
+audit_tables$activity$window_decision <- w$decision[i]
+p$audit_path <- trace$audit_path
+log04 <- z$review_log
+log04$carry_forward <- log04$status %in% c("open", "deferred")
+stopifnot(nrow(gate) == nrow(r), all(gate$blocked[r$hold]),
+          !any(gate$primary_candidate & gate$alternate),
+          !any(time$timing_pass & (is.na(time$end_year) | time$end_year > time$cutoff_year)),
+          !any(time$primary_time_screen & (time$hold | time$alternate)),
+          !any(duplicated(gate$review_group[gate$primary_candidate & has(gate$review_group)])))
+knitr::kable(as.data.frame.matrix(table(gate$target_table, gate$disposition)))
+```
+
+## 9. Audit decision and reproducible release
+
+A release for descriptive analysis preserves the restrictions above. The
+target count includes study and cohort metadata. It is not an effective sample
+size. Only the audited tables carry the reviewed endpoints and field masks.
+The stage 03 input and the raw workbook stay unchanged.
+
+```{r release}
+# The verified workbook identifies the source files by their individual hashes.
+manual <- data.frame(source = character(), location = character(), finding = character())
+if (info$workbook_sha256 == "9b5ec320598b13be7d065cf081cd274e74ed15b23da504e3f3f71c1b453430fa") {
+  manual <- data.frame(
+    source = c("F35", "F33 and F35", "F40", "F44", "F42", "F08 and F20", "S03", "F04", "F56"),
+    location = c("Table 11, PDF 52", "Table 4, PDF 15 and Table 11, PDF 52",
+      "PDF 30", "Description module", "Identification module", "Table S1",
+      "Figure S4A, PDF 30", "FVIII activity, week 208", "Outcome 9"),
+    finding = c(
+      "Weeks 23 to 26 and 49 to 52 are explicit. Weeks 104 and 156 have widths only.",
+      "Month 12 rollover OSA Q1 differs at 20.4 and 21.4. Keep the field masked.",
+      "SynthASil means of 22.2 and 16.8 contradict the stated direction. Keep both on hold.",
+      "The extension covers two interventions. Keep the overlap hold.",
+      "The tracking identifier is 270-401. No results were posted.",
+      "The two all-period SD differences concern four-year and five-year follow-up.",
+      "The measured bands contain 5, 26 and 17 participants. Keep 4 and 2 in status categories.",
+      "The 17 early participants form a subset. Keep this release separate from the full cohort.",
+      "Peak and steady-state activity are distinct endpoints. The assay is unresolved."))
+}
+counts <- c(
+  "Frozen source files" = nrow(src), "Extracted targets" = nrow(gate),
+  "Evidence links" = nrow(p), "Primary evidence links" = nrow(primary),
+  "Registry links" = nrow(registry), "Registry measurements" = sum(registry$measurement),
+  "Registry values and denominators matched" = sum(registry$measurement & registry$value_ok & registry$n_ok, na.rm = TRUE),
+  "Corrected registry locators" = sum(registry$corrected),
+  "Unresolved registry checks" = sum(!registry$verified),
+  "Percentage checks" = nrow(pct), "Incompatible or incomplete percentages" = sum(!pct$feasible %in% TRUE),
+  "Exclusive partitions" = nrow(partition), "Failed partitions" = length(bad_part),
+  "Percent-only partitions" = sum(partition$basis == "percent_only"),
+  "Printed boundary gaps" = sum(partition$internal_gap),
+  "Compatible shared-set rows" = sum(links$compatible),
+  "Same-release alternate candidates" = sum(has(links$version_candidate)),
+  "Repeated groups from stage 02" = nrow(versions),
+  "Clinical activity windows recovered" = sum(fixed),
+  "Clinical activity windows pending" = sum(!w$timing_ok),
+  "Bleeding rows without endpoint N" = sum(is.na(b$n_analyzed)),
+  "Group comparisons with unequal N" = sum(pairs$group_n_differs),
+  "Plot records with verified repeat readings" = sum(digit$reads_verified %in% TRUE),
+  "Plot records crossing a cut between reads" = if (anyNA(digit$cut_changes)) NA else sum(digit$cut_changes),
+  "Held targets carried forward" = sum(gate$hold),
+  "Field conflicts masked" = nrow(masked),
+  "Nonalternate rows requiring source selection" = sum(gate$disposition == "source_selection"),
+  "New blocking targets" = length(unique(issues$target_id[issues$action == "block"])))
+summary04 <- data.frame(item = names(counts), value = unname(counts))
+ready <- !any(issues$action %in% c("block", "review")) && all(trace$pass) &&
+  all(registry$verified) && all(partition$pass) && all(nested$pass) &&
+  !any(versions$decision == "hold_for_selection")
+status <- if (ready) "descriptive_release_with_restrictions" else "review_required"
+inputs <- data.frame(snapshot = id, status = status, plan = "DURA-GT v2.0",
+  extraction = info$workbook, workbook_sha256 = sha(book), manifest_sha256 = sha(manifest),
+  mapping_sha256 = sha(file02), harmonized_sha256 = sha(file03),
+  audit_archive_sha256 = if (file.exists(archive)) sha(archive) else NA_character_,
+  schema_sha256 = digest::digest(lapply(z$raw, names), algo = "sha256"),
+  code_sha256 = if (is.null(input)) NA_character_ else sha(input))
+result <- c(audit_tables, list(provenance = p, sources = src, review_log = log04,
+  source_checks = files, evidence_checks = trace, registry_checks = registry,
+  manual_checks = manual, denominator_checks = denominators, percentage_checks = pct,
+  partition_checks = partition, nested_checks = nested, threshold_links = links,
+  threshold_bounds = z$threshold_bounds, duplicate_groups = versions, activity_cells = cells,
+  cohort_overlap = overlap, pair_checks = pairs, bleeding_checks = bleed,
+  forecast_checks = hist, field_conflicts = conflicts, window_review = w,
+  time_screen = time, digitization = digit, restrictions = issues, target_status = gate,
+  input_manifest = inputs, run_summary = summary04))
+out <- path("data", "interim", "04_quality_audit", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+for (nm in names(result)) {
+  write.csv(result[[nm]], file.path(out, paste0(nm, ".csv")), row.names = FALSE,
+            na = "", fileEncoding = "UTF-8")
+}
+capture.output(sessionInfo(), file = path(cfg$logs, paste0("04_session_", id, ".txt")))
+dest <- file.path(out, "audited.rds")
+saveRDS(result, dest, version = 3)
+stopifnot(identical(readRDS(dest), result))
+hash <- sha(dest)
+writeLines(paste(hash, " audited.rds"), file.path(out, "SHA256SUMS"))
+if (ready) {
+  archive_dir <- file.path(out, "releases")
+  dir.create(archive_dir, showWarnings = FALSE)
+  frozen_name <- paste0("audited_", format(Sys.Date(), "%Y%m%d"), "_", substr(hash, 1, 12), ".rds")
+  locked <- file.path(archive_dir, frozen_name)
+  if (!file.exists(locked)) {
+    stopifnot(file.copy(dest, locked))
+    Sys.chmod(locked, mode = "0444")
+  }
+  stopifnot(sha(locked) == hash)
+}
+tab(summary04)
+```
+
+Release decision **`r status`**.
+
+The archived RDS includes the issue log, provenance and audit decisions.
+Use the target status table for descriptive denominators. Retain the
+source-selection flags before pooling or fitting any candidate model.
+
+```{r end}
+if (nrow(manual)) tab(manual)
+if (is.null(input)) print(summary04, row.names = FALSE)
+if (!ready) stop("Review the audit tables before stage 05.")
+```

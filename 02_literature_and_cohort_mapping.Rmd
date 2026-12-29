@@ -1,0 +1,409 @@
+---
+title: "DURA-GT | 02 Literature and cohort mapping"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+  workbook: ""
+---
+
+This stage links publications, clinical cohorts and assay panels to the source snapshot.
+It preserves the original estimates, all versions and the review log. Numerical
+harmonization and selection of comparable visits belong to stages 03 and 04.
+
+## 1. Identify and verify the inputs
+
+Use the project root or its Rmd folder. If several dated workbooks exist, supply
+the exact file name in the workbook parameter. The empty template is ignored.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(error = FALSE, echo = FALSE)
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (!file.exists(path("config", "project.rds"))) stop("Open the DURA-GT project and run 00 first.")
+cfg <- readRDS(path("config", "project.rds"))
+set.seed(cfg$seed)
+if (is.null(input)) params <- list(snapshot_id = "v1", workbook = "")
+id <- params$snapshot_id
+stopifnot(length(id) == 1L, grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id))
+frozen <- path(cfg$frozen, id)
+extraction <- path("data", "extraction")
+book <- params$workbook
+if (!nzchar(book)) {
+  files <- list.files(extraction, pattern = "[.]xlsx$")
+  book <- files[startsWith(files, paste0("Raw_Data_Extraction_", id, "_"))]
+}
+if (length(book) != 1L || basename(book) != book ||
+    !file.exists(file.path(extraction, book))) {
+  stop("Select one dated workbook in data/extraction using params$workbook.")
+}
+xlsx <- file.path(extraction, book)
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+read_csv <- function(f) read.csv(f, colClasses = "character", na.strings = NULL,
+                                 fileEncoding = "UTF-8-BOM", check.names = FALSE)
+check_key <- function(v, label) {
+  if (anyNA(v) || any(!nzchar(v)) || anyDuplicated(v)) stop("Invalid key in ", label)
+}
+lookup <- function(x, key, label) {
+  j <- match(x, key)
+  if (anyNA(j)) stop("Unmatched ", label, ": ", paste(unique(x[is.na(j)]), collapse = ", "))
+  j
+}
+manifest <- read_csv(file.path(frozen, "manifest.csv"))
+check_key(manifest$path, "manifest")
+stopifnot("source_registry.csv" %in% manifest$path)
+for (i in seq_len(nrow(manifest))) {
+  f <- file.path(frozen, manifest$path[i])
+  if (!file.exists(f) || sha(f) != manifest$sha256[i]) stop("Snapshot mismatch: ", f)
+}
+registry <- read_csv(file.path(frozen, "source_registry.csv"))
+check_key(registry$source_id, "source registry")
+stopifnot(all(registry$frozen_path %in% manifest$path),
+          all(registry$sha256 == manifest$sha256[match(registry$frozen_path, manifest$path)]))
+```
+
+```{r read-inputs}
+sheets <- c("01_Trial", "02_Cohort", "03_Activity", "04_Threshold", "05_Bleeding",
+            "06_Events", "07_Provenance", "08_Historical", "File_Index", "Review_Log")
+keys <- c("study_id", "cohort_id", "activity_id", "threshold_id", "bleeding_id",
+          "event_id", "evidence_id", "prediction_id", "source_id", "issue_id")
+
+# The companion CSV export is usable only when all ten files and the workbook match.
+read_inputs <- function() {
+  if (requireNamespace("readxl", quietly = TRUE)) {
+    return(lapply(sheets, function(s) as.data.frame(
+      readxl::read_excel(xlsx, sheet = s, col_types = "text", .name_repair = "check_unique")
+    )))
+  }
+  archive <- file.path(extraction, paste0("DURA_GT_Extraction_Audit_", id, ".zip"))
+  if (!file.exists(archive)) stop("Install readxl or supply the matching audit ZIP.")
+  tmp <- tempfile()
+  dir.create(tmp)
+  on.exit(unlink(tmp, recursive = TRUE))
+  members <- paste0("raw/", sheets, ".csv")
+  unzip(archive, files = c("SHA256SUMS", members), exdir = tmp)
+  hashes <- readLines(file.path(tmp, "SHA256SUMS"))
+  expected <- setNames(substr(hashes, 1, 64), substring(hashes, 67))
+  paths <- file.path(tmp, members)
+  if (!identical(unname(expected[c(book, members)]), unname(vapply(c(xlsx, paths), sha, "")))) {
+    stop("The archive and workbook differ. Install readxl to read the selected workbook.")
+  }
+  lapply(paths, read_csv)
+}
+raw <- setNames(read_inputs(), sheets)
+for (i in seq_along(raw)) {
+  x <- raw[[i]]
+  x[is.na(x)] <- ""
+  x <- x[rowSums(x != "") > 0, , drop = FALSE]
+  if (!keys[i] %in% names(x)) stop("Missing key in ", sheets[i])
+  check_key(x[[keys[i]]], sheets[i])
+  raw[[i]] <- x
+}
+tr <- raw[["01_Trial"]]
+co <- raw[["02_Cohort"]]
+src <- raw[["File_Index"]]
+ev <- raw[["07_Provenance"]]
+issues <- raw[["Review_Log"]]
+reg <- registry[lookup(src$source_id, registry$source_id, "source"), ]
+stopifnot(nrow(registry) == nrow(src), all(src$snapshot_id == id),
+          all(reg$sha256 == src$sha256), all(reg$frozen_path == src$frozen_path),
+          all(reg$type == src$format), all(ev$source_id %in% src$source_id))
+knitr::kable(data.frame(Snapshot = id, Workbook = book, Sources = nrow(src)))
+```
+
+## 2. Parent studies and extensions
+
+Each trial retains its original parent ID. A product can appear in multiple trials.
+A registry that covers several interventions or substudies is linked only to the
+extracted subset. Family membership flags potential dependence. Root cohorts are
+used to identify lead-in links. They do not define the final analysis population.
+
+```{r families}
+check_key(tr$nct_id[nzchar(tr$nct_id)], "parent NCT")
+stopifnot(all(nzchar(co$family_id)), all(nzchar(tr$product_id)),
+          all(tr$study_id %in% co$study_id))
+ti <- lookup(co$study_id, tr$study_id, "cohort study")
+co$parent_nct <- tr$nct_id[ti]
+co$product_id <- tr$product_id[ti]
+co$factor_type <- tr$factor_type[ti]
+co$eligibility <- tr$eligibility[ti]
+child <- nzchar(co$parent_cohort_id)
+parent <- lookup(co$parent_cohort_id[child], co$cohort_id, "parent cohort")
+stopifnot(all(co$study_id[child] == co$study_id[parent]),
+          all(co$family_id[child] == co$family_id[parent]))
+ancestor <- co$parent_cohort_id
+for (step in seq_len(nrow(co))) {
+  active <- nzchar(ancestor)
+  if (!any(active)) break
+  ancestor[active] <- co$parent_cohort_id[match(ancestor[active], co$cohort_id)]
+}
+if (any(nzchar(ancestor))) stop("Cycle in cohort parent links.")
+ext <- nzchar(co$extension_nct)
+if (any(ext & !child)) stop("An extension needs a parent cohort.")
+co$registry_nct <- ifelse(ext, co$extension_nct, co$parent_nct)
+co$mapping_status <- ifelse(co$overlap_status == "unclear", "review_overlap",
+  ifelse(co$eligibility != "eligible" | co$cohort_role %in% c("excluded", "tracking"),
+         "supporting", ifelse(ext, "linked_extension", "mapped")))
+co$reference_cohort <- co$mapping_status == "mapped" & !child &
+  co$overlap_status == "independent" & co$cohort_type %in% c("full_cohort", "dose_arm")
+
+js <- reg[reg$type == "json", ]
+check_key(js$nct_id, "registry NCT")
+nct_map <- unique(co[nzchar(co$registry_nct),
+                     c("registry_nct", "study_id", "parent_nct", "product_id")])
+check_key(nct_map$registry_nct, "NCT to study mapping")
+stopifnot(setequal(nct_map$registry_nct, js$nct_id))
+nct_map$source_id <- js$source_id[match(nct_map$registry_nct, js$nct_id)]
+nct_map$relationship <- ifelse(nct_map$registry_nct == nct_map$parent_nct,
+                              "parent", "extension_subset_only")
+nct_map$review_overlap <- nct_map$registry_nct %in%
+  co$registry_nct[co$mapping_status == "review_overlap"]
+stopifnot(all(src$nct_id[src$format == "json"] == reg$nct_id[reg$type == "json"]))
+knitr::kable(nct_map[nct_map$relationship != "parent", ])
+```
+
+## 3. Cohort overlap and lead-in records
+
+Within-family pairs stay linked. Explicit subset links take precedence over
+inferred overlap. Different arms and unconfirmed overlaps remain distinguishable.
+Lead-in links are established from trial eligibility text and the corresponding
+factor, without transferring baseline counts to a treatment cohort.
+
+```{r overlap}
+pairs <- if (nrow(co) >= 2L) combn(seq_len(nrow(co)), 2) else matrix(integer(), 2, 0)
+a <- pairs[1, ]
+b <- pairs[2, ]
+same <- co$family_id[a] == co$family_id[b]
+a <- a[same]
+b <- b[same]
+direct <- co$parent_cohort_id[a] == co$cohort_id[b] |
+          co$parent_cohort_id[b] == co$cohort_id[a]
+relation <- rep("shared_family_overlap_unknown", length(a))
+relation[co$cohort_type[a] == "dose_arm" & co$cohort_type[b] == "dose_arm"] <- "distinct_dose_arms"
+# Complementary groups use their reported definitions, never a match in sample sizes.
+strata <- list(enrollment = c("Rollover", "Direct enrollment"),
+               antibody = c("NAb positive", "NAb negative"),
+               steroids = c("With corticosteroids", "Without corticosteroids"),
+               prior_therapy = c("Prior prophylaxis", "Prior on-demand"),
+               lead_in_factor = c("FIX lead-in", "FVIII lead-in"))
+for (key in names(strata)) {
+  labels <- strata[[key]]
+  complementary <- (co$cohort_label[a] == labels[1] & co$cohort_label[b] == labels[2]) |
+                   (co$cohort_label[b] == labels[1] & co$cohort_label[a] == labels[2])
+  siblings <- co$study_id[a] == co$study_id[b] &
+              co$parent_cohort_id[a] == co$parent_cohort_id[b]
+  relation[complementary & siblings] <- paste0("distinct_", key)
+}
+relation[co$cohort_type[a] == "pooled" | co$cohort_type[b] == "pooled"] <- "pooled_population"
+relation[direct] <- "parent_and_child"
+relation[co$overlap_status[a] == "unclear" | co$overlap_status[b] == "unclear"] <- "review_overlap"
+overlap <- data.frame(cohort_a = co$cohort_id[a], cohort_b = co$cohort_id[b],
+                      relation, basis = co$family_id[a])
+lead <- which(co$cohort_type == "lead_in")
+for (i in which(co$reference_cohort)) {
+  j <- match(co$parent_nct[i], js$nct_id)
+  if (is.na(j) || !length(lead)) next
+  protocol <- jsonlite::read_json(file.path(frozen, js$frozen_path[j]))$protocolSection
+  criteria <- protocol$eligibilityModule$eligibilityCriteria
+  if (is.null(criteria)) next
+  for (k in lead) {
+    code <- tr$protocol_id[ti[k]]
+    if (!nzchar(code) || !grepl(code, criteria, fixed = TRUE)) next
+    if (!co$factor_type[i] %in% strsplit(co$cohort_label[k], " +")[[1]]) next
+    overlap <- rbind(overlap, data.frame(
+      cohort_a = co$cohort_id[k], cohort_b = co$cohort_id[i], relation = "lead_in",
+      basis = paste(js$source_id[j], "eligibilityModule.eligibilityCriteria", code)))
+  }
+}
+knitr::kable(as.data.frame(table(overlap$relation)), col.names = c("Relationship", "Pairs"))
+```
+
+## 4. Reports, source versions and record links
+
+Only main articles with the same normalized DOI share an article key. Supplements,
+protocols and regulatory reviews retain their own source IDs. Keep all locators,
+even for duplicate reports. An unresolved tie requires review.
+
+```{r publications}
+src$doi_clean <- tolower(sub("^(https?://(dx[.])?doi[.]org/|doi: *)", "",
+                             trimws(src$doi), ignore.case = TRUE))
+article <- src$source_type == "article" & !nzchar(src$parent_source_id)
+src$report_id <- src$source_id
+src$report_role <- ifelse(article, "main_article", src$source_type)
+stopifnot(all(src$parent_source_id %in% c("", src$source_id)))
+groups <- split(which(article & nzchar(src$doi_clean)),
+                src$doi_clean[article & nzchar(src$doi_clean)])
+for (g in groups[lengths(groups) > 1L]) {
+  chosen <- g[src$review_status[g] == "included"]
+  if (length(chosen) != 1L || !all(src$review_status[setdiff(g, chosen)] == "supporting")) {
+    src$report_role[g] <- "review_same_doi"
+    next
+  }
+  src$report_id[g] <- src$source_id[chosen]
+  src$report_role[setdiff(g, chosen)] <- "duplicate_article"
+}
+src$publication_group <- src$report_id
+attached <- nzchar(src$parent_source_id)
+src$publication_group[attached] <- src$report_id[match(src$parent_source_id[attached], src$source_id)]
+src$anchor_nct <- src$nct_id
+inherit_nct <- attached & !nzchar(src$nct_id)
+src$anchor_nct[inherit_nct] <- src$nct_id[match(src$parent_source_id[inherit_nct], src$source_id)]
+knitr::kable(src[src$report_role %in% c("duplicate_article", "review_same_doi"),
+                 c("source_id", "doi_clean", "report_id", "report_role")])
+```
+
+```{r provenance}
+# A composite key avoids collisions between tables. Allow external assay panels.
+record_tables <- c(1:6, 8)
+records <- do.call(rbind, lapply(record_tables, function(i) {
+  x <- raw[[i]]
+  cid <- if (i == 1) rep("", nrow(x)) else x$cohort_id
+  panel <- if (i == 3) x$record_basis == "calibration_only" & nzchar(x$panel_id) else FALSE
+  if (i != 1 && any(!nzchar(cid) & !panel)) stop("Missing clinical cohort in ", sheets[i])
+  stopifnot(all(cid %in% c("", co$cohort_id)))
+  j <- match(cid, co$cohort_id)
+  study <- if (i == 1) x$study_id else co$study_id[j]
+  data.frame(target_table = sheets[i], target_id = x[[keys[i]]], evidence_id = x$evidence_id,
+             cohort_id = cid, study_id = study, family_id = co$family_id[j],
+             product_id = tr$product_id[match(study, tr$study_id)],
+             record_type = if (i == 3) x$record_basis else sheets[i])
+}))
+tag <- function(x) paste(x$target_table, x$target_id, sep = "/")
+rk <- tag(records)
+check_key(rk, "target records")
+idx <- lookup(tag(ev), rk, "provenance target")
+primary <- ev$evidence_role == "primary"
+stopifnot(all(tabulate(idx[primary], nbins = nrow(records)) == 1L),
+          all(records$evidence_id[idx[primary]] == ev$evidence_id[primary]))
+ev <- cbind(ev, records[idx, c("study_id", "family_id", "product_id", "cohort_id", "record_type")])
+ev$report_id <- src$report_id[match(ev$source_id, src$source_id)]
+pi <- match(records$evidence_id, ev$evidence_id)
+records <- cbind(records, ev[pi, c("source_id", "report_id", "decision", "verification_status",
+                                    "evidence_grade", "extraction_method", "release_raw")])
+records$field_conflict <- rk %in% tag(ev)[ev$evidence_role == "conflicting"]
+conflict <- ev[ev$evidence_role == "conflicting", ]
+records$conflict_fields <- vapply(rk, function(k) {
+  paste(unique(conflict$field_scope[tag(conflict) == k]), collapse = ", ")
+}, "", USE.NAMES = FALSE)
+records$mapping_status <- co$mapping_status[match(records$cohort_id, co$cohort_id)]
+records$mapping_status[records$target_table == "01_Trial"] <- "study_metadata"
+records$mapping_status[records$record_type == "calibration_only" &
+                       !nzchar(records$cohort_id)] <- "external_panel"
+records$eligibility <- tr$eligibility[match(records$study_id, tr$study_id)]
+records$eligibility[records$mapping_status == "external_panel"] <- "calibration_only"
+records$hold <- records$decision %in% c("hold", "excluded", "duplicate") |
+  records$verification_status %in% c("held", "disputed") |
+  records$mapping_status %in% "review_overlap" |
+  records$source_id %in% src$source_id[src$report_role %in% c("review_same_doi", "duplicate_article")]
+records$alternate <- records$decision == "alternate" | records$extraction_method == "digitized"
+# A field-level dispute does not invalidate the other statistics on the same row.
+stopifnot(all(paste(issues$table_name, issues$record_id, sep = "/") %in%
+               c(rk, paste0("File_Index/", src$source_id), paste0("07_Provenance/", ev$evidence_id))))
+```
+
+## 5. Source-to-study mapping and duplicate review
+
+The evidence links support many-to-many relations. File-level NCT metadata
+supplements the links for reports without extracted estimates. A source can
+contribute assay evidence for several studies.
+
+```{r source-map}
+linked <- unique(ev[!is.na(ev$study_id), c("source_id", "study_id")])
+s <- which(nzchar(src$anchor_nct))
+ref <- data.frame(source_id = src$source_id[s],
+                  study_id = nct_map$study_id[match(src$anchor_nct[s], nct_map$registry_nct)])
+if (anyNA(ref$study_id)) stop("Review file-level NCT links outside the study map.")
+links <- unique(rbind(linked, ref))
+pair_key <- function(z) paste(z$source_id, z$study_id, sep = "/")
+links$via_evidence <- pair_key(links) %in% pair_key(linked)
+links$via_nct <- pair_key(links) %in% pair_key(ref)
+links$report_id <- src$report_id[match(links$source_id, src$source_id)]
+links$trial_name <- tr$trial_name[match(links$study_id, tr$study_id)]
+links$product_id <- tr$product_id[match(links$study_id, tr$study_id)]
+source_cohorts <- unique(ev[nzchar(ev$cohort_id),
+  c("source_id", "report_id", "study_id", "cohort_id", "family_id", "product_id")])
+articles <- unique(links[links$source_id %in% src$source_id[article],
+                         c("report_id", "study_id", "trial_name", "product_id")])
+papers <- src[article & src$report_role != "duplicate_article", ]
+article_map <- merge(papers, articles, by = "report_id", all.x = TRUE, sort = FALSE)
+count <- function(x, key) tabulate(match(x, key), nbins = length(key))
+src$n_studies <- count(links$source_id, src$source_id)
+src$n_locators <- count(ev$source_id, src$source_id)
+tr$n_sources <- count(links$study_id, tr$study_id)
+tr$n_articles <- count(articles$study_id, tr$study_id)
+tr$n_cohorts <- count(co$study_id, tr$study_id)
+tr$n_families <- count(unique(co[c("study_id", "family_id")])$study_id, tr$study_id)
+co$n_records <- count(records$cohort_id[records$target_table != "02_Cohort"], co$cohort_id)
+stopifnot(all(src$n_studies[src$review_status == "included" & src$source_type == "registry"] > 0),
+          all(nzchar(records$mapping_status)), all(nzchar(records$eligibility)))
+
+# Flag repeated clinical cells across releases without choosing a preferred estimate.
+group_fields <- list(
+  "03_Activity" = c("assay", "reagent", "measure_type", "within_person", "mean_type", "unit_raw"),
+  "04_Threshold" = c("assay", "reagent", "category_type", "threshold_operator", "threshold_value",
+                     "upper_operator", "upper_value", "within_person", "unit_raw"),
+  "05_Bleeding" = c("period", "bleed_type", "bleed_definition", "metric", "estimation_method"),
+  "06_Events" = c("event_type", "event_definition", "event_metric")
+)
+records$review_group <- ""
+for (nm in names(group_fields)) {
+  x <- raw[[nm]]
+  by <- c("cohort_id", "time_origin", "time_label", "window_type", "analysis_population",
+          "denominator_basis", group_fields[[nm]])
+  signature <- do.call(paste, c(x[by], sep = "\034"))
+  repeated <- duplicated(signature) | duplicated(signature, fromLast = TRUE)
+  if (nm == "03_Activity") repeated <- repeated & x$record_basis == "clinical_activity"
+  labels <- match(signature, sort(unique(signature[repeated]), method = "radix"))
+  rows <- which(records$target_table == nm)
+  records$review_group[rows[repeated]] <- paste0(substr(nm, 1, 2), "_", labels[repeated])
+}
+review <- records[nzchar(records$review_group) | records$hold | records$field_conflict, ]
+knitr::kable(tr[c("study_id", "trial_name", "eligibility", "n_articles", "n_cohorts", "n_families")])
+```
+
+## 6. Publish the stage 03 inputs
+
+The record map contains one row per extracted target. Use the evidence map
+for provenance, never as the unit of analysis. Keep supporting studies, held
+records, overlapping populations and alternate releases separate during selection.
+
+```{r export}
+summary02 <- data.frame(
+  item = c("Source files", "Trial registrations", "Parent study entries",
+           "Eligible parent studies", "Supporting studies", "Cohort entries",
+           "Unique main articles", "Duplicate article files", "Extension registrations",
+           "Lead-in links", "Cohorts pending overlap review", "Extracted targets",
+           "Evidence links", "Held primary records", "Field conflicts", "Repeated cell groups"),
+  value = c(nrow(src), nrow(nct_map), nrow(tr), sum(tr$eligibility == "eligible"),
+            sum(tr$eligibility == "supporting"), nrow(co),
+            length(unique(src$report_id[article])), sum(src$report_role == "duplicate_article"),
+            sum(nct_map$relationship != "parent"), sum(overlap$relation == "lead_in"),
+            sum(co$mapping_status == "review_overlap"), nrow(records), nrow(ev),
+            sum(records$hold), sum(records$field_conflict),
+            length(unique(records$review_group[nzchar(records$review_group)])))
+)
+inputs <- data.frame(snapshot = id, workbook = book, workbook_sha256 = sha(xlsx),
+                     manifest_sha256 = sha(file.path(frozen, "manifest.csv")),
+                     reader = if (requireNamespace("readxl", quietly = TRUE)) "readxl" else "verified_csv")
+output <- list(study_map = tr, cohort_map = co, registration_map = nct_map,
+               article_study_map = article_map, source_cohort_map = source_cohorts,
+               source_map = src, source_study_map = links, cohort_overlap = overlap,
+               record_map = records, evidence_map = ev, duplicate_review = review,
+               review_log = issues, run_summary = summary02, input_manifest = inputs)
+out <- path("data", "interim", "02_mapping", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+for (nm in names(output)) {
+  write.csv(output[[nm]], file.path(out, paste0(nm, ".csv")),
+            row.names = FALSE, na = "", fileEncoding = "UTF-8")
+}
+saveRDS(output, file.path(out, "mapping.rds"))
+stopifnot(identical(readRDS(file.path(out, "mapping.rds")), output))
+capture.output(sessionInfo(), file = path(cfg$logs, paste0("02_session_", id, ".txt")))
+knitr::kable(summary02, col.names = c("Mapping check", "Count"))
+```

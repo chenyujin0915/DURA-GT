@@ -1,0 +1,636 @@
+---
+title: "DURA-GT | 05 Descriptive analysis and evidence coverage"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+  primary_cutoff: 3
+  primary_target: 5
+  primary_threshold: 5
+  min_early_visits: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE, fig.align = "center",
+                      fig.width = 9, fig.height = 5.8, dpi = 135, out.width = "100%")
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (is.null(input)) {
+  params <- list(snapshot_id = "v1", primary_cutoff = 3, primary_target = 5,
+                 primary_threshold = 5, min_early_visits = 2)
+}
+id <- params$snapshot_id
+cut <- params$primary_cutoff
+target <- params$primary_target
+threshold <- params$primary_threshold
+minimum <- params$min_early_visits
+stopifnot(length(id) == 1L, grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id),
+          cut > 0, target > cut, threshold > 0, minimum >= 2, minimum == floor(minimum))
+cfg <- readRDS(path("config", "project.rds"))
+set.seed(cfg$seed)
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+base04 <- path("data", "interim", "04_quality_audit", id)
+file04 <- file.path(base04, "audited.rds")
+hashfile <- file.path(base04, "SHA256SUMS")
+if (!all(file.exists(c(file04, hashfile)))) stop("Run stage 04 for this snapshot.")
+hash <- sha(file04)
+if (!identical(hash, substr(readLines(hashfile, n = 1), 1, 64))) stop("Stage 04 checksum mismatch.")
+z <- readRDS(file04)
+info <- z$input_manifest
+stopifnot(nrow(info) == 1L, info$snapshot == id, info$status == "descriptive_release_with_restrictions",
+          cut %in% z$time_screen$cutoff_year, threshold %in% z$threshold_bounds$cut_ge)
+has <- function(v) !is.na(v) & nzchar(trimws(as.character(v)))
+nd <- function(v) length(unique(v[has(v)]))
+join <- function(v) paste(sort(unique(v[has(v)])), collapse = " | ")
+pct <- function(n, d) ifelse(d > 0, round(100 * n / d, 1), NA_real_)
+grouped <- function(x, keys, fun) {
+  if (!nrow(x)) return(data.frame())
+  stopifnot(!anyNA(x[keys]))
+  g <- do.call(paste, c(x[keys], sep = "\r"))
+  y <- lapply(split(seq_len(nrow(x)), g), function(i) {
+    values <- fun(x[i, , drop = FALSE])
+    key_rows <- x[rep(i[1], nrow(values)), keys, drop = FALSE]
+    rownames(key_rows) <- NULL
+    cbind(key_rows, values)
+  })
+  ans <- do.call(rbind, y)
+  rownames(ans) <- NULL
+  ans
+}
+table05 <- function(x) {
+  titles <- gsub("_", " ", names(x), fixed = TRUE)
+  titles <- gsub("\\bsd\\b", "SD", titles)
+  titles <- gsub("\\biqr\\b", "IQR", titles)
+  knitr::kable(x, col.names = titles, row.names = FALSE, digits = 3, format = "html")
+}
+gate <- z$target_status
+stopifnot(!anyDuplicated(gate$target_id), !any(gate$primary_candidate &
+  (gate$blocked | gate$alternate | gate$hold | gate$source_choice_needed)))
+trial <- subset(z$trial, eligibility == "eligible")
+co <- subset(z$cohort, study_id %in% trial$study_id & disposition == "candidate")
+primary <- function(x) {
+  j <- match(x$target_id, gate$target_id)
+  stopifnot(!anyNA(j), !anyDuplicated(x$target_id), all(x$primary_candidate == gate$primary_candidate[j]))
+  keep <- x$primary_candidate
+  stopifnot(all(x$study_id[keep] %in% trial$study_id), all(x$cohort_id[keep] %in% co$cohort_id))
+  x[keep, , drop = FALSE]
+}
+clinical <- subset(z$activity, clinical)
+cal <- subset(z$activity, !clinical & !blocked & disposition == "calibration_only")
+ca <- primary(clinical)
+a <- subset(ca, phase == "post_infusion" & measure_type == "absolute")
+th <- primary(z$threshold)
+b <- primary(z$bleeding)
+e <- primary(z$events)
+stopifnot(nrow(a) > 0, all(a$clinical), all(a$time_series_role == "absolute"),
+          all(a$family_id == co$family_id[match(a$cohort_id, co$cohort_id)]))
+a$arith <- a$mean_type == "arithmetic" & is.finite(a$mean_std)
+a$mean_sd <- a$arith & is.finite(a$sd_std)
+a$quartiles <- is.finite(a$median_std) & is.finite(a$q1_std) & is.finite(a$q3_std)
+a$named_assay <- a$assay_std %in% c("CSA", "OSA")
+a$known_end <- is.finite(a$audit_end_year) & !a$time_conflict
+a$visit <- a$window_type %in% c("point", "visit_window")
+a$scheduled <- (a$visit | a$window_type == "annual") & is.finite(a$nominal_year)
+vis <- subset(a, scheduled & named_assay & arith)
+flow <- as.data.frame.matrix(table(gate$target_table, gate$disposition))
+flow <- data.frame(table = rownames(flow), flow, total = rowSums(flow), row.names = NULL)
+stopifnot(sum(flow$total) == nrow(gate))
+activity_flow <- grouped(z$activity, c("record_basis", "disposition", "time_series_role"),
+  function(x) data.frame(records = nrow(x), cohorts = nd(x$cohort_id), families = nd(x$family_id)))
+```
+
+```{r report-style, echo=FALSE, results='asis'}
+cat('
+<style>
+body { max-width: 1080px; margin: 36px auto; padding: 0 4%; font: 16px/1.52 system-ui, sans-serif; color: #183451; }
+h1 { font-size: 1.8em; line-height: 1.25; }
+h2 { font-size: 1.3em; margin-top: 2em; border-top: 2px solid #14777d; padding-top: .65em; }
+a { color: #096f78; }
+table { border-collapse: collapse; font-size: .86em; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: .42em .6em; border-bottom: 1px solid #dae4e9; overflow-wrap: anywhere; }
+th { background: #183451; color: white; }
+tr:nth-child(even) { background: #f1f7f7; }
+#TOC { padding: .4em; background: #f1f7f7; }
+@media (max-width: 820px) { table { display: block; overflow: auto; } th, td { min-width: 6em; } }
+</style>
+')
+```
+
+## 1. Evidence base and denominators
+
+Snapshot `r id` contains `r nrow(trial)` eligible parent studies and
+`r nd(trial$product_id)` products. The cohort map supplies family identifiers.
+Cohorts include dose groups and subsets. Neither cohort sizes nor visit
+denominators are added across reports. A record describes an aggregate estimate
+or a reported category, never an additional participant.
+
+```{r inventory}
+table05(flow)
+```
+
+The activity inventory has `r nrow(clinical)` clinical rows and `r nrow(cal)`
+calibration rows. Among `r nrow(ca)` candidate clinical rows, `r nrow(a)`
+describe absolute activity after infusion. All estimates below retain their
+reported measurement scale. A candidate label permits description. Model use
+depends on the endpoint-specific checks.
+
+```{r inventory-activity}
+table05(activity_flow)
+```
+
+## 2. Trial characteristics and reporting scope
+
+```{r trials}
+studies <- trial[c("study_id", "nct_id", "trial_name", "factor_type", "product_id",
+                   "product_name", "trial_phase", "n_enrolled", "n_treated")]
+by_study <- function(x, v = x$study_id, fun = length) {
+  vapply(studies$study_id, function(s) fun(v[x$study_id == s]), numeric(1))
+}
+studies$family <- vapply(studies$study_id, function(s) join(co$family_id[co$study_id == s]), "")
+studies$cohorts <- by_study(co)
+studies$clinical <- by_study(ca)
+studies$absolute <- by_study(a)
+studies$change <- by_study(subset(ca, measure_type == "change_from_baseline"))
+studies$mean_sd <- by_study(subset(a, mean_sd))
+studies$full_summary <- by_study(subset(a, mean_sd & quartiles))
+studies$threshold_rows <- by_study(th)
+studies$threshold_sets <- by_study(th, th$summary_set_id, nd)
+studies$bleeding <- by_study(b)
+studies$events <- by_study(e)
+studies$assays <- vapply(studies$study_id, function(s) join(a$assay_std[a$study_id == s]), "")
+studies$last_mean_year <- by_study(vis, vis$nominal_year, function(v) if (length(v)) max(v) else NA_real_)
+studies <- studies[order(studies$factor_type, studies$trial_name), ]
+table05(studies[c("trial_name", "factor_type", "trial_phase", "n_treated", "absolute",
+                  "mean_sd", "threshold_sets", "bleeding", "last_mean_year")])
+```
+
+The last year requires a nominal visit or annual summary with a reported
+arithmetic mean and identified assay. A long median follow-up alone provides
+no fixed-year target. Blank values denote unavailable measurements.
+
+```{r sizes}
+size_summary <- function(v, basis) {
+  n <- v[is.finite(v)]
+  q <- if (length(n)) quantile(n, c(0, .25, .5, .75, 1), names = FALSE) else rep(NA_real_, 5)
+  data.frame(basis = basis, available = length(n), total = length(v), min_n = q[1],
+    q1 = q[2], median = q[3], q3 = q[4], max_n = q[5],
+    below_5 = sum(n < 5), below_10 = sum(n < 10))
+}
+sizes <- rbind(size_summary(trial$n_treated, "Treated per parent study"),
+               size_summary(co$n_cohort, "Cohort size"),
+               size_summary(a$n_analyzed, "Analyzed per activity record"),
+               size_summary(a$n_analyzed[a$nominal_year %in% target], "Target year record"))
+table05(sizes)
+```
+
+The last two rows describe the distribution of reported denominators.
+Each record receives equal weight. The small-cohort counts inform sensitivity
+analyses and do not remove studies.
+
+```{r profiles}
+profile <- function(x) data.frame(rows = nrow(x), families = nd(x$family_id),
+  cohorts = nd(x$cohort_id), products = nd(x$product_id), means = sum(x$arith),
+  mean_sd = sum(x$mean_sd), median_iqr = sum(x$quartiles), known_end = sum(x$known_end))
+assays <- grouped(a, c("factor_type", "assay_std", "unit_std"), profile)
+grades <- grouped(a, c("evidence_grade", "source_type", "extraction_method"), profile)
+cohorts <- grouped(a, c("study_id", "family_id", "cohort_id", "cohort_role"), profile)
+cohort_profile <- merge(co, cohorts, by = c("study_id", "family_id", "cohort_id", "cohort_role"),
+                        all.x = TRUE)
+for (f in setdiff(names(cohorts), names(co))) cohort_profile[[f]][is.na(cohort_profile[[f]])] <- 0
+table05(assays)
+table05(grades)
+```
+
+## 3. Completeness of reported activity summaries
+
+Rates describe the availability of fields among eligible records. They measure
+reporting coverage, not patient retention. A blank count does not imply zero
+events. Unreported assay reagents and unknown restart policies stay explicit.
+The SD check includes a reported zero. Dispersion is assessed separately among
+arithmetic means with at least two participants.
+
+```{r completeness}
+metrics <- function(x) {
+  all_rows <- rep(TRUE, nrow(x))
+  rate <- function(label, test, use = all_rows) {
+    valid <- use %in% TRUE
+    n <- sum(valid & test %in% TRUE)
+    data.frame(field = label, available = n, denominator = sum(valid),
+               missing = sum(valid) - n, percent = pct(n, sum(valid)))
+  }
+  multi <- x$arith & x$n_analyzed >= 2
+  rbind(
+    rate("Analyzed N", x$n_analyzed > 0),
+    rate("Assay class", x$named_assay),
+    rate("Named OSA reagent", has(x$reagent) & !x$reagent_mixed, x$assay_std == "OSA"),
+    rate("Nominal visit year", is.finite(x$nominal_year)),
+    rate("Audited window end", x$known_end),
+    rate("Any reported mean", is.finite(x$mean_std)),
+    rate("Arithmetic mean", x$arith),
+    rate("Arithmetic mean and SD", x$mean_sd),
+    rate("SD given arithmetic mean and N >= 2", x$mean_sd, multi),
+    rate("Median", is.finite(x$median_std)),
+    rate("Median with Q1 and Q3", x$quartiles),
+    rate("Arithmetic mean, SD and median", x$mean_sd & is.finite(x$median_std)),
+    rate("Mean, SD, median, Q1 and Q3", x$mean_sd & x$quartiles),
+    rate("Minimum and maximum", is.finite(x$minimum_std) & is.finite(x$maximum_std)),
+    rate("Explicit quantification limit", is.finite(x$lloq_std)),
+    rate("Below-limit handling", x$blq_policy != "unreported"),
+    rate("Restart handling", x$restart_policy %in% c("included", "excluded", "imputed", "censored")),
+    rate("Exogenous factor rule", has(x$exogenous_rule)),
+    rate("Imputation rule", has(x$imputation_rule)),
+    rate("Observed N reported separately", !is.na(x$n_observed)),
+    rate("Imputed N reported separately", !is.na(x$n_imputed)),
+    rate("Previous visit overlap N", !is.na(x$overlap_previous_n)),
+    rate("Exact public release date", x$exact_release_known))
+}
+coverage <- metrics(a)
+factor_coverage <- grouped(a, "factor_type", metrics)
+study_coverage <- grouped(a, "study_id", metrics)
+table05(coverage)
+```
+
+All five summaries are available in `r sum(studies$full_summary)` records
+from `r sum(studies$full_summary > 0)` parent studies. These summaries comprise
+the arithmetic mean, SD, median and both quartiles.
+
+```{r completeness-plot, fig.alt="Availability of activity summary fields by factor type."}
+plot_fields <- function() {
+  which_fields <- c("Analyzed N", "Assay class", "Arithmetic mean", "Arithmetic mean and SD",
+                    "Median", "Median with Q1 and Q3", "Audited window end", "Restart handling",
+                    "Below-limit handling", "Explicit quantification limit")
+  factors <- sort(unique(a$factor_type))
+  cols <- grDevices::colorRampPalette(c("#096F78", "#AC4A25"))(length(factors))
+  y <- rev(seq_along(which_fields))
+  old <- par(mar = c(4, 12.6, 3, 1.5), las = 1)
+  on.exit(par(old))
+  plot(NA, xlim = c(0, 100), ylim = c(0.45, length(y)+1.55), axes = FALSE, xlab = "", ylab = "")
+  abline(v = seq(0, 100, 20), col = "#E1E8EE")
+  abline(h = y, col = "#EDF0F4")
+  axis(1, at = seq(0, 100, 20), labels = paste0(seq(0, 100, 20), "%"), bty = "n")
+  axis(2, at = y, labels = which_fields, tick = FALSE, cex.axis = 0.85)
+  for (i in seq_along(factors)) {
+    d <- factor_coverage[factor_coverage$factor_type == factors[i], ]
+    points(d$percent[match(which_fields, d$field)], y + (i - mean(seq_along(factors))) * 0.27,
+           col = cols[i], pch = 15 + i, cex = 1.3)
+  }
+  legend("topleft", legend = paste0(factors, "  (", as.integer(table(factor(a$factor_type, factors))),
+         " rows)"), col = cols, pch = 15 + seq_along(factors), horiz = TRUE, bty = "n")
+  title("Availability of activity data by factor", adj = 0, col.main = "#183451")
+}
+if (!is.null(input)) plot_fields()
+```
+
+## 4. Assay and threshold evidence
+
+A group comparison counts once per pair ID, including comparisons with three
+methods. Its members must all pass the source and outcome filters. Equal group
+sizes do not establish individual pairing. Same-specimen calibration records
+remain separate from clinical contrasts.
+
+```{r paired}
+members <- subset(z$activity, pair_basis == "group_only" & has(pair_id))
+pairs <- grouped(members, "pair_id", function(x) {
+  ok <- x$activity_id %in% a$activity_id
+  data.frame(study_id = join(x$study_id), trial = join(x$trial_name), product_id = join(x$product_id),
+    family_id = join(x$family_id), cohort_id = join(x$cohort_id), members = join(x$activity_id),
+    records = nrow(x), assays = join(x$assay_std), reagents = join(x$reagent_std),
+    osa_csa = all(c("OSA", "CSA") %in% x$assay_std),
+    multiple_osa = nd(x$reagent_std[x$assay_std == "OSA" & has(x$reagent)]) >= 2,
+    same_n = if (anyNA(x$n_analyzed)) NA else nd(x$n_analyzed) == 1,
+    any_held = any(x$blocked), any_alternate = any(x$alternate),
+    all_candidate = all(ok), all_arithmetic = all(x$activity_id %in% a$activity_id[a$arith]),
+    paired_n_reported = all(!is.na(x$n_paired)))
+})
+pairs$pass04 <- z$pair_checks$pass[match(pairs$pair_id, z$pair_checks$pair_id)]
+complete_pairs <- subset(pairs, pass04 & all_candidate)
+paired_studies <- grouped(complete_pairs, c("trial", "product_id"), function(x)
+  data.frame(groups = nrow(x), osa_csa = sum(x$osa_csa), multiple_osa = sum(x$multiple_osa),
+    unequal_n = sum(!x$same_n, na.rm = TRUE), all_arithmetic = sum(x$all_arithmetic)))
+calibration <- grouped(cal, c("factor_type", "pair_statistic"), function(x)
+  data.frame(estimates = nrow(x), sources = nd(x$source_id), external = sum(!has(x$cohort_id)),
+             directions = join(x$pair_direction)))
+table05(paired_studies)
+table05(calibration[c("factor_type", "pair_statistic", "estimates", "sources", "external")])
+```
+
+A linked category row is one part of a distribution. Count distinct summary
+sets before assessing validation coverage. Equal denominators across
+different sets never create a link. Percent-only partitions retain rounding
+uncertainty. Strict inequalities stay as reported.
+
+```{r thresholds}
+links <- z$threshold_links
+j <- match(links$threshold_id, th$threshold_id)
+links$shared <- links$compatible & !is.na(j) & links$activity_id %in% a$activity_id
+links$set_id <- th$summary_set_id[j]
+shared <- links[links$shared, ]
+th$direct <- th$threshold_id %in% shared$threshold_id
+threshold_sets <- grouped(th, c("family_id", "trial_name", "cohort_id", "summary_set_id",
+  "unit_std", "assay_std"), function(x) {
+    linked <- shared$activity_id[shared$threshold_id %in% x$threshold_id]
+    data.frame(visit = join(x$time_label), categories = nrow(x), n_total = join(x$n_total),
+      reported_count = any(is.finite(x$reported_n)), reported_percent = any(is.finite(x$percent_raw)),
+      any_link = any(x$direct), all_linked = all(x$direct), activities = join(linked),
+      mean_sd = any(linked %in% a$activity_id[a$mean_sd]),
+      median_iqr = any(linked %in% a$activity_id[a$quartiles]))
+})
+bounds <- z$threshold_bounds
+bounds <- bounds[bounds$cut_ge == threshold, ]
+stopifnot(!anyDuplicated(bounds$partition_id))
+part <- grouped(subset(th, partition_type == "exclusive"), "partition_id", function(x) {
+  stopifnot(nd(x$summary_set_id) == 1L, nd(x$unit_std) == 1L)
+  data.frame(trial = join(x$trial_name), family_id = join(x$family_id), cohort = join(x$cohort_id),
+    visit = join(x$time_label), summary_set_id = x$summary_set_id[1], linked = all(x$direct),
+    linked_mean_sd = any(shared$activity_id[shared$threshold_id %in% x$threshold_id] %in%
+                         a$activity_id[a$mean_sd]))
+})
+part <- merge(part, bounds, by = c("partition_id", "summary_set_id"), all.x = TRUE)
+stopifnot(!anyNA(part$count_status), all(z$partition_checks$pass))
+part$exact_classified <- with(part, count_status == "reconciled" & n_ge_min == n_ge_max)
+part$exact_full <- with(part, exact_classified & n_status == 0 & n_total == n_classified)
+part$matched_exact <- with(part, exact_full & linked & linked_mean_sd & unit_std == "IU_dL")
+single <- subset(th, partition_type == "single")
+single$direct_ge <- with(single, direct & unit_std == "IU_dL" & threshold_operator == "ge" &
+                         threshold_value_std == threshold & is.finite(n_above))
+single$direct_ge[is.na(single$direct_ge)] <- FALSE
+cut_sets <- unique(c(part$summary_set_id[part$linked & part$exact_full & part$unit_std == "IU_dL"],
+                     single$summary_set_id[single$direct_ge]))
+threshold_sets$exact_ge_full <- threshold_sets$summary_set_id %in% cut_sets
+table05(part[c("trial", "partition_id", "n_total", "n_classified", "n_ge_min", "n_ge_max",
+               "linked", "matched_exact")])
+```
+
+At the threshold of `r threshold` IU/dL, `r length(cut_sets)` directly linked sets
+have an exact count for the full denominator in the candidate data. These
+include single counts and disjoint bands. The last column above requires an
+exclusive partition, a linked arithmetic mean and SD, and an exact full-group
+count. Missing or contaminated results and lack of efficacy are status
+categories. Neither is assigned a measured value.
+
+## 5. Observed follow-up and temporal validation coverage
+
+The visit inventory includes reported arithmetic means after infusion.
+Individual, window-based and annual summaries retain separate definitions.
+Exact nominal years are used without rounding nearby visits. No last value
+is carried forward.
+
+```{r visits}
+visit_fields <- c("trial_name", "family_id", "product_id", "cohort_id", "cohort_label",
+  "factor_type", "unit_std", "assay_std", "reagent_std", "window_type", "within_person",
+  "denominator_basis", "restart_policy")
+series <- grouped(vis, visit_fields, function(x) data.frame(
+  n_visits = nd(x$nominal_year), n_ends = nd(x$nominal_year[x$known_end]),
+  first_year = min(x$nominal_year), last_year = max(x$nominal_year),
+  min_n = min(x$n_analyzed), max_n = max(x$n_analyzed), activity_ids = join(x$activity_id)))
+calendar <- grouped(vis, c("factor_type", "nominal_year", "window_type", "assay_std", "unit_std"),
+                    function(x) data.frame(families = nd(x$family_id), products = nd(x$product_id),
+                      cohorts = nd(x$cohort_id), records = nrow(x), mean_sd = sum(x$mean_sd),
+                      known_end = sum(x$known_end)))
+annual <- subset(vis, nominal_year > 0 & nominal_year == floor(nominal_year))
+milestones <- grouped(annual, "nominal_year", function(x) {
+  fixed <- x$visit
+  data.frame(families = nd(x$family_id), products = nd(x$product_id), cohorts = nd(x$cohort_id),
+    records = nrow(x), visit_families = nd(x$family_id[fixed]),
+    annual_families = nd(x$family_id[!fixed]), visit_rows = sum(fixed),
+    annual_rows = sum(!fixed), known_end = sum(x$known_end), mean_sd = sum(x$mean_sd),
+    trials = join(x$trial_name))
+})
+milestones <- milestones[order(milestones$nominal_year), ]
+table05(milestones[setdiff(names(milestones), "trials")])
+```
+
+```{r followup-plot, fig.alt="Observed arithmetic means by trial, nominal year and window type."}
+plot_history <- function() {
+  names_y <- rev(studies$trial_name)
+  years <- seq_len(max(target, annual$nominal_year))
+  old <- par(mar = c(4, 11.2, 3, 1.6), las = 1)
+  on.exit(par(old))
+  plot(NA, xlim = c(0.7, max(years)+0.3), ylim = c(0.45, length(names_y)+1.8),
+       xlab = "Nominal year after infusion", ylab = "", axes = FALSE)
+  abline(h = seq_along(names_y), v = years, col = "#E6ECF0")
+  axis(1, at = years)
+  axis(2, at = seq_along(names_y), labels = names_y, tick = FALSE, cex.axis = 0.84)
+  d <- unique(annual[c("trial_name", "nominal_year", "visit", "known_end")])
+  key <- ifelse(d$visit, 1, 2)
+  shade <- c("#096F78", "#AC4A25")
+  y <- match(d$trial_name, names_y) + ifelse(d$visit, 0.23, -0.23)
+  points(d$nominal_year, y, pch = c(21, 22)[key], cex = 1.42, lwd = 1.7,
+         col = shade[key], bg = ifelse(d$known_end, shade[key], "white"))
+  legend("topleft", c("Visit or visit window", "Annual summary", "Open = end unresolved"),
+         pch = c(21, 22, 21), col = c(shade, "#37485B"), pt.bg = c(shade, "white"),
+         horiz = TRUE, bty = "n", cex = 0.87)
+  title("Reported means at integer years", adj = 0, col.main = "#183451")
+}
+if (!is.null(input)) plot_history()
+```
+
+Empty cells include studies reporting only intervals, change scores, early
+visits or threshold counts. Markers show coverage within a study. They do
+not establish that the same participants contributed at different times.
+
+## 6. Early evidence for later targets
+
+The screen asks whether at least `r minimum` distinct early visits contain
+arithmetic means in the same cohort, assay and reported reagent category.
+The stricter count also matches scale, population label, denominator basis,
+within-person summary, window type and restart code. It uses the audited
+window end for training and requires the target window to start after the
+cutoff. Unreported reagents or policies still need review. Availability of
+a source on a historical date is a separate question.
+
+```{r temporal}
+design <- unique(data.frame(cutoff = c(cut, 2, 2, 2, 5), horizon = c(target, 3, 4, 5, 7)))
+design <- subset(design, cutoff %in% z$time_screen$cutoff_year & horizon > cutoff)
+extra <- subset(z$activity, clinical & alternate & !blocked & phase == "post_infusion" &
+                measure_type == "absolute" & mean_type == "arithmetic" & is.finite(mean_std))
+matches <- function(x, row, fields) {
+  Reduce("&", lapply(fields, function(f) x[[f]] == row[[f]][1])) %in% TRUE
+}
+screen <- function(k, goal) {
+  early <- subset(vis, nominal_year <= k & nominal_year > 0)
+  later <- subset(vis, nominal_year == goal)
+  if (!nrow(later)) return(NULL)
+  ids <- with(z$time_screen, activity_id[cutoff_year == k & primary_time_screen])
+  alt <- subset(extra, nominal_year > 0 & nominal_year <= k)
+  do.call(rbind, lapply(seq_len(nrow(later)), function(i) {
+    row <- later[i, ]
+    core <- c("cohort_id", "assay_std", "reagent_std", "window_type", "within_person")
+    x <- early[matches(early, row, core), ]
+    units <- x$unit_std == row$unit_std
+    same <- units & matches(x, row, c("denominator_basis", "analysis_population", "restart_policy"))
+    eligible <- same & x$activity_id %in% ids
+    possible <- matches(alt, row, c(core, "unit_std"))
+    separate <- row$known_end && is.finite(row$audit_start_year) && row$audit_start_year > k
+    n <- nd(x$nominal_year[eligible])
+    dispersion <- nd(x$nominal_year[eligible & x$mean_sd & x$n_analyzed >= 2])
+    pass <- n >= minimum && separate
+    cause <- if (nd(x$nominal_year) < minimum) "few_early_means" else
+      if (nd(x$nominal_year[units]) < minimum) "scale_review" else
+      if (nd(x$nominal_year[same]) < minimum) "population_or_policy" else
+      if (!pass) "window_review" else if (!row$mean_sd || row$n_analyzed < 2 ||
+        dispersion < minimum) "limited_dispersion" else "screen_pass"
+    fields <- c("trial_name", "family_id", "cohort_id", "cohort_label", "product_id",
+      "activity_id", "assay_std", "reagent_std", "unit_std", "window_type", "n_analyzed",
+      "mean_std", "sd_std", "median_std", "source_id", "evidence_id", "evidence_grade")
+    data.frame(cutoff = k, target = goal, row[fields],
+      early_visits = nd(x$nominal_year), same_unit = nd(x$nominal_year[units]),
+      matched_visits = nd(x$nominal_year[same]), timed_visits = n,
+      timed_with_sd = dispersion, target_separate = separate, time_match = pass,
+      with_dispersion = pass && row$mean_sd && row$n_analyzed >= 2 && dispersion >= minimum,
+      cutoff_visit_present = any(eligible & x$nominal_year == k),
+      early_ids = join(x$activity_id), timed_ids = join(x$activity_id[eligible]),
+      alternative_ids = join(alt$activity_id[possible]), reason = cause)
+  }))
+}
+screens <- do.call(rbind, Map(screen, design$cutoff, design$horizon))
+rownames(screens) <- NULL
+validation <- do.call(rbind, lapply(seq_len(nrow(design)), function(i) {
+  x <- screens[screens$cutoff == design$cutoff[i] & screens$target == design$horizon[i], ]
+  ok <- x$with_dispersion
+  data.frame(design[i, ], target_rows = nrow(x), observed_families = nd(x$family_id),
+    timing_families = nd(x$family_id[x$time_match]), families_with_sd = nd(x$family_id[ok]),
+    visit_families_with_sd = nd(x$family_id[ok & x$window_type != "annual"]),
+    cohorts_with_sd = nd(x$cohort_id[ok]), series_with_sd = sum(ok),
+    at_cutoff_with_sd = nd(x$family_id[ok & x$cutoff_visit_present]),
+    trial_names = join(x$trial_name[ok]))
+}))
+focus <- screens[screens$cutoff == cut & screens$target == target, ]
+table05(validation[c("cutoff", "horizon", "target_rows", "observed_families",
+                     "timing_families", "families_with_sd", "cohorts_with_sd", "series_with_sd")])
+```
+
+A second screen asks whether each endpoint and at least `r minimum` eligible
+training visits also have a reported SD and N of at least two. The check
+describes the support for dispersion estimation. It does not set an exclusion
+rule for subsequent models. Multiple assays and windows in the same participants
+do not supply independent validation samples.
+
+```{r primary-targets}
+table05(focus[c("trial_name", "cohort_id", "assay_std", "window_type", "unit_std",
+                "n_analyzed", "mean_std", "timed_visits", "reason")])
+```
+
+### Observed means at the two nominal years
+
+Rows below describe published values, including unresolved windows. The join
+requires the same cohort, assay, unit, window, population and restart code.
+Denominators may change. No comparison represents a within-person change or
+a model prediction. The time screen above governs subsequent eligibility.
+
+```{r observed}
+match_fields <- c(visit_fields, "analysis_population")
+obs_cols <- c(match_fields, "activity_id", "source_id", "n_analyzed", "mean_std", "sd_std",
+              "median_std", "known_end", "audit_end_year")
+observed <- merge(vis[vis$nominal_year == cut, obs_cols], vis[vis$nominal_year == target, obs_cols],
+                  by = match_fields, suffixes = c("_early", "_target"))
+observed$early_in_window <- observed$known_end_early & observed$audit_end_year_early <= cut
+observed$cutoff <- rep(cut, nrow(observed))
+observed$target <- rep(target, nrow(observed))
+table05(observed[c("trial_name", "cohort_id", "assay_std", "window_type", "unit_std",
+                   "n_analyzed_early", "mean_std_early", "n_analyzed_target", "mean_std_target")])
+```
+
+## 7. Bleeding, intercurrent events and historical forecasts
+
+The endpoint-specific denominator is assessed separately for each metric.
+A cohort and year overlap alone cannot establish matching populations, risk
+intervals or restart rules. Event counts and survival estimates use different
+risk sets. No forecast is scored here.
+
+```{r clinical}
+bleeding <- grouped(b, c("metric_std", "period", "estimation_method"), function(x)
+  data.frame(rows = nrow(x), families = nd(x$family_id), n_reported = sum(!is.na(x$n_analyzed)),
+    person_years = sum(!is.na(x$person_years)), counts = sum(!is.na(x$event_count)),
+    zero_counts = sum(!is.na(x$zero_bleed_n)), activity_links = sum(has(x$activity_id)),
+    pending = sum(x$alignment == "pending")))
+events <- grouped(e, c("event_type", "event_metric"), function(x)
+  data.frame(rows = nrow(x), families = nd(x$family_id), affected_n = sum(!is.na(x$n_affected)),
+             at_risk_n = sum(!is.na(x$n_at_risk)), survival = sum(!is.na(x$km_probability))))
+abr <- subset(b, metric_std == "ABR")
+activity_bleed <- subset(z$bleeding_checks, activity_id %in% a$activity_id & bleeding_id %in% b$bleeding_id)
+table05(bleeding)
+table05(events)
+```
+
+## 8. Reproducible outputs
+
+The RDS stores descriptive tables and record identifiers for verification.
+The audited stage 04 database remains the input for later analyses. No values
+are imputed, no assay conversion is estimated and no patient-level observations
+are reconstructed.
+
+```{r publication}
+counts <- c(
+  "Eligible parent studies" = nrow(trial), "Eligible study families" = nd(co$family_id),
+  "Products" = nd(trial$product_id), "Eligible cohort entries after holds" = nrow(co),
+  "Clinical activity before restrictions" = nrow(clinical), "Calibration estimates" = nrow(cal),
+  "Candidate clinical activity" = nrow(ca), "Post-infusion absolute activity" = nrow(a),
+  "Families with absolute activity" = nd(a$family_id), "Cohorts with absolute activity" = nd(a$cohort_id),
+  "Arithmetic means" = sum(a$arith), "Arithmetic means with SD" = sum(a$mean_sd),
+  "Medians with both quartiles" = sum(a$quartiles), "Known window ends" = sum(a$known_end),
+  "Series with multiple nominal visits" = sum(series$n_visits >= minimum),
+  "Complete clinical assay groups" = nrow(complete_pairs),
+  "Families with assay groups" = nd(complete_pairs$family_id),
+  "Products with assay groups" = nd(complete_pairs$product_id),
+  "Group comparisons with unequal denominators" = sum(!complete_pairs$same_n, na.rm = TRUE),
+  "Candidate threshold rows" = nrow(th), "Threshold summary sets" = nd(th$summary_set_id),
+  "Compatible threshold rows" = nrow(shared), "Distinct linked sets" = nd(shared$set_id),
+  "Linked exact full-group threshold sets" = length(cut_sets),
+  "Linked exact partitions with mean and SD" = sum(part$matched_exact),
+  "Candidate bleeding outcomes" = nrow(b), "ABR estimates" = nrow(abr),
+  "ABR estimates with endpoint N" = sum(is.finite(abr$n_analyzed)),
+  "Candidate intercurrent events" = nrow(e),
+  "Historical predictions ready to score" = sum(z$forecast_checks$scoring_ready),
+  "Families with primary target means" = nd(focus$family_id),
+  "Families passing time and dispersion screens" = nd(focus$family_id[focus$with_dispersion]))
+summary05 <- data.frame(item = names(counts), value = unname(counts))
+stopifnot(sum(studies$absolute) == nrow(a), sum(studies$clinical) == nrow(ca),
+          sum(assays$rows) == nrow(a), sum(grades$rows) == nrow(a),
+          sum(bleeding$rows) == nrow(b), sum(events$rows) == nrow(e),
+          sum(threshold_sets$categories) == nrow(th), !anyDuplicated(shared$threshold_id),
+          all(coverage$available + coverage$missing == coverage$denominator),
+          all(screens$timed_visits <= screens$matched_visits),
+          all(screens$matched_visits <= screens$same_unit),
+          all(screens$same_unit <= screens$early_visits),
+          all(!screens$with_dispersion | screens$time_match),
+          all(!screens$time_match | screens$target_separate),
+          !any(a$hold | a$alternate | a$blocked), sha(file04) == hash)
+index <- a[c("activity_id", "study_id", "family_id", "cohort_id", "product_id",
+             "source_id", "evidence_id", "evidence_grade", "assay_std", "reagent_std",
+             "unit_std", "time_label", "nominal_year", "audit_start_year", "audit_end_year",
+             "window_type", "within_person", "mean_type", "n_analyzed", "arith", "mean_sd",
+             "quartiles", "known_end", "scheduled", "restrictions")]
+inputs <- data.frame(snapshot = id, source = "audited.rds", input_sha256 = hash,
+  code_sha256 = if (is.null(input)) NA_character_ else sha(input),
+  cutoff = cut, target = target, threshold = threshold, minimum_early_visits = minimum)
+result <- list(run_summary = summary05, input_manifest = inputs, record_flow = flow,
+  activity_flow = activity_flow, trial_characteristics = studies, cohorts = cohort_profile,
+  denominator_summary = sizes, observed_means = observed,
+  activity_index = index, assay_coverage = assays, evidence_grade = grades,
+  completeness = coverage, completeness_by_factor = factor_coverage,
+  completeness_by_study = study_coverage, assay_groups = pairs, pairs_by_study = paired_studies,
+  calibration = calibration, threshold_sets = threshold_sets, exclusive_partitions = part,
+  single_thresholds = single, visit_calendar = calendar, series = series, annual_coverage = milestones,
+  validation_screen = screens, validation_summary = validation, primary_targets = focus,
+  bleeding_summary = bleeding, bleeding_review = activity_bleed, event_summary = events,
+  historical_review = z$forecast_checks)
+out <- path("data", "interim", "05_descriptive", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+for (nm in names(result)) {
+  write.csv(result[[nm]], file.path(out, paste0(nm, ".csv")),
+            row.names = FALSE, na = "", fileEncoding = "UTF-8")
+}
+dest <- file.path(out, "descriptive.rds")
+saveRDS(result, dest, version = 3)
+stopifnot(identical(readRDS(dest), result))
+writeLines(paste(sha(dest), " descriptive.rds"), file.path(out, "SHA256SUMS"))
+capture.output(sessionInfo(), file = path(cfg$logs, paste0("05_session_", id, ".txt")))
+if (is.null(input)) print(summary05, row.names = FALSE) else table05(summary05)
+```
