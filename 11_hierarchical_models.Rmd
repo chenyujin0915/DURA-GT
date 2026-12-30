@@ -1,0 +1,803 @@
+---
+title: "DURA-GT | 11 Hierarchical trajectory models"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot: "v1"
+  seed: 11301
+  chains: 4
+  warmup: 900
+  samples: 1500
+  adapt_delta: 0.97
+  max_depth: 12
+  moderate: 0.35
+  strong: 0.70
+  independent: 0.5
+  shift: 0.5
+  workers: 4
+  reuse: true
+---
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE, error=FALSE, message=FALSE, fig.width=9, fig.height=5)
+input <- knitr::current_input(dir=TRUE)
+if (!length(input) || !nzchar(input)) {
+  active <- tryCatch(rstudioapi::getSourceEditorContext()$path, error=function(e) NULL)
+  if (length(active) && file.exists(active) && grepl("^11_hierarchical_models",basename(active))) {
+    input <- active
+  } else {
+    paths <- file.path(c(".", "Rmd", "../Rmd"), "11_hierarchical_models.Rmd")
+    input <- paths[file.exists(paths)][1]
+    if (is.na(input) && interactive()) input <- file.choose()
+  }
+  if (!file.exists(input)) stop("Open the saved Stage 11 notebook in the project Rmd folder.")
+  params <- rmarkdown::yaml_front_matter(input)$params
+}
+input <- normalizePath(input, mustWork=TRUE)
+root <- dirname(input)
+while (!dir.exists(file.path(root,"data","interim","10_bayesian_trajectory_models"))) {
+  if (root==dirname(root)) stop("Stage 10 missing. Save this notebook under the project Rmd folder.")
+  root <- dirname(root)
+}
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+stopifnot(grepl("^[a-zA-Z0-9_-]+$",id))
+for (pkg in c("digest","jsonlite","posterior"))
+  if (!requireNamespace(pkg,quietly=TRUE)) stop("Install package ",pkg)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+base <- path("data","interim","10_bayesian_trajectory_models",id)
+out <- path("data","interim","11_hierarchical_models",id)
+cache <- file.path(out,"cache")
+for (d in c(cache,path("stan"))) dir.create(d,recursive=TRUE,showWarnings=FALSE)
+f10 <- file.path(base,"trajectory_models.rds")
+sums <- readLines(file.path(base,"SHA256SUMS"))
+stopifnot(identical(sha(f10),substr(sums[trimws(substring(sums,65))==basename(f10)],1,64)))
+x <- readRDS(f10)
+meta <- x$tables$input_manifest
+f9r <- path("R",paste0("09_aggregate_likelihood_",id,".R"))
+f10r <- path("R",paste0("10_trajectory_",id,".R"))
+stopifnot(meta$snapshot==id,sha(f9r)==meta$engine_sha256,sha(f10r)==meta$helper_sha256)
+source(f9r,local=TRUE)
+source(f10r,local=TRUE)
+stopifnot(identical(x$prior,prior10),identical(x$models,model10))
+tab <- function(a) knitr::kable(a,format="html",row.names=FALSE,digits=3)
+stan10 <- path("stan","10_trajectory.stan")
+stopifnot(file.exists(stan10),sha(stan10)==meta$stan_sha256)
+```
+
+<style>
+body {max-width:1100px;margin:32px auto;padding:0 4%;font:16px/1.55 system-ui,sans-serif;color:#193748}
+h2 {border-top:2px solid #0a7769;padding-top:.6em;margin-top:2em}
+table {display:block;overflow:auto;border-collapse:collapse;font-size:90%;white-space:nowrap}
+th,td {padding:.5em .75em;border-bottom:1px solid #ccdade}
+th {background:#173e54;color:white} tr:nth-child(even) {background:#f2f7fa}
+a {color:#076e62} pre {padding:1em;background:#f2f7fa;overflow:auto}
+</style>
+
+## What does sharing change?
+
+The estimand is the latent population mean on each cohort's own reference assay
+and unit at its planned horizon. Independent trajectories provide the comparator.
+Each analysis pairs two distinct cohorts of the same factor type. The unit of
+comparison is one target, one donor and one trajectory family. The same target
+can appear with different donors. The comparisons are dependent.
+
+### Early contrasts
+
+* **early_dose** compares the two 270-201 dose groups using years 1 and 3.
+  Both exclude year 2 because of imputation concerns. The groups differ in
+  visit definitions. Year 5 is a projection here, without outcome scoring.
+* **early_product** pairs ALTA with the higher dose of 270-201 at year 3.
+* **fix_visit** pairs HOPE-B and BENEGENE-2 at year 2. The last HOPE-B
+  training visit is month 24. Its original three-year plan uses exactly these
+  records. The target horizons remain years 5 and 3, respectively.
+
+### Separate sensitivity contrasts
+
+The dose, matched and locf analyses allow year 4. The latter two change
+year-2 handling. The fviii analysis uses the GENEr8-1 early-release variant
+with unresolved imputation timing. The fix_annual analysis pairs annual
+participant geometric means with visit-based summaries as a stress test.
+These five designs are excluded from the early summary and default interface.
+The AMT-061 early profile starts at week 6. It lacks a comparable post-year-one
+series here. Later variants and alternative versions never enter a second time
+within a joint fit. No release-date certification or validation outcome is used.
+
+```{r early}
+# Rebuild both covariance banks after truncation. Do not subset fitted kernels.
+early_ids <- c(low3="4E13_Y4_to_Y6", high3="6E13_omit_Y2_Y5")
+for (k in names(early_ids)) {
+  old <- early_ids[[k]]
+  s <- x$sets[[old]]
+  s$z <- subset(s$z,year<=3)
+  rownames(s$z) <- NULL
+  stopifnot(all(s$z$year==c(1,3)),nrow(s$z)==2,!any(s$z$annual))
+  s$origin <- 3
+  s$horizon <- 5
+  s$role <- "matched_early"
+  s$rule <- "08A selected CSA rows at years one and three"
+  x$sets[[k]] <- s
+  v <- resolve10(x,old,"M0")$bank
+  x$banks[[k]] <- bank10(s$z,v$grid,v$simulations,v$seed,v$rt,v$ra)
+}
+# The same HOPE-B records all end by month 24. Align the FIX visit scenario at two years.
+x$sets$hope2 <- x$sets$HOPE_3_5
+x$sets$hope2$origin <- 2
+stopifnot(max(x$sets$hope2$z$year)<=2)
+extra <- subset(x$links,split=="HOPE_3_5")
+extra$split <- "hope2"
+x$links <- rbind(x$links,extra)
+```
+
+
+```{r design}
+# Each row is a separate analysis. Never multiply evidence across rows.
+pairs <- data.frame(
+  scenario=c("dose","matched","locf","fviii","fix_visit","fix_annual"),
+  factor=c(rep("FVIII",4),rep("FIX",2)),
+  left=c("4E13_Y4_to_Y6","4E13_Y4_to_Y6","4E13_with_LOCF","ALTA_3_5","hope2","HOPE_3_5"),
+  right=c("6E13_omit_Y5","6E13_omit_Y2_Y5","6E13_omit_Y5","GEN_early","BENE_2_3","SPK_3_5"),
+  scope=c("Dose reference","Matched years","LOCF","Imputation sensitivity",
+          "Cross-product visits","Annual endpoint stress test"),stringsAsFactors=FALSE)
+pairs <- rbind(pairs,data.frame(scenario=c("early_dose","early_product"),factor="FVIII",
+  left=c("low3","ALTA_3_5"),right="high3",scope=c("Matched early doses","Early product contrast")))
+pairs$analysis <- ifelse(pairs$scenario %in% c("early_dose","early_product","fix_visit"),
+                         "Early","Sensitivity")
+factor_map <- c(CO023="FVIII",CO024="FVIII",CO054="FVIII",CO01A="FVIII",
+                CO09A="FIX",CO13A="FIX",CO12A="FIX")
+audit11 <- function(sets,group,map) {
+  cuts <- vapply(sets,function(s) s$origin,0)
+  z <- lapply(sets,function(s) s$z)
+  stopifnot(length(sets)==2L,!anyDuplicated(unlist(lapply(z,function(a) a$record))),
+            length(unique(unlist(lapply(z,function(a) a$cohort))))==2L)
+  for (s in sets) {
+    a <- s$z
+    stopifnot(length(unique(a$cohort))==1,all(map[a$cohort]==group),
+              length(unique(a$block))==1,length(unique(a$year))>=2,
+              s$anchor==min(a$year),s$reference %in% a$method,
+              all(a$year<=min(cuts)),s$horizon>s$origin)
+  }
+  invisible(TRUE)
+}
+sets11 <- function(x,r) x$sets[c(r$left,r$right)]
+ledger <- bind10(lapply(seq_len(nrow(pairs)),function(i) {
+  r <- pairs[i,]
+  ss <- sets11(x,r)
+  audit11(ss,r$factor,factor_map)
+  bind10(lapply(names(ss),function(k) {
+    s <- ss[[k]]
+    data.frame(scenario=r$scenario,split=k,origin=s$origin,horizon=s$horizon,
+               calendar=FALSE,s$z[c("record","trial","cohort","product","year","method","unit","annual")])
+  }))
+}))
+routing <- x$tables$training_plan[c("split","type","eligible","rule")]
+routing$uses <- vapply(routing$split,function(k) paste(unique(ledger$scenario[ledger$split==k]),collapse=", "), "")
+routing$uses[routing$uses==""] <- "No paired fit"
+stopifnot(!any(ledger$year>ledger$origin))
+bad <- sets11(x,pairs[1,])
+bad[[1]]$z$year[1] <- bad[[1]]$horizon
+stopifnot(inherits(try(audit11(bad,"FVIII",factor_map),silent=TRUE),"try-error"),
+          inherits(try(audit11(bad[c(2,2)],"FVIII",factor_map),silent=TRUE),"try-error"))
+tab(pairs)
+```
+
+## Factor-specific partial pooling
+
+For each non-level standardized coefficient j in the same model family,
+let z[c,j] = sqrt(r) u[j] + sqrt(1-r) e[c,j], with independent standard
+normal random effects. The Stan program integrates out u and sums over r.
+Conditional on r, the second coordinate given the first is normal with mean
+r z[1,j] and variance 1-r². This symmetric joint prior preserves both
+standard normal marginals. The grid is `r paste(c(0,params$moderate,params$strong),collapse=", ")`.
+The prior mass at zero is `r params$independent`. The positive levels split the
+remainder equally. With two cohorts, these are working assumptions. The posterior
+mass at zero measures support under this grid and prior.
+
+M1 shares the standardized log decay rate. M2 adds the plateau logit.
+M3 shares the slow log rate, mixture logit and log rate gap. M4 shares the
+slope and slope change. M0 has no eligible coordinates and serves as an
+unchanged control. Initial activity, assay offsets, distribution components
+and within-cohort covariance kernels stay cohort specific. Cross-product
+transfer assumes comparability of standardized time effects, including
+across different native units. No conversion of absolute activity is made.
+
+For each cohort, the Stage 09 quadratic log likelihood is evaluated for every
+shape component and marginalized by log-sum-exp. The two resulting log
+likelihoods are added conditional on the trajectories. This assumes disjoint
+participants and conditional independence across cohorts. The Stage 10
+within-cohort correlation assumptions are retained.
+
+```{r engine}
+pair_data11 <- function(blocks,model,prior,rho,mixing) {
+  stopifnot(length(blocks)==2L,model$id>0,all(rho>=0 & rho<1),rho[1]==0,
+            length(rho)==length(mixing),all(mixing>0),abs(sum(mixing)-1)<1e-10,
+            identical(blocks[[1]]$bank$grid,blocks[[2]]$bank$grid))
+  v <- lapply(blocks,function(b) data10(b$set,b$bank,model,prior))
+  join <- function(k) c(v[[1]][[k]],v[[2]][[k]])
+  N <- sum(join("N"))
+  J <- sum(join("J"))
+  K <- v[[1]]$K
+  H <- matrix(0,N,J)
+  linear <- matrix(0,2*K,N)
+  precision <- matrix(0,2*K,N*N)
+  index <- matrix(seq_len(N*N),N,N)
+  n <- j <- 0L
+  for (i in 1:2) {
+    d <- v[[i]]
+    ii <- n+seq_len(d$N)
+    kk <- (i-1)*K+seq_len(K)
+    if (d$J>0) H[ii,j+seq_len(d$J)] <- d$H
+    linear[kk,ii] <- d$linear_term
+    precision[kk,as.vector(index[ii,ii])] <- d$precision_flat
+    n <- n+d$N
+    j <- j+d$J
+  }
+  c(list(model_id=model$id,D=model$dimension,N=N,K=K,J=J,n_left=v[[1]]$N,
+         time=join("time"),H=H,mu_delta=join("mu_delta"),sd_delta=join("sd_delta"),
+         constant_term=join("constant_term"),linear_term=linear,precision_flat=precision,
+         L=length(rho),rho=rho,mixing=mixing),prior)
+}
+fit11 <- function(blocks,model,prior,rho,mixing,exe,settings,seed) {
+  dat <- pair_data11(blocks,model,prior,rho,mixing)
+  g <- blocks[[1]]$bank$grid
+  a <- sample10(dat,exe,settings,seed,g)
+  d <- a$draws
+  pr <- as.matrix(d[paste0("right_prob.",seq_len(dat$K))])
+  stopifnot(max(abs(rowSums(pr)-1))<1e-7)
+  u <- runif(nrow(d))
+  idx <- 1L+rowSums(u>t(apply(pr,1,cumsum))[,seq_len(ncol(pr)-1),drop=FALSE])
+  parts <- vector("list",2)
+  n <- j <- 0L
+  for (i in 1:2) {
+    b <- blocks[[i]]
+    v <- design10(b$set)
+    y <- d[c("chain","energy__","divergent__","treedepth__")]
+    grab <- function(prefix,k,offset) {
+      cols <- paste0(prefix,seq_len(k))
+      setNames(d[paste0(prefix,seq_len(k)+offset)],cols)
+    }
+    y <- cbind(y,grab("z.",dat$D,(i-1)*dat$D),grab("eta.",v$N,n))
+    if (v$J>0) y <- cbind(y,grab("delta.",v$J,j))
+    n <- n+v$N
+    j <- j+v$J
+    y$log_level <- prior$mu_level+prior$sd_level*y$z.1
+    y$log_lik <- if (i==1) d$ll_left else d$ll_right
+    y$shape <- if (i==1) d$shape else idx
+    y$conditional_log_cv <- if (i==1) d$conditional_log_cv else drop(pr %*% log(g$cv))
+    parts[[i]] <- list(draws=y,mass=if (i==1) a$mass else colMeans(pr),seed=seed)
+  }
+  list(parts=parts,pool=as.matrix(d[paste0("pool.",seq_along(rho))]))
+}
+```
+
+
+```{r stan}
+stan_text <- r"---(data {
+  int<lower=1,upper=4> model_id;
+  int<lower=2> D;
+  int<lower=2> N;
+  int<lower=1> K;
+  int<lower=0> J;
+  int<lower=1,upper=N-1> n_left;
+  vector<lower=0>[N] time;
+  matrix[N,J] H;
+  vector[J] mu_delta;
+  vector<lower=0>[J] sd_delta;
+  vector[2*K] constant_term;
+  matrix[2*K,N] linear_term;
+  matrix[2*K,N*N] precision_flat;
+  real mu_level;
+  real<lower=0> sd_level;
+  real mu_rate;
+  real<lower=0> sd_rate;
+  real mu_gap;
+  real<lower=0> sd_gap;
+  real<lower=0> sd_fraction;
+  real<lower=0> sd_slope;
+  real<lower=0> sd_change;
+  real<lower=0> knot;
+  int<lower=2> L;
+  vector<lower=0,upper=1>[L] rho;
+  simplex[L] mixing;
+}
+parameters {
+  vector[2*D] z;
+  vector[J] z_delta;
+}
+transformed parameters {
+  vector[J] delta = mu_delta + sd_delta .* z_delta;
+  vector[N] eta = H * delta;
+  vector[2*K] log_terms;
+  vector[L] lp_pool;
+  // Integrate a common standard-normal random effect per trajectory coordinate.
+  for (h in 1:L) {
+    real r = rho[h];
+    lp_pool[h] = log(mixing[h]);
+    for (j in 2:D)
+      lp_pool[h] += normal_lpdf(z[D+j] | r*z[j], sqrt(1-square(r)))
+                    - std_normal_lpdf(z[D+j]);
+  }
+  for (i in 1:N) {
+    int b = i <= n_left ? 0 : D;
+    eta[i] += mu_level + sd_level*z[b+1];
+    if (model_id == 4)
+      eta[i] += sd_slope*z[b+2]*time[i] + sd_change*z[b+3]*fmax(time[i]-knot,0);
+    else {
+      real rate = exp(mu_rate + sd_rate*z[b+2]);
+      if (model_id == 1) eta[i] -= rate*time[i];
+      else {
+        real share = inv_logit(sd_fraction*z[b+3]);
+        real slow = model_id == 3 ? rate : 0;
+        real fast = model_id == 3 ? rate + exp(mu_gap+sd_gap*z[b+4]) : rate;
+        eta[i] += log_mix(share,-slow*time[i],-fast*time[i]);
+      }
+    }
+  }
+  log_terms = constant_term + linear_term*eta
+              - 0.5*(precision_flat*to_vector(eta*eta'));
+}
+model {
+  z ~ std_normal();
+  z_delta ~ std_normal();
+  target += log_sum_exp(lp_pool);
+  target += log_sum_exp(head(log_terms,K)) + log_sum_exp(tail(log_terms,K));
+}
+generated quantities {
+  real ll_left = log_sum_exp(head(log_terms,K));
+  real ll_right = log_sum_exp(tail(log_terms,K));
+  simplex[K] prob = softmax(head(log_terms,K));
+  simplex[K] right_prob = softmax(tail(log_terms,K));
+  simplex[L] pool = softmax(lp_pool);
+})---"
+```
+
+
+```{r backend}
+stan_path <- path("stan","11_hierarchical.stan")
+if (!file.exists(stan_path) || !identical(readLines(stan_path),strsplit(stan_text,"\n")[[1]]))
+  writeLines(stan_text,stan_path)
+home <- Sys.getenv("CMDSTAN")
+if (!nzchar(home) && requireNamespace("cmdstanr",quietly=TRUE)) home <- cmdstanr::cmdstan_path()
+if (!file.exists(file.path(home,"makefile"))) stop("Set CMDSTAN or configure cmdstanr.")
+home <- normalizePath(home,winslash="/")
+version11 <- grep("^CMDSTAN_VERSION",readLines(file.path(home,"makefile")),value=TRUE)[1]
+exe <- compile10(stan_path,home)
+if (.Platform$OS.type=="windows")
+  Sys.setenv(PATH=paste(file.path(home,"stan/lib/stan_math/lib/tbb"),Sys.getenv("PATH"),sep=.Platform$path.sep))
+settings <- params[c("chains","warmup","samples","adapt_delta","max_depth")]
+stopifnot(settings$chains>=4,settings$samples>=500,settings$warmup>=300)
+rho <- c(0,params$moderate,params$strong)
+stopifnot(all(diff(rho)>0),max(rho)<1,params$independent>0,params$independent<1,params$shift>0)
+mixing <- c(params$independent,(1-params$independent)*c(.5,.5))
+jobs <- do.call(rbind,lapply(split(seq_len(nrow(pairs)),seq_len(nrow(pairs))>match("fix_annual",pairs$scenario)),function(ii) expand.grid(row=ii,model=x$models$model[x$models$id>0],stringsAsFactors=FALSE)))
+jobs$scenario <- pairs$scenario[jobs$row]
+jobs$key <- paste(jobs$scenario,jobs$model,sep="_")
+jobs$seed <- as.integer(params$seed+seq_len(nrow(jobs))*37L)
+blocks11 <- function(x,r,model) lapply(c(r$left,r$right),function(k) resolve10(x,k,model))
+run11 <- function(i) {
+  a <- jobs[i,]
+  b <- blocks11(x,pairs[a$row,],a$model)
+  m <- x$models[x$models$model==a$model,]
+  key <- digest::digest(list(pair_data11(b,m,x$prior,rho,mixing),settings,a$seed,
+         sha(stan_path),version11,meta$helper_sha256,body(fit11),R.version.string),algo="sha256")
+  f <- file.path(cache,paste0(key,".rds"))
+  if (params$reuse && file.exists(f)) return(readRDS(f))
+  fit <- fit11(b,m,x$prior,rho,mixing,exe,settings,a$seed)
+  tmp <- tempfile(tmpdir=cache)
+  saveRDS(fit,tmp)
+  if (file.exists(f)) file.remove(f)
+  stopifnot(file.rename(tmp,f))
+  fit
+}
+workers <- if (.Platform$OS.type=="windows" || interactive()) 1L else params$workers
+# Independent comparators for the two new training histories.
+single <- expand.grid(split=names(early_ids),model=x$models$model,stringsAsFactors=FALSE)
+single$seed <- as.integer(params$seed+10000L+seq_len(nrow(single))*37L)
+single$job <- paste(single$split,single$model,sep="_")
+exe10 <- compile10(stan10,home)
+run_single <- function(i) {
+  a <- single[i,]
+  s <- x$sets[[a$split]]
+  b <- x$banks[[a$split]]
+  m <- x$models[x$models$model==a$model,]
+  dat <- data10(s,b,m,x$prior)
+  h <- digest::digest(list(dat,settings,a$seed,sha(stan10),version11,meta$helper_sha256,
+                           R.version.string),algo="sha256")
+  f <- file.path(cache,paste0(h,".rds"))
+  if (params$reuse && file.exists(f)) return(readRDS(f))
+  fit <- sample10(dat,exe10,settings,a$seed,b$grid)
+  saveRDS(fit,f)
+  fit
+}
+singles <- parallel::mclapply(seq_len(nrow(single)),run_single,mc.cores=workers,
+                              mc.preschedule=FALSE,mc.set.seed=FALSE)
+ind_screen <- bind10(lapply(seq_len(nrow(single)),function(i) {
+  a <- single[i,]
+  b <- x$banks[[a$split]]
+  cbind(a,check10(singles[[i]],x$sets[[a$split]],a$model,b$grid,x$prior,settings$max_depth)$summary)
+}))
+if (!all(ind_screen$pass)) stop("Inspect independent fits: ",paste(ind_screen$job[!ind_screen$pass],collapse=", "))
+x$fits[single$job] <- singles
+x$links <- rbind(x$links,data.frame(split=single$split,model=single$model,key=single$split,
+                                   job=single$job,pass=ind_screen$pass))
+joint <- parallel::mclapply(seq_len(nrow(jobs)),run11,mc.cores=workers,
+                            mc.preschedule=FALSE,mc.set.seed=FALSE)
+failed <- vapply(joint,function(a) !is.list(a) || is.null(a$pool),TRUE)
+if (any(failed)) stop("Joint fit failed: ",paste(jobs$key[failed],collapse=", "),
+                      " ",as.character(joint[[which(failed)[1]]]))
+names(joint) <- jobs$key
+```
+
+## Sampling and implementation checks
+
+The screen covers both cohorts, log likelihoods, projections, conditional log CV,
+mixture probabilities and expected prior correlation. The criteria are R-hat
+below 1.01, bulk and tail ESS at least 400, minimum E-BFMI above 0.30,
+zero divergences and zero depth hits. Failed pairs are held. For each cohort
+20 draws are checked against the independent R likelihood evaluator. All
+draws are checked against the conditional normal density ratio.
+
+```{r checks}
+# Check the two likelihoods separately against the Stage 09 evaluator.
+verify11 <- function(fit,b) {
+  y <- fit$draws
+  k <- paste0("eta.",seq_len(nrow(b$set$z)))
+  idx <- unique(round(seq(1,nrow(y),length.out=20)))
+  max(vapply(idx,function(i) {
+    eta <- setNames(as.numeric(y[i,k]),b$set$z$record)
+    abs(likelihood10(b$bank,eta)-y$log_lik[i])
+  },0))
+}
+check_joint11 <- function(f,b,m,settings,rho,mixing,prior) {
+  pool <- f$pool
+  nc <- settings$chains
+  z <- lapply(f$parts,function(a) as.matrix(a$draws[paste0("z.",2:m$dimension)]))
+  odds <- vapply(seq_along(rho),function(h) {
+    r <- rho[h]
+    log(mixing[h])+rowSums(dnorm(z[[2]],r*z[[1]],sqrt(1-r*r),log=TRUE)-
+                            dnorm(z[[2]],log=TRUE))
+  },numeric(nrow(pool)))
+  u <- exp(odds-apply(odds,1,max))
+  pool_error <- max(abs(pool-u/rowSums(u)))
+  extra <- cbind(pool,pool %*% rho)
+  colnames(extra) <- c(paste0("rho_",rho),"expected_rho")
+  other <- bind10(lapply(colnames(extra),function(k) {
+    v <- matrix(extra[,k],ncol=nc)
+    data.frame(side="joint",parameter=k,rhat=posterior::rhat(v),
+               bulk=posterior::ess_bulk(v),tail=posterior::ess_tail(v),sd_ratio=NA_real_)
+  }))
+  checks <- lapply(1:2,function(i)
+    check10(f$parts[[i]],b[[i]]$set,m$model,b[[i]]$bank$grid,prior,settings$max_depth))
+  detail <- rbind(other,cbind(side="left",checks[[1]]$detail),cbind(side="right",checks[[2]]$detail))
+  err <- max(vapply(1:2,function(i) verify11(f$parts[[i]],b[[i]]),0))
+  stopifnot(pool_error<1e-7,err<1e-5)
+  s <- checks[[1]]$summary
+  screen <- data.frame(max_rhat=max(detail$rhat),min_bulk=min(detail$bulk),
+    min_tail=min(detail$tail),divergences=s$divergences,depth_hits=s$depth_hits,
+    min_bfmi=s$min_bfmi,likelihood_error=err,pool_error=pool_error)
+  screen$pass <- all(vapply(checks,function(a) a$summary$pass,TRUE)) &&
+    isTRUE(screen$max_rhat<1.01 && screen$min_bulk>=400 && screen$min_tail>=400)
+  list(detail=detail,screen=screen)
+}
+reviews <- lapply(seq_len(nrow(jobs)),function(i) {
+  a <- jobs[i,]
+  check_joint11(joint[[i]],blocks11(x,pairs[a$row,],a$model),x$models[x$models$model==a$model,],settings,rho,mixing,x$prior)
+})
+diagnostics <- cbind(jobs,bind10(lapply(reviews,function(a) a$screen)))
+parameters <- bind10(lapply(seq_along(reviews),function(i)
+  cbind(key=jobs$key[i],reviews[[i]]$detail)))
+tab(diagnostics[c("scenario","model","max_rhat","min_bulk","min_tail","divergences","depth_hits","pass")])
+```
+
+## Sensitivity to sharing and prior location
+
+A flag denotes any standardized trajectory coefficient with posterior SD
+above 0.90 of its marginal prior SD. Flags screen residual uncertainty.
+For each non-level coordinate we also shift its prior center in both cohorts
+by plus and minus `r params$shift` standard deviations. Compare the absolute
+change in posterior expected log activity. Reweight each draw by its
+conditional mixture probabilities times the component-specific normal density
+ratio, summed over components. Independent comparators use the univariate ratio.
+Kish sizes describe weight concentration without correcting for serial correlation.
+The mixture sensitivity table varies prior support for independence.
+
+The width ratio compares equal-tail 95% credible intervals for the latent mean.
+The standardized median shift uses the independent posterior SD. The same-draw
+change compares the joint mean with the mean conditional on independence.
+Its Monte Carlo uncertainty is estimated from chain-specific differences.
+These are borrowing diagnostics. Predictive benefit and negative transfer
+require held observations.
+
+```{r compare}
+# Move the prior center for one trajectory coordinate in both cohorts.
+# Conditional on rho the exact density ratio is exp((h*(z1+z2)-h^2)/(1+rho)).
+tilt11 <- function(a,b,pool,rho,h) {
+  w <- exp(outer(h*(a+b)-h^2,1/(1+rho)))
+  rowSums(pool*w)
+}
+compare11 <- function(i) {
+  job <- jobs[i,]
+  r <- pairs[job$row,]
+  model <- job$model
+  original <- blocks11(x,r,model)
+  f <- joint[[i]]
+  pool <- f$pool
+  w0 <- pool[,1]
+  d <- lapply(f$parts,function(a) a$draws)
+  labels <- c(r$left,r$right)
+  keys <- paste0("z.",seq_len(x$models$dimension[x$models$model==model]))
+  tests <- list()
+  summaries <- list()
+  for (j in 1:2) {
+    s <- original[[j]]$set
+    old <- original[[j]]$fit$draws
+    y <- d[[j]]
+    target <- s$horizon-s$anchor
+    p <- exp(curve10(y,model,target,x$prior))
+    q <- exp(curve10(old,model,target,x$prior))
+    idrow <- data.frame(scenario=r$scenario,analysis=r$analysis,model=model,
+                        split=labels[j],donor=labels[3-j],pass=diagnostics$pass[i])
+    a <- vapply(old[keys],sd,0)
+    b <- vapply(y[keys],sd,0)
+    for (k in keys[-1]) {
+      h <- params$shift
+      shifts <- c(-h,h)
+      w <- vapply(shifts,function(t) tilt11(d[[1]][[k]],d[[2]][[k]],pool,rho,t),
+                  numeric(nrow(pool)))
+      v <- exp(outer(old[[k]],shifts)-h^2/2)
+      delta <- function(z,W) diff(vapply(1:2,function(l) weighted.mean(log(z),W[,l]),0))
+      eff <- function(W) min(colSums(W)^2/colSums(W^2))
+      tests[[length(tests)+1L]] <- cbind(idrow,parameter=k,sd_ind=a[[k]],sd_joint=b[[k]],
+        tilt_ind=delta(q,v),tilt_joint=delta(p,w),min_kish=min(eff(v),eff(w)))
+    }
+    l <- quantile(p,c(.025,.5,.975),names=FALSE)
+    u <- quantile(q,c(.025,.5,.975),names=FALSE)
+    # A matched comparison on the same joint draws, conditional on no sharing.
+    shift <- function(idx) mean(p[idx])-weighted.mean(p[idx],w0[idx])
+    batches <- vapply(unique(y$chain),function(g) shift(which(y$chain==g)),0)
+    summaries[[j]] <- cbind(idrow,origin=s$origin,year=s$horizon,unit=s$z$unit[1],
+      method=s$reference,weak_ind=any(a>.9),weak_joint=any(b>.9),
+      directions_ind=sum(a>.9),directions_joint=sum(b>.9),
+      lower_ind=u[1],median_ind=u[2],upper_ind=u[3],lower=l[1],median=l[2],upper=l[3],
+      width_ratio=(l[3]-l[1])/(u[3]-u[1]),median_shift_sd=(l[2]-u[2])/sd(q),
+      same_draw_change=shift(seq_along(p)),chain_se=sd(batches)/sqrt(length(batches)),
+      recovery_sd=(weighted.mean(p,w0)-mean(q))/sd(q),
+      p_independent=mean(w0),expected_rho=mean(pool %*% rho))
+  }
+  list(forecast=bind10(summaries),tilt=bind10(tests))
+}
+cmp <- lapply(seq_len(nrow(jobs)),compare11)
+forecast <- bind10(lapply(cmp,function(a) a$forecast))
+tilt <- bind10(lapply(cmp,function(a) a$tilt))
+pooling <- cbind(diagnostics[c("key","scenario","model","pass")],
+                 as.data.frame(do.call(rbind,lapply(joint,function(f) colMeans(f$pool)))))
+names(pooling)[4+seq_along(rho)] <- paste0("mass_",rho)
+pooling$expected_rho <- vapply(joint,function(f) mean(f$pool %*% rho),0)
+scenario_summary <- bind10(lapply(pairs$scenario,function(k) {
+  a <- subset(forecast,scenario==k & pass)
+  t <- subset(tilt,scenario==k & pass)
+  if (!nrow(a)) return(NULL)
+  data.frame(scenario=k,comparisons=nrow(a),weak_ind=sum(a$weak_ind),weak_joint=sum(a$weak_joint),
+    width_ratio=median(a$width_ratio),max_abs_shift=max(abs(a$median_shift_sd)),
+    mean_p_ind=mean(a$p_independent),lower_tilt=sum(abs(t$tilt_joint)<abs(t$tilt_ind)),
+    coordinates=nrow(t))
+}))
+tab(scenario_summary)
+early <- subset(forecast,analysis=="Early" & pass)
+effects <- subset(tilt,analysis=="Early" & pass)
+stopifnot(nrow(early)>0)
+```
+
+
+```{r robust}
+# Change the prior mass at independence by posterior reweighting.
+robust <- bind10(lapply(seq_len(nrow(jobs)),function(i) {
+  a <- jobs[i,]
+  r <- pairs[a$row,]
+  f <- joint[[i]]
+  p <- f$pool
+  b <- blocks11(x,r,a$model)
+  bind10(lapply(1:2,function(side) {
+    s <- b[[side]]$set
+    y <- f$parts[[side]]$draws
+    v <- curve10(y,a$model,s$horizon-s$anchor,x$prior)
+    bind10(lapply(c(.25,.50,.75,1),function(mass) {
+      w <- drop(p %*% (c(mass,(1-mass)*c(.5,.5))/mixing))
+      data.frame(scenario=r$scenario,model=a$model,split=c(r$left,r$right)[side],
+        pass=diagnostics$pass[i],prior_ind=mass,post_ind=weighted.mean(p[,1]/w,w)*mass/mixing[1],
+        mean_log_activity=weighted.mean(v,w),mean_activity=weighted.mean(exp(v),w),
+        kish=sum(w)^2/sum(w^2))
+    }))
+  }))
+}))
+thresholds <- bind10(lapply(c(.85,.90,.95),function(z) {
+  a <- aggregate(cbind(sd_ind,sd_joint)~scenario+model+split,data=effects,FUN=max)
+  data.frame(cutoff=z,comparisons=nrow(a),before=sum(a$sd_ind>z),after=sum(a$sd_joint>z),
+             newly_flagged=sum(a$sd_ind<=z & a$sd_joint>z),cleared=sum(a$sd_ind>z & a$sd_joint<=z))
+}))
+tab(thresholds)
+```
+
+
+```{r api}
+# Preserve the Stage 10 prediction and conditional observation interfaces.
+select11 <- function(object,scenario,require_early=TRUE) {
+  r <- object$pairs[object$pairs$scenario==scenario,,drop=FALSE]
+  stopifnot(nrow(r)==1L)
+  if (require_early && r$analysis!="Early") stop("Sensitivity scenario. Set require_early=FALSE to inspect.")
+  links <- object$links[object$links$scenario==scenario,,drop=FALSE]
+  list(sets=object$sets[unique(links$split)],banks=object$banks[unique(links$key)],
+       fits=object$fits[unique(links$job)],models=object$models,prior=object$prior,links=links)
+}
+predict11 <- function(object,scenario,split,model,year,method=NULL,cuts=c(3,5,10,40),
+                      require_early=TRUE) {
+  a <- select11(object,scenario,require_early)
+  predict10(a,split,model,year,method,cuts)
+}
+observed11 <- function(object,scenario,split,model,year,n,method=NULL,seed=75L,
+                       require_early=TRUE) {
+  a <- select11(object,scenario,require_early)
+  observed10(a,split,model,year,n,method,seed)
+}
+# Rebuild both covariance banks for a newly reviewed common origin.
+refit11 <- function(sets,group,map,model,prior,grid,B,seed,settings,exe,rho,mixing,
+                    rt=.5,ra=.7) {
+  stopifnot(length(names(sets))==2,!anyDuplicated(names(sets)),
+    all(vapply(sets,function(s) isTRUE(s$source_reviewed),TRUE)),
+    sets[[1]]$origin==sets[[2]]$origin,model$id>0)
+  audit11(sets,group,map)
+  blocks <- lapply(sets,function(s) list(set=s,bank=bank10(s$z,grid,B,seed,rt,ra)))
+  f <- fit11(blocks,model,prior,rho,mixing,exe,settings,seed+100L)
+  diag <- check_joint11(f,blocks,model,settings,rho,mixing,prior)
+  keys <- names(sets)
+  links <- data.frame(split=keys,model=model$model,key=keys,job=keys,pass=diag$screen$pass)
+  list(sets=sets,links=links,models=model,prior=prior,banks=lapply(blocks,function(b) b$bank),
+       fits=setNames(f$parts,keys),pool=f$pool,diagnostics=diag)
+}
+```
+
+
+```{r report}
+fits <- links <- list()
+for (i in seq_len(nrow(pairs))) {
+  r <- pairs[i,]
+  for (k in c(r$left,r$right)) {
+    a <- x$links[x$links$split==k,]
+    a$scenario <- r$scenario
+    side <- match(k,c(r$left,r$right))
+    for (j in seq_len(nrow(a))) {
+      key <- paste(r$scenario,a$model[j],sep="_")
+      if (a$model[j]=="M0") {
+        fits[[a$job[j]]] <- x$fits[[a$job[j]]]
+      } else {
+        a$job[j] <- paste(key,side,sep="_")
+        a$pass[j] <- diagnostics$pass[match(key,jobs$key)]
+        fits[[a$job[j]]] <- joint[[key]]$parts[[side]]
+      }
+    }
+    links[[length(links)+1L]] <- a
+  }
+}
+links <- bind10(links)
+stopifnot(!anyDuplicated(links[c("scenario","split","model")]),!anyNA(links))
+object <- list(pairs=pairs,links=links,sets=x$sets[unique(links$split)],
+  banks=x$banks[unique(links$key)],fits=fits,prior=x$prior,models=x$models,
+  pool=lapply(joint,function(f) f$pool),rho=rho,mixing=mixing)
+control <- bind10(lapply(seq_len(nrow(pairs)),function(i) {
+  r <- pairs[i,]
+  bind10(lapply(c(r$left,r$right),function(k) {
+    t <- x$sets[[k]]$horizon
+    p <- predict11(object,r$scenario,k,"M0",t,require_early=FALSE)
+    q <- predict10(x,k,"M0",t)
+    stopifnot(identical(p,q))
+    data.frame(scenario=r$scenario,split=k,year=t,median=median(p$mean),unchanged=TRUE)
+  }))
+}))
+for (i in which(forecast$pass)) {
+  a <- forecast[i,]
+  p <- predict11(object,a$scenario,a$split,a$model,a$year,cuts=numeric(),require_early=FALSE)
+  stopifnot(abs(median(p$mean)-a$median)<1e-9,all(is.finite(p$mean)))
+}
+a <- early[1,]
+stopifnot(inherits(try(predict11(object,a$scenario,a$split,a$model,a$origin),silent=TRUE),"try-error"),
+          inherits(try(select11(object,"locf"),silent=TRUE),"try-error"))
+obs <- observed11(object,a$scenario,a$split,a$model,a$year,min(object$sets[[a$split]]$z$n))
+stopifnot(all(is.finite(obs$log_location)),all(obs$log_sd>0))
+run_summary <- data.frame(item=c("Stage 10 weak fits","Paired designs","New independent fits",
+  "Joint fits","Joint screens passed","Divergences","Depth hits","Stable controls",
+  "Early comparisons passing","Early weak before","Early weak after","Early directions before",
+  "Early directions after","Calendar-certified scenarios","Late outcomes scored"),
+  value=c(sum(x$tables$diagnostics$weak>0),nrow(pairs),nrow(single),nrow(jobs),
+    sum(diagnostics$pass),sum(diagnostics$divergences),sum(diagnostics$depth_hits),nrow(control),
+    nrow(early),sum(early$weak_ind),sum(early$weak_joint),sum(early$directions_ind),
+    sum(early$directions_joint),sum(unique(ledger$calendar)),0))
+tab(run_summary)
+```
+
+## Early comparisons
+
+The median interval width ratio is **`r round(median(early$width_ratio),3)`**.
+The largest absolute median shift is **`r round(max(abs(early$median_shift_sd)),3)`**
+independent posterior SDs. In **`r sum(abs(effects$tilt_joint)<abs(effects$tilt_ind))`**
+of **`r nrow(effects)`** coordinate contrasts the prior shift has a smaller
+absolute effect with borrowing. Median absolute effects are
+`r round(median(abs(effects$tilt_ind)),4)` and `r round(median(abs(effects$tilt_joint)),4)`
+log units, respectively. The minimum weight-based Kish size for these contrasts
+is `r round(min(effects$min_kish))`. Report each donor comparison separately.
+
+```{r early_results}
+tab(early[c("scenario","split","model","year","unit","median_ind","median","lower","upper","width_ratio")])
+```
+
+```{r plot,fig.height=6.5}
+local({
+  a <- early[order(early$scenario,early$split,early$model),]
+  y <- rev(seq_len(nrow(a)))
+  cols <- ifelse(a$width_ratio<=1,"#006f66","#b74928")
+  par(mar=c(4,13,2,2),las=1,cex=.86)
+  plot(a$width_ratio,y,yaxt="n",ylab="",xlab="95% interval width relative to independent fit",
+       xlim=range(c(.98,1.02,a$width_ratio)),type="n",bty="n")
+  abline(h=y,col="#edf1f0")
+  abline(v=1,lty=2,col="#62777f")
+  segments(1,y,a$width_ratio,y,col=cols,lwd=2)
+  points(a$width_ratio,y,col=cols,pch=16)
+  axis(2,at=y,labels=paste(a$scenario,a$split,a$model,sep="  "),tick=FALSE,cex.axis=.85)
+})
+```
+
+
+```{r export}
+helper <- path("R",paste0("11_hierarchical_",id,".R"))
+dump(c("verify11","check_joint11","refit11","audit11","pair_data11","fit11","select11","predict11","observed11","tilt11"),
+     file=helper,control=c("keepInteger","keepNA","showAttributes","hexNumeric"),envir=environment())
+manifest <- data.frame(snapshot=id,source_sha256=sha(f10),engine_sha256=sha(f9r),
+  trajectory_sha256=sha(f10r),stan_sha256=sha(stan_path),helper_sha256=sha(helper),
+  notebook_sha256=sha(input),cmdstan=version11,seed=params$seed,as.data.frame(settings),
+  shift=params$shift,prior_independent=mixing[1],moderate=rho[2],strong=rho[3],
+  status=if (all(diagnostics$pass)) "sampling_screen_passed" else "diagnostic_holds")
+tables <- list(input_manifest=manifest,run_summary=run_summary,scenario_summary=scenario_summary,
+  designs=pairs,routing=routing,training_ledger=ledger,independent_checks=ind_screen,
+  diagnostics=diagnostics,parameters=parameters,pooling=pooling,forecasts=forecast,
+  prior_shifts=tilt,threshold_checks=thresholds,mixture_sensitivity=robust,controls=control,links=links)
+object$tables <- tables
+rds <- file.path(out,"hierarchical_models.rds")
+saveRDS(object,rds,version=3)
+for (k in names(tables)) write.csv(tables[[k]],file.path(out,paste0(k,".csv")),
+                                   row.names=FALSE,na="",fileEncoding="UTF-8")
+env <- new.env(parent=as.environment("package:stats"))
+for (f in c(f9r,f10r,helper)) sys.source(f,envir=env)
+restored <- readRDS(rds)
+for (i in which(forecast$pass)) {
+  a <- forecast[i,]
+  p <- env$predict11(restored,a$scenario,a$split,a$model,a$year,require_early=FALSE)
+  stopifnot(identical(p,predict11(object,a$scenario,a$split,a$model,a$year,require_early=FALSE)))
+}
+writeLines(capture.output(sessionInfo()),file.path(out,"sessionInfo.txt"))
+files <- c(paste0(names(tables),".csv"),basename(rds),"sessionInfo.txt")
+writeLines(paste(vapply(file.path(out,files),sha,""),files,sep="  "),file.path(out,"SHA256SUMS"))
+```
+
+## Handoff to rolling validation
+
+Run the following from the project root after rendering. Each pair preserves
+the draw order across its two cohorts. Use observed11 for a reported sample
+mean with a design size specified in advance. For a new rolling fold rebuild
+both histories with refit11. The inputs must have the same origin and explicit
+source review. For M0 use refit10 separately. Never reuse a fitted donor with
+records beyond a new cutoff. Keep all comparisons from one target together
+in scoring and avoid duplicate independent M0 candidates.
+
+```{r example,eval=FALSE,echo=TRUE}
+id <- "v1"
+for (stem in c("09_aggregate_likelihood","10_trajectory","11_hierarchical"))
+  source(file.path("R",paste0(stem,"_",id,".R")))
+h <- readRDS(file.path("data","interim","11_hierarchical_models",id,"hierarchical_models.rds"))
+h$tables$run_summary
+h$tables$scenario_summary
+p <- predict11(h,"fix_visit","hope2","M2",5)
+quantile(p$mean,c(.025,.5,.975))
+```

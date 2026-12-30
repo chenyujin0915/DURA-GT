@@ -1,0 +1,858 @@
+---
+title: "DURA-GT | Early predictive stacking"
+subtitle: "Stage 12 | Rolling forecasts and transport diagnostics"
+output:
+  html_document:
+    toc: true
+    self_contained: true
+    theme: null
+    highlight: null
+    mathjax: null
+params:
+  snapshot: "v1"
+  seed: 120401
+  workers: 4
+  warmup: 1000
+  samples: 2000
+  simulations: 2400
+  penalty: 1
+---
+
+<style>
+body{font:16px/1.56 system-ui,sans-serif;color:#183445;margin:40px auto;max-width:1020px;padding:0 24px}
+h1,h2,h3{color:#075D60;line-height:1.25}h2{margin-top:2em;border-bottom:2px solid #d9e7ea;padding-bottom:.35em}
+table{border-collapse:collapse;font-size:14px;margin:1em 0 1.6em;display:block;overflow-x:auto}
+td,th{padding:6px 10px;border-bottom:1px solid #d9e7ea}th{color:#0B555A;background:#edf6f6}
+tr:nth-child(even){background:#f5f9fa}a{color:#126968}img{max-width:100%}pre{overflow:auto;background:#f3f6f8;padding:1em}
+</style>
+
+## 1. Eligible rolling forecasts
+
+The prediction target is a future reported arithmetic mean on its original assay scale.
+All development data end at month 24. Outcomes at years 3, 5 and 7 stay outside
+the scoring and weighting code. Year 10 projections are stress tests.
+
+The standard start at month 12 supplies one HOPE-B holdout with five independent models.
+One target does not support general weight estimation. An expanded FIX analysis adds
+HOPE-B month 6 and BENEGENE-2 week 12 and month 6. A separate month 6 analysis removes
+week 12. These analyses overlap. They must stay separate. No FVIII weights are available.
+Place this notebook in Rmd and retain the Stage 09 to 11B project structure.
+Set CMDSTAN to the Stage 11 installation or configure cmdstanr.
+
+```{r start,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+input <- knitr::current_input(dir=TRUE)
+if (!length(input) || !nzchar(input)) {
+  active <- tryCatch(rstudioapi::getSourceEditorContext()$path,error=function(e) NULL)
+  candidates <- c(active,file.path(c(".","Rmd","../Rmd"),"12_predictive_stacking.Rmd"))
+  input <- candidates[file.exists(candidates) & grepl("^12_predictive.*[.]Rmd$",basename(candidates))][1]
+  if (is.na(input) && interactive()) input <- file.choose()
+  params <- rmarkdown::yaml_front_matter(input)$params
+}
+input <- normalizePath(input,mustWork=TRUE)
+root <- dirname(input)
+while (!dir.exists(file.path(root,"data","interim","11_hierarchical_models"))) {
+  if (root==dirname(root)) stop("Save the notebook in the project Rmd folder.")
+  root <- dirname(root)
+}
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+stopifnot(id=="v1")
+sha <- function(f) digest::digest(file=f,algo="sha256")
+stage <- function(k) path("data","interim",k,id)
+out <- stage("12_predictive_stacking")
+cache <- file.path(out,"cache")
+dir.create(cache,recursive=TRUE,showWarnings=FALSE)
+verified <- function(stage_name,file) {
+  p <- stage(stage_name)
+  lines <- readLines(file.path(p,"SHA256SUMS"))
+  f <- file.path(p,file)
+  stopifnot(identical(sha(f),substr(lines[trimws(substring(lines,65))==file],1,64)))
+  f
+}
+f09 <- verified("09_aggregate_likelihood","reference_records.csv")
+f11 <- verified("11B_targeted_sampling_refinement","refined_models.rds")
+db <- readRDS(f11)
+mx <- read.csv(file.path(stage("10_bayesian_trajectory_models"),"input_manifest.csv"))
+mh <- read.csv(file.path(stage("11_hierarchical_models"),"input_manifest.csv"))
+helpers <- path("R",paste0(c("09_aggregate_likelihood","10_trajectory","11_hierarchical"),"_",id,".R"))
+stan <- path("stan",c("10_trajectory.stan","11_hierarchical.stan"))
+hashes <- unname(vapply(c(helpers,stan),sha,""))
+stopifnot(all(hashes==c(mx$engine_sha256,mx$helper_sha256,mh$helper_sha256,mx$stan_sha256,mh$stan_sha256)),
+          all(db$tables$screens$pass),nrow(db$tables$screens)>0,
+          !any(db$tables$forecast$tail_review),!any(db$tables$forecast$center_review))
+for (f in helpers) source(f,local=TRUE)
+tab <- function(a) knitr::kable(a,format="html",row.names=FALSE,digits=5)
+home <- Sys.getenv("CMDSTAN")
+if (!nzchar(home) && requireNamespace("cmdstanr",quietly=TRUE)) home <- cmdstanr::cmdstan_path()
+if (!file.exists(file.path(home,"makefile"))) stop("Configure the same CmdStan installation as Stage 11.")
+home <- normalizePath(home,winslash="/")
+version <- grep("^CMDSTAN_VERSION",readLines(file.path(home,"makefile")),value=TRUE)[1]
+stopifnot(version==mx$cmdstan,version==mh$cmdstan)
+if (.Platform$OS.type=="windows")
+  Sys.setenv(PATH=paste(file.path(home,"stan/lib/stan_math/lib/tbb"),Sys.getenv("PATH"),sep=.Platform$path.sep))
+exes <- vapply(stan,compile10,"",home=home)
+cfg <- list(chains=4L,warmup=params$warmup,samples=params$samples,adapt_delta=.97,max_depth=12L)
+grid <- grid10()
+rho <- db$hierarchical$rho
+mixing <- db$hierarchical$mixing
+stopifnot(params$penalty>0,params$workers>=1,params$simulations>=1000)
+workers <- if (.Platform$OS.type=="windows") 1L else as.integer(params$workers)
+batch <- function(x,fun) {
+  a <- parallel::mclapply(x,fun,mc.cores=workers,mc.set.seed=FALSE,mc.preschedule=FALSE)
+  bad <- which(vapply(a,function(x) is.null(x)||inherits(x,"try-error"),TRUE))
+  if (length(bad)) stop("Task ",bad[1]," failed. ",a[[bad[1]]])
+  a
+}
+```
+
+
+```{r design,include=FALSE}
+sets <- db$independent$sets
+hope <- sets$HOPE_early$z
+ref <- read.csv(f09)
+raw_b <- subset(ref,cohort=="CO13A" & source=="F32" & year<=2)
+stopifnot(all(raw_b$window=="point"),all(grepl("baseline severity",raw_b$imputation)),
+          all(hope$source=="F34"),max(hope$year)==2)
+bene <- raw_b[names(hope)]
+original <- sets$BENE_2_3$z
+stopifnot(isTRUE(all.equal(bene[match(original$record,bene$record),],original,
+                          check.attributes=FALSE,tolerance=1e-10)))
+early <- list(H=hope,B=bene)
+refs <- c(H=sets$HOPE_early$reference,B=sets$BENE_2_3$reference)
+prior_flags <- db$tables$forecast
+rm(db,sets,ref)
+invisible(gc())
+# Origins are shared by recipient and donor. Y2 forecasts at the same origin form one batch.
+plans <- data.frame(id=c("P12","P15","P18","P24","H18","S15","S18"),
+                    origin=c(1,1.25,1.5,2,1.5,1.25,1.5),
+                    start=c(0,0,0,0,1,.5,.5),sides=c("HB","HB","HB","HB","H","HB","HB"),
+                    role=c("expanded","expanded","expanded","projection","standard","month6","month6"))
+take <- function(p,data) {
+  sides <- strsplit(p$sides,"",fixed=TRUE)[[1]]
+  lapply(data[sides],function(z) {
+    z <- z[z$year>=p$start & z$year<=p$origin,]
+    rownames(z) <- NULL
+    stopifnot(length(unique(z$year))>=2,!anyDuplicated(z$record),all(z$n>=2),all(z$mean>0))
+    z
+  })
+}
+train <- setNames(lapply(seq_len(nrow(plans)),function(i) {
+  p <- plans[i,]
+  z <- take(p,early)
+  fake <- lapply(early,function(a) {
+    for (field in c("n","mean","sd","median")) a[[field]][a$year>p$origin] <- NA
+    a
+  })
+  stopifnot(identical(z,take(p,fake)))
+  lapply(names(z),function(k) list(z=z[[k]],reference=unname(refs[k]),origin=p$origin,
+                              anchor=min(z[[k]]$year),side=k,horizon=if (p$origin==2) 7 else if (p$origin<1.5) p$origin+.25 else 2,calendar=FALSE))
+}),plans$id)
+keys <- function(x) digest::digest(x,algo="sha256")
+cached <- function(tag,inputs,fun) {
+  key <- keys(list(hashes,version,R.version$platform,R.version.string,inputs))
+  file <- file.path(cache,paste0(tag,"_",key,".rds"))
+  if (!file.exists(file)) {
+    tmp <- tempfile(tmpdir=cache)
+    saveRDS(list(key=key,value=fun()),tmp,compress=FALSE)
+    stopifnot(file.rename(tmp,file))
+  }
+  x <- readRDS(file)
+  stopifnot(identical(key,x$key))
+  x$value
+}
+blocks <- batch(seq_along(train),function(i) lapply(train[[i]],function(s) {
+  # Identical prefixes use identical simulation streams.
+  seed <- params$seed+match(s$side,names(early))
+  b <- cached("bank",list(s$z,grid,params$simulations,seed),function()
+    bank10(s$z,grid,params$simulations,seed))
+  list(set=s,bank=b)
+}))
+names(blocks) <- plans$id
+```
+
+## 2. Refit the likelihood at every origin
+
+P12, P15 and P18 refer to months since infusion. H18 uses the standard start.
+S15 and S18 drop week 12. P24 supplies projections only. Every fitted block uses
+a new training prefix or the same cached likelihood for identical training rows.
+No posterior samples from Stage 11B enter these fits. A cached fit requires a
+matching design, seed, model, settings, platform, engine and likelihood coefficients.
+The simulation bank integrates lognormal, Gamma and low-activity mixture shapes.
+Working time and assay correlations are 0.5 and 0.7. Stage 11 priors share trajectory
+coordinates across products while retaining separate levels and assay offsets.
+A failed screen triggers a higher-precision retry. Persistent failures stop the analysis.
+
+```{r fit}
+jobs <- bind10(lapply(names(blocks),function(k) {
+  sides <- vapply(blocks[[k]],function(b)b$set$side,"")
+  a <- expand.grid(side=sides,mid=model10$id,stringsAsFactors=FALSE)
+  if (length(sides)==2) a <- rbind(a,data.frame(side="J",mid=model10$id[model10$id>0]))
+  cbind(plan=k,a)
+}))
+jobs$seed <- params$seed+100L+seq_len(nrow(jobs))
+run_fit <- function(i) {
+  job <- jobs[i,]
+  b <- blocks[[job$plan]]
+  m <- model10[model10$id==job$mid,]
+  joint <- job$side=="J"
+  if (!joint) b <- Filter(function(x)x$set$side==job$side,b)
+  key <- list(job,lapply(b,function(x)list(x$set,x$bank$constant_term,x$bank$precision_flat,
+                    x$bank$linear_term)),m,prior10,rho,mixing,cfg,grid)
+  cached("fit",key,function() {
+    for (attempt in 1:2) {
+      settings <- cfg
+      if (attempt==2) {
+        settings$adapt_delta <- .995
+        settings$warmup <- settings$warmup*2
+        settings$samples <- settings$samples*2
+        settings$max_depth <- 14L
+      }
+      seed <- job$seed+1000L*(attempt-1L)
+      set.seed(seed)
+      if (joint) {
+        fit <- fit11(b,m,prior10,rho,mixing,exes[2],settings,seed)
+        d <- check_joint11(fit,b,m,settings,rho,mixing,prior10)$screen
+      } else {
+        x <- b[[1]]
+        f <- sample10(data10(x$set,x$bank,m),exes[1],settings,seed,grid)
+        d <- check10(f,x$set,m$model,grid,prior10,settings$max_depth)$summary
+        d$likelihood_error <- verify11(f,x)
+        d$pool_error <- 0
+        d$weak <- d$edge_mass <- NULL
+        fit <- list(parts=list(f))
+      }
+      if (isTRUE(d$pass) && d$likelihood_error<1e-5) break
+    }
+    stopifnot(d$pass,d$likelihood_error<1e-5)
+    list(fit=fit,screen=cbind(job,attempt,actual_seed=seed,d))
+  })
+}
+runs <- batch(seq_len(nrow(jobs)),run_fit)
+screens <- bind10(lapply(runs,function(a)a$screen))
+stopifnot(all(screens$pass))
+tab(aggregate(cbind(max_rhat,divergences,depth_hits,likelihood_error)~plan,screens,max))
+```
+
+
+```{r kernels,include=FALSE}
+# Build the predictive design from the latest training denominator per assay.
+folds <- data.frame(plan=c("P12","P15","P18","P18","H18","S15","S18","S18"),
+                    side=c("B","H","H","B","H","H","H","B"))
+folds$role <- plans$role[match(folds$plan,plans$id)]
+folds$origin <- plans$origin[match(folds$plan,plans$id)]
+folds$year <- ifelse(folds$origin<1.5,folds$origin+.25,2)
+folds$fold <- paste(folds$plan,folds$side,sep="_")
+position <- function(k,side) match(side,vapply(train[[k]],function(x)x$side,""))
+new_visit <- function(s) {
+  z <- s$z
+  extra <- z[!duplicated(z$method,fromLast=TRUE),]
+  extra$record <- paste0("new",seq_len(nrow(extra)))
+  extra$year <- s$horizon
+  extra$mean <- 1
+  extra$sd <- extra$median <- extra$q1 <- extra$q3 <- NA_real_
+  stopifnot(max(z$year)<=s$origin,s$origin<s$horizon,s$horizon<3)
+  extra
+}
+predictive_bank <- function(s) {
+  extra <- new_visit(s)
+  aug <- rbind(s$z,extra)
+  seed <- params$seed+match(s$side,names(early))
+  cached("forecast",list(aug,grid,params$simulations,seed),function() {
+    lapply(seq_len(nrow(grid)),function(j) {
+      laws <- setNames(rep(list(law10(grid[j,])),nrow(aug)),aug$record)
+      u <- ag_prepare(aug,laws,params$simulations,seed,.5,.7)
+      h <- nrow(extra)
+      a <- seq_len(length(u$y)-h)
+      v <- length(a)+seq_len(h)
+      L <- t(chol(u$cov))
+      # Marginalize the other unobserved assays in the same visit.
+      beta <- L[v,a,drop=FALSE] %*% solve(L[a,a,drop=FALSE])
+      list(beta=beta,sd=sqrt(rowSums(L[v,v,drop=FALSE]^2)),center=u$center[v],
+           vtrain=u$cov[a,a,drop=FALSE])
+    })
+  })
+}
+conditional <- batch(seq_len(nrow(folds)),function(i) {
+  r <- folds[i,]
+  s <- train[[r$plan]][[position(r$plan,r$side)]]
+  predictive_bank(s)
+})
+```
+
+
+```{r api,include=FALSE}
+# Penalized log-score stacking. A zero penalty invokes pairwise simplex ascent.
+stack12 <- function(logp,penalty=1,tol=1e-8) {
+  x <- as.matrix(logp)
+  n <- nrow(x)
+  k <- ncol(x)
+  stopifnot(k>0,length(colnames(x))==k,!anyDuplicated(colnames(x)),all(is.finite(x)),
+            length(penalty)==1,is.finite(penalty),penalty>=0,tol>0)
+  w <- setNames(rep(1/k,k),colnames(x))
+  if (!n || k==1) return(w)
+  a <- exp(pmax(sweep(x,1,apply(x,1,max)),-700))
+  for (iter in seq_len(20000L)) {
+    f <- drop(a %*% w)
+    g <- colSums(a/f)
+    if (penalty>0) {
+      if (max(abs(g+penalty/(k*w)-n-penalty))<tol) break
+      w <- (w*g+penalty/k)/(n+penalty)
+    } else {
+      u <- which.max(g)
+      if (g[u]-n<tol) break
+      v <- which.min(ifelse(w>0,g,Inf))
+      d <- a[,u]-a[,v]
+      derivative <- function(t) {
+        p <- w
+        p[c(u,v)] <- p[c(u,v)]+c(t,-t)
+        sum(d/drop(a %*% p))
+      }
+      step <- w[v]
+      if (derivative(step)<0) step <- uniroot(derivative,c(0,step),tol=1e-13)$root
+      w[c(u,v)] <- w[c(u,v)]+c(step,-step)
+    }
+    if (iter==20000L) stop("Stacking tolerance not reached.")
+  }
+  stopifnot(min(w)>=0,abs(sum(w)-1)<1e-9)
+  w
+}
+score12 <- function(logp,w) {
+  stopifnot(all(is.finite(logp)),all(is.finite(w)),all(w>=0),abs(sum(w)-1)<1e-8,
+            !anyDuplicated(names(logp)),!anyDuplicated(names(w)),length(names(w))==length(w),
+            all(names(w)%in%names(logp)))
+  z <- logp[names(w)]+log(w)
+  max(z)+log(sum(exp(z-max(z))))
+}
+# Scores through the forecast origin only. No implicit transfer to other strata.
+weights12 <- function(object,origin,design="expanded",factor_type="FIX",penalty=object$penalty) {
+  stopifnot(identical(factor_type,"FIX"),length(origin)==1,is.finite(origin),origin>=0,
+            design %in% names(object$matrices))
+  a <- object$matrices[[design]]
+  stopifnot(all(a$meta$year<3),all(a$meta$year>a$meta$origin))
+  stack12(a$x[a$meta$year<=origin,,drop=FALSE],penalty)
+}
+predict12 <- function(draws,w,probs=c(.025,.5,.975)) {
+  stopifnot(all(names(w)%in%names(draws)),length(names(w))==length(w),!anyDuplicated(names(w)),
+            !anyDuplicated(names(draws)),all(is.finite(w)),all(w>=0),abs(sum(w)-1)<1e-8,
+            all(probs>0 & probs<1))
+  z <- draws[names(w)]
+  n <- lengths(z)
+  x <- unlist(z,use.names=FALSE)
+  stopifnot(all(n>0),all(is.finite(x)))
+  p <- rep(w/n,n)
+  ix <- order(x)
+  s <- cumsum(p[ix])
+  setNames(vapply(probs,function(q)x[ix[which(s>=q)[1]]],0),as.character(probs))
+}
+# Only the expanded month-24 sensitivity fits are packaged here.
+forecast12 <- function(object,trial,year,probs=c(.025,.5,.975),penalty=object$penalty) {
+  stopifnot(length(trial)==1,trial%in%names(object$draws),length(year)==1,
+            is.finite(year),year>object$origin,as.character(year)%in%names(object$draws[[trial]]))
+  w <- weights12(object,object$origin,"expanded","FIX",penalty)
+  a <- object$draws[[trial]][[as.character(year)]]
+  list(trial=trial,year=year,unit=object$units[[trial]],method=object$methods[[trial]],
+       status=object$status,quantiles=predict12(a,w,probs),weights=w)
+}
+```
+
+## 3. Score held-out means
+
+The conditional normal calculation on the log scale includes covariance with all
+earlier summaries. The new visit uses the latest available training denominator
+per method. Concurrent assays are marginalized separately. Their observed values
+never condition one another. Marginal log densities include the original-scale
+Jacobian. The table averages log scores by candidate in the expanded analysis.
+I denotes an independent model. J denotes a paired hierarchical model.
+The same M0 prediction serves both model classes.
+
+```{r score}
+members <- function(plan,side) {
+  idx <- which(jobs$plan==plan & jobs$side%in%c(side,"J"))
+  a <- lapply(idx,function(i) {
+    joint <- jobs$side[i]=="J"
+    part <- if (joint) position(plan,side) else 1L
+    f <- runs[[i]]$fit
+    list(draws=f$parts[[part]]$draws,model=paste0("M",jobs$mid[i]),pool=f$pool,
+         other=if (joint) f$parts[[3-part]]$draws else NULL)
+  })
+  names(a) <- paste0(ifelse(jobs$side[idx]=="J","J","I"),jobs$mid[idx])
+  a
+}
+# Posterior reweighting shifts the standardized decay or spline slope prior.
+tilt <- function(a,h) {
+  if (a$model=="M0" || h==0) return(rep(1,nrow(a$draws)))
+  if (a$model=="M4") h <- -h
+  z <- a$draws$z.2
+  if (is.null(a$pool)) exp(h*z-h^2/2) else tilt11(z,a$other$z.2,a$pool,rho,h)
+}
+held <- function(i) {
+  r <- folds[i,]
+  b <- blocks[[r$plan]][[position(r$plan,r$side)]]
+  s <- b$set
+  z <- s$z
+  extra <- new_visit(s)
+  future <- early[[r$side]]
+  future <- future[future$year==r$year,]
+  future <- future[match(extra$method,future$method),]
+  stopifnot(all(future$year==s$horizon),all(future$method==extra$method),
+            !any(future$record%in%z$record),all(future$unit==extra$unit))
+  pop <- members(r$plan,r$side)
+  kernels <- conditional[[i]]
+  for (j in seq_along(kernels)) {
+    base <- b$bank$kernels[[j]]
+    stopifnot(length(base$y)==ncol(kernels[[j]]$beta),
+              max(abs(kernels[[j]]$vtrain-base$cov))<1e-8)
+  }
+  bind10(lapply(names(pop),function(k) {
+    a <- pop[[k]]
+    d <- a$draws
+    eta <- as.matrix(d[paste0("eta.",seq_len(nrow(z)))])
+    location <- matrix(curve10(d,a$model,r$year-s$anchor,prior10),nrow(d),nrow(extra))
+    sigma <- location*0
+    for (t in which(extra$method!=s$reference)) {
+      col <- match(extra$method[t],colnames(design10(s)$H))
+      location[,t] <- location[,t]+d[[paste0("delta.",col)]]
+    }
+    for (j in unique(d$shape)) {
+      ii <- which(d$shape==j)
+      f <- b$bank$kernels[[j]]
+      g <- kernels[[j]]
+      residual <- sweep(-eta[ii,f$map$index,drop=FALSE],2,f$y-f$center,"+")
+      adjustment <- sweep(residual %*% t(g$beta),2,g$center,"+")
+      location[ii,] <- location[ii,,drop=FALSE]+adjustment
+      sigma[ii,] <- rep(g$sd,each=length(ii))
+    }
+    bind10(lapply(seq_len(nrow(extra)),function(t) {
+      y <- future$mean[t]
+      pred <- data.frame(log_location=location[,t],log_sd=sigma[,t])
+      logp <- score10(pred,y)
+      offset <- if (extra$method[t]==s$reference) 0 else d[[paste0("delta.",match(extra$method[t],colnames(design10(s)$H)))]]
+      no_offset <- score10(transform(pred,log_location=log_location-offset),y)
+      v <- exp(dlnorm(y,location[,t],sigma[,t],log=TRUE)-logp)
+      # With chains kept separate, MCSE of the relative density approximates log-score MCSE.
+      mc <- posterior::mcse_mean(matrix(v,ncol=cfg$chains))
+      alts <- lapply(c(-.5,.5),function(h) {
+        w <- tilt(a,h)
+        c(lp=logp+log(weighted.mean(v,w)),ess=sum(w)^2/sum(w^2))
+      })
+      data.frame(r,trial=future$trial[t],method=future$method[t],unit=future$unit[t],
+                 primary=extra$method[t]==s$reference,n_design=extra$n[t],n_reported=future$n[t],
+                 observed=y,candidate=k,logp=logp,no_offset=no_offset,mcse=as.numeric(mc),
+                 lower=alts[[1]][1],higher=alts[[2]][1],min_kish=min(sapply(alts,"[",2)),
+                 pit=mean(plnorm(y,location[,t],sigma[,t])),row.names=NULL)
+    }))
+  }))
+}
+scores <- bind10(lapply(seq_len(nrow(folds)),held))
+stopifnot(all(is.finite(scores$logp)),all(scores$year<3),all(scores$mcse>=0))
+tab(aggregate(cbind(logp,mcse)~candidate,subset(scores,role=="expanded" & primary),mean))
+```
+
+## 4. Learn weights and test them sequentially
+
+One target per product and visit contributes to the objective. The log score of the
+mixture is the log of the weighted sum of predictive densities. The standard optimizer
+maximizes its sum on the simplex. The regularized alternative adds the mean log weight
+times the penalty parameter. The default coefficient of one is a development choice.
+The sensitivity table includes alternate penalties and deletion of score blocks.
+
+Only scores available by each origin inform the next forecast. A first prediction
+uses equal weights within its candidate set. Both month 24 targets use the same prior
+score history. Gains compare strategies within the same targets. The last weight
+table uses all four expanded targets for subsequent forecasts. Its fitted objective
+does not estimate future performance.
+
+```{r stack}
+make_matrix <- function(design,variable="logp") {
+  z <- subset(scores,role==design & primary)
+  meta <- folds[folds$role==design,]
+  x <- as.matrix(xtabs(reformulate(c("fold","candidate"),variable),z))
+  stopifnot(all(table(z$fold,z$candidate)==1L),all(meta$fold%in%rownames(x)))
+  list(meta=meta,x=x[meta$fold,,drop=FALSE])
+}
+designs <- unique(folds$role)
+object <- list(matrices=setNames(lapply(designs,make_matrix),designs),
+               penalty=params$penalty,factor_type="FIX",status="development")
+expanded <- object$matrices$expanded
+x <- expanded$x
+ind <- grep("^I",colnames(x),value=TRUE)
+joint <- c("I0",grep("^J",colnames(x),value=TRUE))
+methods12 <- function(a) {
+  cols <- colnames(a)
+  uniform <- function(k)setNames(rep(1/length(k),length(k)),k)
+  learn <- function(k) stack12(a[,k,drop=FALSE],params$penalty)
+  out <- list(equal=uniform(cols),regularized=learn(cols),unpenalized=stack12(a,0),
+              stable=c(I0=1),independent=learn(intersect(ind,cols)),
+              no_M4=learn(cols[!endsWith(cols,"4")]))
+  if ("J1"%in%cols) out$hierarchical <- learn(joint)
+  out
+}
+# The same weights apply to every target sharing an origin.
+rolling <- bind10(lapply(designs,function(key) {
+  m <- object$matrices[[key]]
+  bind10(lapply(seq_len(nrow(m$meta)),function(i) {
+    r <- m$meta[i,]
+    idx <- m$meta$year<=r$origin
+    a <- m$x[idx,,drop=FALSE]
+    w <- methods12(a)
+    stopifnot(isTRUE(all.equal(w$regularized,weights12(object,r$origin,key))),
+              all(m$meta$year[idx]<r$year))
+    v <- vapply(w,function(u)score12(m$x[i,],u),0)
+    data.frame(r,history=sum(idx),strategy=names(v),logp=unname(v),
+               gain_equal=unname(v-v["equal"]),gain_stable=unname(v-v["stable"]),row.names=NULL)
+  }))
+}))
+totals <- aggregate(cbind(logp,gain_equal,gain_stable)~role+strategy,rolling,sum)
+tab(totals)
+wide <- function(label,w) data.frame(label,candidate=names(w),weight=unname(w))
+wt <- methods12(x)
+w <- wt$regularized
+weights <- bind10(lapply(designs,function(key) {
+  a <- object$matrices[[key]]
+  bind10(lapply(unique(c(a$meta$origin,max(a$meta$year))),function(cut)
+    cbind(design=key,origin=cut,wide("regularized",weights12(object,cut,key)))))
+}))
+sensitivity <- bind10(c(lapply(names(wt),function(key)wide(key,wt[[key]])),
+  lapply(c(.25,4),function(l)wide(paste0("penalty_",l),stack12(x,l))),
+  lapply(unique(expanded$meta$side),function(k)
+    wide(paste0("omit_scores_",k),stack12(x[expanded$meta$side!=k,,drop=FALSE],params$penalty))),
+  lapply(unique(expanded$meta$year),function(t)
+    wide(paste0("omit_time_",t),stack12(x[expanded$meta$year!=t,,drop=FALSE],params$penalty)))))
+# Separately score candidates without any donor against the other product's independent weights.
+donor_free <- bind10(lapply(seq_len(nrow(x)),function(i) {
+  r <- expanded$meta[i,]
+  prior_rows <- expanded$meta$year<=r$origin & expanded$meta$side!=r$side
+  subset_x <- x[prior_rows,ind,drop=FALSE]
+  u <- stack12(subset_x,params$penalty)
+  data.frame(fold=r$fold,earlier_other_product=sum(prior_rows),
+             gain_equal=score12(x[i,],u)-score12(x[i,],u*0+1/length(u)))
+}))
+tab(data.frame(candidate=names(w),regularized=unname(w),standard=unname(wt$unpenalized)))
+combination <- data.frame(model=paste0("M",model10$id),
+  regularized=vapply(model10$id,function(j)sum(w[endsWith(names(w),as.character(j))]),0),
+  unpenalized=vapply(model10$id,function(j)sum(wt$unpenalized[endsWith(names(w),as.character(j))]),0))
+tab(combination)
+tab(subset(rolling,role=="expanded" & strategy=="regularized",
+           select=c(fold,history,logp,gain_equal,gain_stable)))
+```
+
+## 5. Leakage, calibration and transfer
+
+Positive paired differences favor borrowing. Negative differences flag possible harm.
+The two-MCSE screen concerns sampling noise conditional on the simulation bank.
+Repeated models, assays and visits share evidence. Counts are descriptive.
+The assay contrast removes the fitted offset at prediction while retaining the
+training fit and conditional residuals. This isolates the direct offset effect.
+A full no-calibration refit and an unseen-product experiment address separate questions.
+
+Report dates are document dates. Certifying availability requires versioned public
+sources for each origin and donor. The imputation rule does not itself verify the
+event date. Evidence here supports retrospective elapsed-time analyses only.
+The product deletion sensitivity removes score rows. The donor-free check also
+restricts predictions to independent fits and learns from earlier scores of
+the other product.
+
+```{r risk}
+# The paired score difference uses the identical target on its original scale.
+comparison <- subset(scores,role=="expanded" & candidate!="I0")
+comparison$model <- substring(comparison$candidate,2)
+pair <- merge(subset(comparison,startsWith(candidate,"I")),subset(comparison,startsWith(candidate,"J")),
+              by=c("fold","method","primary","trial","model"),suffixes=c("_i","_j"))
+pair <- transform(pair,gain=logp_j-logp_i,se=sqrt(mcse_i^2+mcse_j^2))
+pair$lower <- pair$gain<0
+pair$lower_2se <- pair$gain < -2*pair$se
+pair$higher_2se <- pair$gain > 2*pair$se
+transfer <- aggregate(cbind(gain,lower,lower_2se,higher_2se)~trial+method,pair,sum)
+tab(transfer)
+assays <- unique(subset(scores,role=="expanded" & !primary,select=c(fold,year,origin,method,n_design,n_reported)))
+calibration <- bind10(lapply(seq_len(nrow(assays)),function(i) {
+  r <- assays[i,]
+  z <- scores[scores$fold==r$fold & scores$method==r$method,]
+  w0 <- weights12(object,r$origin)
+  lp <- function(v)score12(setNames(v,z$candidate),w0)
+  data.frame(r,full=lp(z$logp),offset_removed=lp(z$no_offset),gain=lp(z$logp)-lp(z$no_offset))
+}))
+tab(calibration)
+# Calendar certification requires source availability and the same historical data version.
+evidence <- data.frame(side=c("H","B"),source=c("F34","F32"),
+  report_date=c("2022-12-15","2024-05-30"),public_asof=FALSE,
+  policy=c("Uncontaminated visit, central OSA. No reconstructed values.",
+           "Reported severity-based replacement after withdrawal, dropout or restart."))
+eligibility <- data.frame(trial=c("HOPE-B","BENEGENE-2","GENEr8-1","ALTA","270-201",
+                      "SPK-9001","AMT-061 IIb"),
+  decision=c("One standard holdout. M6 is sensitivity only.",
+             "Multiple early methods. W12 and M6 are sensitivity only.",
+             "Do not use corrected summaries with unresolved future imputation.",
+             "At most two distinct visits per eligible cohort before Y3.",
+             "At most two visits before Y3. Retain LOCF restrictions.",
+             "Annual index. At most two years before Y3.",
+             "Two early visits even with week 6."))
+leakage <- bind10(lapply(seq_len(nrow(folds)),function(i) {
+  r <- folds[i,]
+  bind10(lapply(train[[r$plan]],function(s) {
+    row <- evidence[evidence$side==s$side,]
+    stopifnot(s$origin==r$origin,all(s$z$source==row$source),s$horizon==r$year,
+              max(s$z$year)<=r$origin,r$origin<r$year,r$year<3)
+    data.frame(r,input_side=s$side,donor=s$side!=r$side,source=row$source,
+               earliest=min(s$z$year),latest=max(s$z$year),visits=length(unique(s$z$year)),
+               records=paste(s$z$record,collapse=" "),calendar_certified=row$public_asof)
+  }))
+}))
+tab(eligibility)
+tab(evidence)
+tab(subset(pair,primary & lower_2se,select=c(fold,model,gain,se)))
+```
+
+## 6. Prior dependence and tail behavior
+
+The month 24 fits project the latent population mean. The upper ratio is the
+97.5th percentile divided by the median. Stage 11B flags values above 10.
+The stress test moves the standardized log decay-rate prior by half a standard
+deviation in both directions. M4 gets the opposite shift in its slope prior.
+Joint fits move both sides together using the posterior correlation mixture.
+The diagnostic is the larger absolute change in expected log activity.
+Fixed weights isolate the forecast response. Relearned weights include the
+response of earlier density scores. Importance weights and Kish effective sizes
+are diagnostics for this local perturbation. This test does not cover all priors.
+Posterior standard deviations above 0.90 on standardized parameters trigger
+separate identification reviews. For each flagged coordinate, the final table gives the median of the larger absolute response to a half-standard-deviation shift in each direction. That shift applies to both versions of the affected model at fixed weights, with other models unchanged.
+
+```{r tails}
+# Perturb both products jointly in each paired prior. Positive shift favors a faster decline.
+shifts <- c(lower=-.5,base=0,higher=.5)
+updates <- lapply(names(shifts),function(k) {
+  a <- if (k=="base") x else make_matrix("expanded",k)$x
+  stack12(a,params$penalty)
+})
+names(updates) <- names(shifts)
+prior_weights <- bind10(lapply(names(updates),function(k)wide(k,updates[[k]])))
+# Use the full early prefix only after all development scores through month 24 are available.
+terminal <- plans$id[plans$role=="projection"]
+populations <- setNames(lapply(names(early),function(s)members(terminal,s)),names(early))
+grid_years <- c(5,7,10)
+forecast_draws <- function(side,year) {
+  s <- train[[terminal]][[position(terminal,side)]]
+  stopifnot(year>s$origin)
+  lapply(populations[[side]],function(a)exp(curve10(a$draws,a$model,year-s$anchor,prior10)))
+}
+weak <- bind10(lapply(names(populations),function(side) {
+  p <- populations[[side]]
+  bind10(lapply(names(p),function(k) {
+    d <- p[[k]]$draws
+    z <- grep("^z[.]",names(d),value=TRUE)
+    bind10(lapply(z,function(j) {
+      u <- matrix(d[[j]],ncol=cfg$chains)
+      data.frame(side,candidate=k,parameter=j,ratio=sd(c(u)),se=posterior::mcse_sd(u))
+    }))
+  }))
+}))
+weak$flag <- weak$ratio>.90
+weak$border <- abs(weak$ratio-.90)<=1.96*weak$se
+projection <- lapply(names(early),function(side) {
+  p <- populations[[side]]
+  lapply(grid_years,function(year) {
+    mu <- forecast_draws(side,year)
+    single <- lapply(names(mu),function(k)setNames(1,k))
+    names(single) <- names(mu)
+    schemes <- c(wt,single)
+    q <- bind10(lapply(names(schemes),function(k) {
+      u <- schemes[[k]]
+      a <- predict12(mu,u)
+      parts <- sapply(seq_len(cfg$chains),function(ch) {
+        draws <- lapply(names(mu),function(j)mu[[j]][p[[j]]$draws$chain==ch])
+        predict12(setNames(draws,names(mu)),u)
+      })
+      data.frame(side,year,strategy=k,unit=early[[side]]$unit[1],lo=a[1],mid=a[2],hi=a[3],
+                 ratio=a[3]/a[2],upper_chain_range=diff(range(parts[3,]))/a[3],row.names=NULL)
+    }))
+    # Probability weights act on whole distributions. Prior stress uses the mean log activity.
+    change <- bind10(lapply(names(shifts),function(h) {
+      t <- lapply(p,tilt,h=shifts[h])
+      ess <- vapply(t,function(v)sum(v)^2/sum(v^2),0)
+      est <- vapply(names(p),function(j)weighted.mean(log(mu[[j]]),t[[j]]),0)
+      v <- c(schemes,list(relearned=updates[[h]]))
+      bind10(lapply(names(v),function(k) {
+        u <- v[[k]]
+        data.frame(side,year,shift=h,strategy=k,expected_log=sum(u*est[names(u)]),
+                   min_kish=min(ess[names(u)]),row.names=NULL)
+      }))
+    }))
+    list(intervals=q,stress=change)
+  })
+})
+extract <- function(key)bind10(lapply(projection,function(y)bind10(lapply(y,"[[",key))))
+intervals <- extract("intervals")
+intervals$review <- intervals$ratio>10
+stress <- extract("stress")
+stress$abs_change <- ave(stress$expected_log,stress$side,stress$year,stress$strategy,
+                         FUN=function(x)abs(x-x[2]))
+prior_change <- aggregate(abs_change~side+year+strategy,stress,max)
+tab(subset(intervals,strategy%in%c("regularized","no_M4","equal"),select=c(side,year,strategy,mid,hi,ratio)))
+tab(aggregate(abs_change~strategy,prior_change,median))
+# Isolate each flagged direction. Shift matched independent and joint candidates together.
+directions <- unique(subset(weak,flag,select=c(candidate,parameter)))
+directions$model <- substring(directions$candidate,2)
+directions <- unique(directions[c("model","parameter")])
+targeted <- data.frame(model=character(),parameter=character(),side=character(),year=numeric(),
+                       shift=numeric(),strategy=character(),change=numeric(),kish=numeric())
+for (i in seq_len(nrow(directions))) {
+  r <- directions[i,]
+  for (side in names(early)) for (year in grid_years) for (h in c(-.5,.5)) {
+    p <- populations[[side]]
+    mu <- forecast_draws(side,year)
+    delta <- setNames(numeric(length(p)),names(p))
+    ess <- numeric()
+    for (k in names(p)[endsWith(names(p),r$model)]) {
+      a <- p[[k]]
+      v <- a$draws[[r$parameter]]
+      if (is.null(v)) next
+      if (r$parameter=="z.1" || is.null(a$pool)) {
+        u <- exp(h*v-h^2/2)
+      } else {
+        u <- tilt11(v,a$other[[r$parameter]],a$pool,rho,h)
+      }
+      delta[k] <- weighted.mean(log(mu[[k]]),u)-mean(log(mu[[k]]))
+      ess <- c(ess,sum(u)^2/sum(u^2))
+    }
+    target_schemes <- wt[c("equal","regularized","unpenalized")]
+    effect <- vapply(target_schemes,function(u)sum(delta[names(u)]*u),0)
+    targeted <- rbind(targeted,data.frame(model=r$model,parameter=r$parameter,side,year,
+                  shift=h,strategy=names(effect),change=unname(effect),kish=min(ess),row.names=NULL))
+  }
+}
+if (nrow(targeted)) {
+  peak <- aggregate(abs(change)~model+parameter+side+year+strategy,targeted,max)
+  names(peak)[6] <- "max_change"
+  tab(aggregate(max_change~model+parameter+strategy,peak,median))
+}
+```
+
+
+```{r plot,fig.width=9,fig.height=4.5,fig.retina=2}
+draw_panels <- function() {
+  old <- par(no.readonly=TRUE)
+  on.exit(par(old))
+  par(mar=c(3.2,9,3.8,1),las=1,bty="n",fg="#32435A",col.axis="#23374A",xaxs="i")
+  colors <- c("#00695C","#B14F28","#406697","#735089")
+  chart <- function(a,labels,title,xlabel,cut) {
+    y <- rev(seq_len(nrow(a)))
+    limits <- extendrange(c(a,cut),f=.07)
+    plot(NA,xlim=limits,ylim=c(.5,length(y)+.75),axes=FALSE,xlab="",ylab="")
+    abline(h=y,col="#e2e9ec")
+    abline(v=cut,col="#6e7c86",lty=2)
+    axis(1,cex.axis=.88)
+    axis(2,at=y,labels=labels,tick=FALSE,cex.axis=.85)
+    title(main=title,line=2.2,adj=0,cex.main=1.05,col.main="#104760")
+    mtext(xlabel,1,line=2.1,cex=.86)
+    for (j in seq_len(ncol(a))) points(a[,j],y+(2.5-j)*.1,pch=14+j,col=colors[j],cex=1.1)
+    legend("topleft",inset=c(0,-.105),xpd=NA,legend=colnames(a),pch=15:18,
+           col=colors,horiz=TRUE,bty="n",cex=.84)
+  }
+  viz <- subset(rolling,role=="expanded")
+  a <- sapply(c("regularized","independent","hierarchical","stable"),
+              function(k)viz$gain_equal[viz$strategy==k])
+  chart(a,c("BENEGENE-2 M15","HOPE-B M18","HOPE-B M24","BENEGENE-2 M24"),
+        "Rolling forecasts relative to equal weighting","Log density difference (nats)",0)
+  b <- sapply(c("regularized","equal","I4","J4"),function(k)intervals$ratio[intervals$strategy==k])
+  lab <- with(subset(intervals,strategy=="regularized"),
+              paste(ifelse(side=="H","HOPE-B","BENEGENE-2"),paste0("Y",year)))
+  chart(b,lab,"Upper-tail spread of projected population means","97.5th percentile / median",10)
+}
+draw_panels()
+```
+
+## 7. Reproducibility and reuse
+
+The summary includes incoming 11B alerts for the local snapshot and separate Stage 12
+diagnostics. Full results are in the versioned interim folder. The compact object
+contains marginal population-mean draws for the expanded month 24 projections.
+Do not interpret them as observed means, individual trajectories or independent
+external validation. Joint paths across years need a shared model and draw index.
+
+```{r export}
+# Verify the information set used for each rolling forecast.
+walk <- subset(rolling,role=="expanded" & strategy=="regularized")
+stopifnot(all(walk$history==vapply(walk$origin,function(t)sum(expanded$meta$year<=t),0)))
+stopifnot(all(weights$weight>=0),max(abs(aggregate(weight~design+origin,weights,sum)$weight-1))<1e-8)
+tables <- list(plans=plans,folds=folds,training_ledger=leakage,screening=eligibility,
+               sources=evidence,diagnostics=screens,scores=scores,weights=weights,
+               combined_weights=combination,sensitivity=sensitivity,rolling=rolling,totals=totals,transfer_pairs=pair,
+               transfer=transfer,donor_free=donor_free,assay_offset=calibration,
+               prior_weights=prior_weights,targeted_priors=targeted,parameter_flags=weak,prior_stress=stress,
+               prior_change=prior_change,intervals=intervals)
+object$origin <- plans$origin[plans$id==terminal]
+trials <- vapply(early,function(z)z$trial[1],"")
+object$methods <- setNames(refs,trials)
+object$units <- setNames(vapply(early,function(z)z$unit[1],""),trials)
+object$draws <- setNames(lapply(names(early),function(k) {
+  setNames(lapply(grid_years,function(y)forecast_draws(k,y)),grid_years)
+}),trials)
+rank_x <- qr(sweep(exp(x),1,apply(exp(x),1,max),"/"))$rank
+fit_summary <- data.frame(item=c("Refits","Joint refits","Passed","Divergences","Depth hits",
+  "Maximum Rhat","Minimum bulk ESS","Minimum tail ESS","Maximum likelihood replay error",
+  "Standard holdouts","Expanded reference targets","Expanded dates","Scores in all designs",
+  "Score matrix rank","Candidate weights","Expanded maximum log score MCSE",
+  "Calendar certified folds","Late outcomes scored","Incoming 11B upper alerts",
+  "Incoming 11B shift alerts","Terminal parameter flags","Terminal borderline flags"),
+  value=c(nrow(screens),sum(screens$side=="J"),sum(screens$pass),sum(screens$divergences),
+          sum(screens$depth_hits),max(screens$max_rhat),min(screens$min_bulk),
+          min(screens$min_tail),max(screens$likelihood_error),sum(folds$role=="standard"),
+          nrow(x),length(unique(expanded$meta$year)),nrow(scores),rank_x,ncol(x),
+          max(scores$mcse[scores$role=="expanded" & scores$primary]),
+          sum(leakage$calendar_certified),sum(scores$year>=3),sum(prior_flags$shape_review),
+          sum(prior_flags$shift_review),sum(weak$flag),sum(weak$border)))
+api <- path("R",paste0("12_stacking_",id,".R"))
+fn <- c("stack12","weights12","predict12","score12","forecast12")
+dump(fn,file=api,control=c("keepInteger","keepNA","showAttributes","hexNumeric"),envir=environment())
+env <- new.env(parent=as.environment("package:stats"))
+sys.source(api,envir=env)
+fingerprints <- c(input,f09,f11,helpers,stan,api)
+tables$manifest <- data.frame(file=basename(fingerprints),sha256=unname(vapply(fingerprints,sha,"")))
+tables$run_summary <- fit_summary
+object$tables <- tables
+object$config <- list(sampler=cfg,rho=rho,mixing=mixing,cmdstan=version,params=params,
+                      prior=prior10,grid=grid,rt=.5,ra=.7)
+artifact <- file.path(out,"stacking.rds")
+saveRDS(object,artifact)
+reloaded <- readRDS(artifact)
+for (k in names(early)) for (year0 in grid_years) {
+  p <- env$forecast12(reloaded,trials[[k]],year0)
+  row <- intervals[intervals$side==k & intervals$year==year0 & intervals$strategy=="regularized",]
+  stopifnot(identical(unname(p$quantiles),c(row$lo,row$mid,row$hi)))
+}
+fake <- object
+fake$matrices$expanded$x[expanded$meta$year==2,] <- -100
+stopifnot(identical(weights12(fake,1.5),weights12(object,1.5)),
+          inherits(try(weights12(object,2,factor_type="FVIII"),silent=TRUE),"try-error"),
+          abs(env$score12(x[1,],wt$equal)-log(mean(exp(x[1,]))))<1e-10,
+          identical(env$stack12(x,params$penalty),w))
+for (name in names(tables)) write.csv(tables[[name]],file.path(out,paste0(name,".csv")),row.names=FALSE)
+writeLines(c(version,capture.output(sessionInfo())),file.path(out,"session.txt"))
+result_files <- list.files(out,pattern="[.](rds|csv|txt)$",full.names=TRUE)
+writeLines(paste(vapply(result_files,sha,""),basename(result_files),sep="  "),file.path(out,"SHA256SUMS"))
+tab(fit_summary)
+```
+
+## 8. Interpretation
+
+In the expanded analysis, sequential regularized weighting changed the total
+log score by `r round(subset(totals,role=="expanded" & strategy=="regularized")$gain_equal,4)`
+nats relative to equal weights. The corresponding contrast with the stable model was
+`r round(subset(totals,role=="expanded" & strategy=="regularized")$gain_stable,4)` nats.
+The score matrix has rank `r rank_x` for `r ncol(x)` candidates.
+The combined M4 weight was `r round(100*sum(w[endsWith(names(w),"4")]),2)` percent.
+Across the six product and year combinations, the regularized mixture triggered
+`r sum(intervals$review & intervals$strategy=="regularized")` upper-ratio reviews.
+These results support early development. Retain equal weights and M0 as benchmarks.
+Do not fix a clinical weighting rule on these data.
+
+```{r example,eval=FALSE,echo=TRUE}
+id <- "v1"
+source(file.path("R",paste0("12_stacking_",id,".R")))
+a <- readRDS(file.path("data","interim","12_predictive_stacking",id,"stacking.rds"))
+a$tables$run_summary
+a$tables$totals
+weights12(a,1.5)
+forecast12(a,"HOPE-B",5)
+```

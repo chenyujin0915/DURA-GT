@@ -1,0 +1,758 @@
+---
+title: "DURA-GT | 11B Targeted sampling refinement"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot: "v1"
+  workers: 4
+  seed: 115001
+  margin: 0.85
+  cap: 12
+  reuse: true
+---
+
+```{r start,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+input <- knitr::current_input(dir=TRUE)
+if (!length(input) || !nzchar(input)) {
+  active <- tryCatch(rstudioapi::getSourceEditorContext()$path,error=function(e) NULL)
+  candidates <- c(active,file.path(c(".","Rmd","../Rmd"),"11B_targeted_sampling_refinement.Rmd"))
+  input <- candidates[file.exists(candidates) & grepl("^11B_targeted.*[.]Rmd$",basename(candidates))][1]
+  if (is.na(input) && interactive()) input <- file.choose()
+  params <- rmarkdown::yaml_front_matter(input)$params
+}
+input <- normalizePath(input,mustWork=TRUE)
+root <- dirname(input)
+while (!dir.exists(file.path(root,"data","interim","11_hierarchical_models"))) {
+  if (root==dirname(root)) stop("Save the notebook in the project Rmd folder.")
+  root <- dirname(root)
+}
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+stopifnot(id=="v1")
+sha <- function(f) digest::digest(file=f,algo="sha256")
+stage <- function(k) path("data","interim",k,id)
+out <- stage("11B_targeted_sampling_refinement")
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+ten <- stage("10_bayesian_trajectory_models")
+eleven <- stage("11_hierarchical_models")
+f10 <- file.path(ten,"trajectory_models.rds")
+f11 <- file.path(eleven,"hierarchical_models.rds")
+x <- readRDS(f10)
+h <- readRDS(f11)
+mx <- x$tables$input_manifest
+mh <- h$tables$input_manifest
+helpers <- path("R",paste0(c("09_aggregate_likelihood","10_trajectory","11_hierarchical"),"_",id,".R"))
+stan <- path("stan",c("10_trajectory.stan","11_hierarchical.stan"))
+stopifnot(sha(f10)==mh$source_sha256,all(vapply(helpers,sha,"")==c(mx$engine_sha256,mx$helper_sha256,mh$helper_sha256)),
+          all(vapply(stan,sha,"")==c(mx$stan_sha256,mh$stan_sha256)),
+          mx$helper_sha256==mh$trajectory_sha256,mx$engine_sha256==mh$engine_sha256)
+for (f in helpers) source(f,local=TRUE)
+tab <- function(a) knitr::kable(a,format="html",row.names=FALSE,digits=5)
+settings <- function(m) as.list(m[c("chains","warmup","samples","adapt_delta","max_depth")])
+adir <- stage("11A_computational_reproducibility_audit")
+af <- file.path(adir,"audit.rds")
+a11 <- readRDS(af)$tables
+before <- a11$forecast_precision
+oldpar <- a11$parameter_precision
+limits <- a11$manifest
+sums <- readLines(file.path(adir,"SHA256SUMS"))
+stopifnot(sha(af)==substr(sums[trimws(substring(sums,65))=="audit.rds"],1,64),
+          limits$stage10==sha(f10),limits$stage11==sha(f11),all(a11$gates$pass),
+          params$margin>0,params$margin<=1,params$cap>=2)
+cache <- file.path(out,"cache")
+dir.create(cache,showWarnings=FALSE)
+# Reuse the verified CmdStan sources without modifying the input snapshots.
+home <- Sys.getenv("CMDSTAN")
+if (!nzchar(home) && requireNamespace("cmdstanr",quietly=TRUE)) home <- cmdstanr::cmdstan_path()
+if (!file.exists(file.path(home,"makefile"))) stop("Configure the same CmdStan installation as Stage 11.")
+home <- normalizePath(home,winslash="/")
+version <- grep("^CMDSTAN_VERSION",readLines(file.path(home,"makefile")),value=TRUE)[1]
+stopifnot(version==mx$cmdstan,version==mh$cmdstan)
+if (.Platform$OS.type=="windows")
+  Sys.setenv(PATH=paste(file.path(home,"stan/lib/stan_math/lib/tbb"),Sys.getenv("PATH"),sep=.Platform$path.sep))
+exes <- vapply(stan,compile10,"",home=home)
+```
+
+<style>
+body{max-width:1080px;margin:2em auto;padding:0 4%;font:16px/1.6 system-ui,sans-serif;color:#18394a}
+h2{border-top:2px solid #086f65;padding-top:.6em}table{display:block;overflow:auto;border-collapse:collapse;font-size:90%}
+th,td{padding:.38em .7em;border-bottom:1px solid #cddfe1}th{background:#173e54;color:white}
+tr:nth-child(even){background:#eff6f6}a{color:#076e62}pre{padding:1em;background:#f2f7fa;overflow:auto}
+</style>
+
+## Which fits need more sampling?
+
+Stage 11B targets Monte Carlo precision for the posterior of the population
+mean on the native assay scale. It keeps both Stan programs, training data,
+priors, calibration design and likelihood kernels unchanged. No late outcomes
+are loaded for scoring. A single joint refit updates both cohorts and all
+prediction horizons. Original fits and caches stay in place.
+
+The local Stage 11A audit determines the schedule. A task enters if a center
+or endpoint exceeds its error limit, a cross-run gap exceeds three combined
+MCSEs, or a standardized coefficient SD lies within 1.96 MCSEs of the
+screening threshold. Extreme forecast shapes are monitored separately.
+
+For each task, r is the larger of the two worst MCSE-to-limit ratios.
+The nominal per-chain requirement is the old length times r squared.
+This approximation assumes inverse square-root scaling. The planned length
+uses r divided by `r params$margin`, rounded up in multiples of the old length,
+with a minimum of two multiples and a cap of `r params$cap` for selected tasks.
+Fresh independent chains replace the previous draws. Each run keeps the
+original warmup, chain count, target acceptance and depth limit.
+One additional increase is allowed for residual MCSE alerts within the cap.
+The rule never selects a run based on the direction of a prediction or on
+whether a prior-sensitivity flag disappears. Rechecking errors after
+adaptation does not establish frequentist coverage.
+
+A first run requires the Stage 11 cache, Stage 11A audit and a working
+CmdStan installation. Run from the Rmd folder of the same project. The
+notebook writes the plan before sampling. Restarting with reuse enabled
+resumes completed tasks. Windows and interactive execution use serial jobs.
+
+```{r controls}
+# Only the M0 control is stored in the handoff. Locate other single fits by seed and check.
+ind <- h$tables$independent_checks
+xtra <- setNames(vector("list",nrow(ind)),ind$job)
+for (file in list.files(file.path(eleven,"cache"),pattern="[.]rds$",full.names=TRUE)) {
+  a <- readRDS(file)
+  if (is.null(a$draws) || !length(a$seed)) next
+  j <- match(a$seed,ind$seed)
+  if (is.na(j)) next
+  k <- ind$split[j]
+  g <- h$banks[[k]]$grid
+  chk <- try(check10(a,h$sets[[k]],ind$model[j],g,h$prior,mh$max_depth)$summary,silent=TRUE)
+  if (!inherits(chk,"try-error") && isTRUE(all.equal(chk$max_rhat,ind$max_rhat[j],tolerance=1e-8)) &&
+      isTRUE(all.equal(chk$min_bulk,ind$min_bulk[j],tolerance=1e-8))) xtra[[j]] <- a
+}
+for (k in intersect(names(xtra),names(h$fits))) xtra[[k]] <- h$fits[[k]]
+missing <- names(xtra)[vapply(xtra,is.null,TRUE)]
+if (length(missing)) stop("Restore the original Stage 11 v1/cache for: ",paste(missing,collapse=", "))
+```
+
+
+```{r plan}
+plan <- bind10(lapply(sort(unique(before$key),method="radix"),function(k) {
+  v <- before[before$key==k,]
+  t <- oldpar[oldpar$key==k,]
+  m <- if (startsWith(k,"10/")) mx else mh
+  base <- m$samples
+  ratio <- max(v$tail_error/limits$tail_limit,v$center_error/limits$mcse_limit)
+  select <- ratio>1 || any(v$gap_review) || any(t$boundary)
+  scale <- if (select) min(params$cap,max(2,ceiling((ratio/params$margin)^2))) else 1
+  data.frame(key=k,stage=sub("/.*","",k),model=v$model[1],target_alert=any(v$tail_review & v$target),
+    tails=sum(v$tail_review),gap=any(v$gap_review),boundary=any(t$boundary),selected=select,
+    base_draws=base,required=ceiling(base*ratio^2),planned=base*scale,
+    max_error=max(v$tail_error),chains=m$chains)
+}))
+plan$seed <- as.integer(params$seed+seq_len(nrow(plan))*37L)
+stopifnot(nrow(plan)==nrow(a11$input_summary),!anyDuplicated(plan$key),all(plan$planned>=plan$base_draws))
+write.csv(plan,file.path(out,"sampling_plan.csv"),row.names=FALSE)
+pending <- which(plan$selected)
+pending <- pending[order(!plan$gap[pending],!plan$target_alert[pending],-plan$planned[pending])]
+tab(aggregate(cbind(selected,target_alert,gap,boundary)~stage,plan,sum))
+```
+
+
+```{r sample_jobs}
+block11b <- function(row) {
+  k <- sub("^[^/]+/","",row$key)
+  model <- x$models[x$models$model==row$model,]
+  if (row$stage=="10") {
+    j <- match(k,x$tables$fit_index$job)
+    blocks <- list(resolve10(x,x$tables$fit_index$split[j],row$model))
+  } else if (row$stage=="11I") {
+    s <- ind$split[match(k,ind$job)]
+    blocks <- list(list(set=h$sets[[s]],bank=h$banks[[s]],fit=xtra[[k]]))
+  } else {
+    j <- match(k,h$tables$diagnostics$key)
+    sc <- h$tables$diagnostics$scenario[j]
+    r <- h$pairs[h$pairs$scenario==sc,]
+    obj <- select11(h,sc,FALSE)
+    blocks <- lapply(c(r$left,r$right),function(s) resolve10(obj,s,row$model))
+  }
+  stopifnot(all(vapply(blocks,function(b) {
+    a <- b$set
+    all(a$z$year<=a$origin) && a$horizon>a$origin
+  },TRUE)))
+  list(blocks=blocks,model=model)
+}
+fingerprint <- c(sha(af),vapply(exes,sha,""),vapply(helpers,sha,""),R.version.string)
+sample11b <- function(i,round=1L,draws=plan$planned[i],read_only=FALSE) {
+  r <- plan[i,]
+  seed <- r$seed+as.integer(round-1L)*1000000L
+  key <- digest::digest(list(unname(fingerprint),as.character(r$key),as.integer(seed),as.integer(draws)),algo="sha256")
+  f <- file.path(cache,paste0(key,".rds"))
+  if ((params$reuse || read_only) && file.exists(f)) return(readRDS(f))
+  if (read_only) stop("Missing cache for ",r$key)
+  q <- block11b(r)
+  b <- q$blocks
+  cfg <- settings(if (r$stage=="10") mx else mh)
+  cfg$samples <- as.integer(draws)
+  if (r$stage=="11J") {
+    res <- fit11(b,q$model,h$prior,h$rho,h$mixing,exes[2],cfg,seed)
+  } else {
+    g <- b[[1]]$bank
+    d <- data10(b[[1]]$set,g,q$model,x$prior)
+    res <- list(parts=list(sample10(d,exes[1],cfg,seed,g$grid)))
+  }
+  tmp <- tempfile(tmpdir=cache)
+  saveRDS(res,tmp,compress=FALSE)
+  if (file.exists(f)) file.remove(f)
+  stopifnot(file.rename(tmp,f))
+  res
+}
+run_jobs <- function(indices,round=1L,draws=plan$planned) {
+  cores <- if (.Platform$OS.type=="windows" || interactive()) 1L else as.integer(params$workers)
+  ok <- parallel::mclapply(indices,function(i) {
+    sample11b(i,round,draws[i])
+    TRUE
+  },mc.cores=cores,mc.preschedule=FALSE,mc.set.seed=FALSE)
+  bad <- !vapply(ok,isTRUE,TRUE)
+  if (any(bad)) stop("Check jobs ",paste(plan$key[indices[bad]],collapse=", ")," ",ok[[which(bad)[1]]])
+}
+run_jobs(pending)
+```
+
+
+```{r evaluate}
+original11b <- function(i,q) {
+  parts <- lapply(q$blocks,function(b) b$fit)
+  pool <- if (length(parts)==2) h$pool[[sub("^11J/","",plan$key[i])]] else NULL
+  list(parts=parts,pool=pool)
+}
+check11b <- function(i,q,fit,round,draws) {
+  r <- plan[i,]
+  cfg <- settings(if (r$stage=="10") mx else mh)
+  cfg$samples <- as.integer(draws)
+  b <- q$blocks
+  if (length(b)==2) {
+    joint <- check_joint11(fit,b,q$model,cfg,h$rho,h$mixing,h$prior)
+    d <- joint$screen
+    detail <- joint$detail
+  } else {
+    a <- check10(fit$parts[[1]],b[[1]]$set,r$model,b[[1]]$bank$grid,x$prior,cfg$max_depth)
+    d <- a$summary
+    d$likelihood_error <- verify11(fit$parts[[1]],b[[1]])
+    d$pool_error <- NA_real_
+    detail <- cbind(side="left",a$detail)
+  }
+  d$pass <- isTRUE(d$pass) && isTRUE(d$likelihood_error<1e-5)
+  core <- c("max_rhat","min_bulk","min_tail","divergences","depth_hits","min_bfmi","likelihood_error","pool_error","pass")
+  sm <- data.frame(key=r$key,round=round,seed=fit$parts[[1]]$seed,
+                   chain_draws=draws,chains=cfg$chains,d[core])
+  metrics <- coords <- list()
+  for (side in seq_along(b)) {
+    s <- b[[side]]$set
+    y <- fit$parts[[side]]$draws
+    stopifnot(nrow(y)==draws*cfg$chains,all(y$chain==rep(seq_len(cfg$chains),each=draws)),
+      all(s$z$year<=s$origin),all(y$shape>=1 & y$shape<=nrow(b[[side]]$bank$grid)))
+    mat <- function(v) matrix(v,ncol=cfg$chains)
+    coords[[side]] <- bind10(lapply(paste0("z.",seq_len(q$model$dimension)),function(k) {
+      z <- mat(y[[k]])
+      data.frame(key=r$key,side=side,parameter=k,ratio=sd(c(z)),se=posterior::mcse_sd(z))
+    }))
+    rows <- before[before$key==r$key & before$side==side,]
+    stopifnot(nrow(rows)>0,all(rows$year>s$origin),all(rows$unit==s$z$unit[1]))
+    metrics[[side]] <- bind10(lapply(rows$year,function(t) {
+      v <- mat(exp(curve10(y,r$model,t-s$anchor,x$prior)))
+      probs <- c(.025,.5,.975)
+      val <- quantile(v,probs,names=FALSE)
+      se <- unname(posterior::mcse_quantile(v,probs=probs))
+      data.frame(key=r$key,side=side,year=t,lo=val[1],mid=val[2],hi=val[3],
+        lo_se=se[1],mid_se=se[2],hi_se=se[3],mean=mean(v),mean_se=posterior::mcse_mean(v),
+        post_sd=sd(c(v)),log_rhat=posterior::rhat(log(v)),log_bulk=posterior::ess_bulk(log(v)),
+        log_tail=posterior::ess_tail(log(v)))
+    }))
+  }
+  f <- bind10(metrics)
+  f$center_error <- pmax(f$mean_se,f$mid_se)/f$post_sd
+  f$tail_error <- pmax(f$lo_se,f$hi_se)/f$post_sd
+  f$center_review <- f$center_error>limits$mcse_limit
+  f$tail_review <- f$tail_error>limits$tail_limit
+  f$upper_ratio <- f$hi/f$mid
+  f$shape_review <- f$upper_ratio>10
+  f$projection_pass <- f$log_rhat<1.01 & f$log_bulk>=400 & f$log_tail>=400
+  sm$pass <- isTRUE(sm$pass && all(f$projection_pass)) &&
+    all(is.finite(as.matrix(f[c("center_error","tail_error","upper_ratio")])))
+  list(screen=sm,parameters=cbind(key=r$key,detail),forecast=f,coeff=bind10(coords))
+}
+review11b <- function(i,round=as.integer(plan$selected[i]),draws=plan$planned[i]) {
+  q <- block11b(plan[i,])
+  f <- if (round==0) original11b(i,q) else sample11b(i,round,draws,read_only=TRUE)
+  check11b(i,q,f,round,draws)
+}
+```
+
+
+```{r rounds}
+# Each refinement uses fresh chains and a deterministic seed. No pooling across rounds.
+review_path <- function(i,round,draws) {
+  token <- list(unname(fingerprint),plan$key[i],plan$seed[i],as.integer(round),as.integer(draws),
+                deparse(body(check11b)),as.character(packageVersion("posterior")))
+  file.path(cache,paste0("review_",digest::digest(token,algo="sha256"),".rds"))
+}
+get_review <- function(i,round,draws) {
+  dest <- review_path(i,round,draws)
+  if (params$reuse && file.exists(dest)) return(readRDS(dest))
+  ans <- review11b(i,round,draws)
+  tmp <- tempfile(tmpdir=cache)
+  saveRDS(ans,tmp)
+  if (file.exists(dest)) file.remove(dest)
+  stopifnot(file.rename(tmp,dest))
+  ans
+}
+round2_size <- function(i,ans) {
+  v <- ans$forecast
+  base <- plan$base_draws[i]
+  n <- plan$planned[i]
+  ceiling_n <- base*params$cap
+  # Allow one further increase for residual precision issues. Diagnostic failures stay on hold.
+  multiplier <- max(v$tail_error/limits$tail_limit,v$center_error/limits$mcse_limit)
+  if (!ans$screen$pass || multiplier<=1 || n>=ceiling_n) return(n)
+  min(ceiling_n,base*ceiling(n/base*max(2,(multiplier/params$margin)^2)))
+}
+jobs <- seq_len(nrow(plan))
+cores <- if (interactive() || .Platform$OS.type=="windows") 1L else params$workers
+first <- parallel::mclapply(jobs,function(i) get_review(i,as.integer(plan$selected[i]),plan$planned[i]),
+                            mc.cores=cores,mc.set.seed=FALSE)
+stopifnot(all(vapply(first,is.list,TRUE)))
+plan$final_draws <- vapply(jobs,function(i) round2_size(i,first[[i]]),0)
+more <- which(plan$final_draws>plan$planned)
+stopifnot(all(plan$selected[more]))
+final <- first
+if (length(more)) {
+  run_jobs(more,round=2L,draws=plan$final_draws)
+  for (i in more) final[[i]] <- get_review(i,2L,plan$final_draws[i])
+}
+stack11b <- function(data,field) bind10(lapply(data,function(j) j[[field]]))
+screens <- stack11b(final,"screen")
+history <- rbind(stack11b(first,"screen"),screens[more,,drop=FALSE])
+checks <- stack11b(final,"parameters")
+plan$final_seed <- screens$seed
+plan$pass <- screens$pass
+stopifnot(identical(screens$key,plan$key),all(screens$chain_draws==plan$final_draws))
+```
+
+
+```{r reference,include=FALSE}
+# Fixed Stage 11A reference summaries for cross-run comparison only.
+encoded <- c(
+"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"
+)
+payload <- jsonlite::base64_dec(paste0(encoded,collapse=""))
+stopifnot(digest::digest(payload,algo="sha256",serialize=FALSE)=="4bb66eca47dd88429408ff14b519fc4df432464eb4979f2be8c4e4b392ce3216")
+ref <- unserialize(memDecompress(payload,type="gzip"))
+```
+
+## Precision before and after
+
+The center statistic is the larger of the posterior mean and median MCSEs.
+The endpoint statistic is the larger of the 2.5% and 97.5% quantile MCSEs.
+Both are divided by the posterior SD. The inherited working limits are
+`r limits$mcse_limit` and `r limits$tail_limit`, respectively.
+
+The 11A target definition preserves one designated horizon per fitted
+profile. All linked targets also include year 7 for the higher-dose block
+shared by two plans. This adds five forecast rows without another fit.
+Totals across years are descriptive and include dependent observations.
+
+For reference comparisons, the notebook retains the fixed Linux 11A
+summaries and MCSEs. Absolute differences are divided by the square root
+of the sum of squared MCSEs. Scores above three trigger review. These
+are descriptive checks across correlated quantities. The table includes
+cross-environment and within-environment shifts, with signed differences
+in the exported CSV. A gap may persist because the original reference
+itself has sampling error.
+
+```{r compare}
+forecast_key <- function(v) paste(v$key,v$side,v$year,sep=":")
+coord_key <- function(v) paste(v$key,v$side,v$parameter,sep=":")
+align <- function(a,b,key) {
+  u <- key(a)
+  v <- key(b)
+  stopifnot(!anyDuplicated(u),!anyDuplicated(v),setequal(u,v))
+  b[match(u,v),,drop=FALSE]
+}
+forecast <- align(before,stack11b(final,"forecast"),forecast_key)
+interim <- align(before,stack11b(first,"forecast"),forecast_key)
+ref <- align(before,ref,forecast_key)
+idx <- match(forecast$key,plan$key)
+forecast <- cbind(before[c("model","cohort","unit","target")],forecast)
+forecast$selected <- plan$selected[idx]
+forecast$pass <- plan$pass[idx]
+forecast$first_tail_error <- interim$tail_error
+for (n in c("center_error","tail_error","center_review","tail_review","shape_review","upper_ratio","gap_review"))
+  forecast[[paste0("old_",n)]] <- before[[n]]
+# The fixed 11A reference is used only for comparing runs, never as a target value.
+for (n in c("lo","mid","hi","mean")) {
+  se <- paste0(n,"_se")
+  current <- forecast[[n]]
+  old <- before[[n]]
+  stopifnot(isTRUE(all.equal(ref[[n]],before[[paste0(n,"_ref")]],tolerance=1e-11)))
+  forecast[[paste0("old_",n)]] <- old
+  forecast[[paste0(n,"_shift")]] <- (current-old)/sqrt(forecast[[se]]^2+before[[se]]^2)
+  forecast[[paste0(n,"_ref_gap")]] <- (current-ref[[n]])/sqrt(forecast[[se]]^2+ref[[se]]^2)
+  forecast[[paste0(n,"_old_score")]] <- before[[paste0(n,"_score")]]
+}
+max_score <- function(pattern) apply(abs(as.matrix(forecast[grep(pattern,names(forecast))])),1,max)
+forecast$shift_score <- max_score("_shift$")
+forecast$gap_score <- max_score("_ref_gap$")
+forecast$gap_review <- forecast$gap_score>3
+forecast$shift_review <- forecast$shift_score>3
+stopifnot(all(is.finite(forecast$gap_score)),all(is.finite(forecast$shift_score)))
+# Use all linked horizons, including the second horizon of a shared training block.
+ln <- x$links
+target_map <- data.frame(key=paste0("10/",ln$job),side=1L,year=vapply(ln$split,function(k) x$sets[[k]]$horizon,0))
+forecast$linked_target <- forecast$target | forecast_key(forecast) %in% forecast_key(target_map)
+forecast$needs_review <- with(forecast,!pass | center_review | tail_review | gap_review |
+                               shift_review | shape_review)
+cross <- subset(forecast,old_gap_review | gap_review | shift_review)
+extremes <- subset(forecast,old_shape_review | shape_review)
+coeff <- align(oldpar,stack11b(final,"coeff"),coord_key)
+coeff$old_ratio <- oldpar$ratio
+coeff$old_se <- oldpar$se
+coeff$old_flag <- oldpar$flag
+coeff$old_boundary <- oldpar$boundary
+coeff$flag <- coeff$ratio>limits$flag
+coeff$boundary <- abs(coeff$ratio-limits$flag)<=1.96*coeff$se
+coeff$stage <- sub("/.*","",coeff$key)
+flags <- aggregate(cbind(old_flag,flag,old_boundary,boundary)~stage+key+side,coeff,any)
+flag_summary <- aggregate(cbind(old_flag,flag,old_boundary,boundary)~stage,flags,sum)
+precision_summary <- function(d,label) {
+  data.frame(group=label,rows=nrow(d),center_before=sum(d$old_center_review),
+    center_after=sum(d$center_review),tail_before=sum(d$old_tail_review),
+    tail_after=sum(d$tail_review),cleared=sum(d$old_tail_review & !d$tail_review),
+    new=sum(!d$old_tail_review & d$tail_review),median_before=median(d$old_tail_error),
+    median_after=median(d$tail_error),max_after=max(d$tail_error))
+}
+precision <- rbind(precision_summary(forecast,"All"),
+  precision_summary(subset(forecast,target),"11A target"),
+  precision_summary(subset(forecast,linked_target),"All linked targets"),
+  bind10(lapply(unique(forecast$model),function(k) precision_summary(subset(forecast,model==k),k))))
+tab(precision)
+tab(flag_summary)
+if (nrow(cross)) tab(head(cross[c("key","side","year","old_gap_review","gap_score","shift_score")],20))
+```
+
+
+```{r plot,fig.width=10,fig.height=5}
+local({
+  op <- par(mfrow=c(1,2),mar=c(4.5,4.8,3,1),las=1,mgp=c(2.6,.7,0))
+  on.exit(par(op))
+  lim <- range(c(0,limits$tail_limit,forecast$old_tail_error,forecast$tail_error))
+  for (flag in c(TRUE,FALSE)) {
+    a <- forecast[forecast$target==flag,]
+    plot(a$old_tail_error,a$tail_error,xlim=lim,ylim=lim,xlab="Before refinement",
+         ylab="After refinement",main=if (flag) "11A targets" else "Other horizons",
+         pch=16,cex=.8,col=ifelse(a$tail_review,"#bc4a2bcc","#087b7390"),bty="l")
+    abline(0,1,col="#667881")
+    abline(h=limits$tail_limit,v=limits$tail_limit,lty=2,col="#697a85")
+  }
+})
+```
+
+Each point compares one projected horizon. The diagonal marks equal
+error. Dashed lines mark the endpoint precision limit. Points in orange
+remain above the limit after the final attempt.
+
+## Prior dependence and projection shape
+
+The SD ratio compares posterior and prior spread. A near-cutoff direction
+has an estimated ratio within 1.96 MCSEs of `r limits$flag`. A stable
+classification can coexist with substantial prior dependence. The prior
+location exercise uses the same shifts and pair definitions as Stage 11.
+The table counts contrasts with smaller absolute shifts under borrowing
+and reports median absolute effects in log units.
+
+```{r interface}
+# A common interface for fixed-origin inspection. Rolling validation requires new fits.
+select11b <- function(db,scenario="independent",allow_sensitivity=FALSE) {
+  if (identical(scenario,"independent")) return(db$independent)
+  select11(db$hierarchical,scenario,require_early=!allow_sensitivity)
+}
+predict11b <- function(db,split,model,year,scenario="independent",method=NULL,
+                       cuts=c(3,5,10,40),allow_sensitivity=FALSE) {
+  obj <- select11b(db,scenario,allow_sensitivity)
+  y <- predict10(obj,split,model,year,method,cuts)
+  k <- obj$links[obj$links$split==split & obj$links$model==model,]
+  a <- db$tables$forecast
+  attr(y,"audit") <- a[a$key==k$audit_key & a$side==k$side & a$year==year,
+    c("year","center_review","tail_review","shift_review","gap_review","shape_review","pass")]
+  y
+}
+observed11b <- function(db,split,model,year,n,scenario="independent",method=NULL,
+                        seed=75L,allow_sensitivity=FALSE) {
+  obj <- select11b(db,scenario,allow_sensitivity)
+  observed10(obj,split,model,year,n,method,seed)
+}
+```
+
+
+```{r handoff}
+# Assemble only current fits. Do not carry Stage 10 or 11 summary tables forward.
+single_db <- x[c("sets","links","prior","models","banks","fits")]
+joint_db <- h[c("pairs","sets","links","prior","models","banks","fits","pool","rho","mixing")]
+single_db$links$audit_key <- paste0("10/",single_db$links$job)
+single_db$links$side <- 1L
+for (k in unique(ind$split)) {
+  single_db$sets[[k]] <- h$sets[[k]]
+  single_db$banks[[k]] <- h$banks[[k]]
+}
+single_db$links <- rbind(single_db$links,data.frame(split=ind$split,model=ind$model,key=ind$split,
+    job=ind$job,pass=ind$pass,audit_key=paste0("11I/",ind$job),side=1L))
+alias <- subset(single_db$links,split=="HOPE_3_5")
+alias$split <- "hope2"
+single_db$sets$hope2 <- h$sets$hope2
+single_db$links <- rbind(single_db$links,alias)
+joint_db$links$audit_key <- NA_character_
+joint_db$links$side <- NA_integer_
+for (i in jobs) {
+  r <- plan[i,]
+  k <- sub("^[^/]+/","",r$key)
+  fit <- if (r$selected) sample11b(i,screens$round[i],r$final_draws,read_only=TRUE) else
+    original11b(i,block11b(r))
+  stopifnot(all(vapply(fit$parts,function(f) nrow(f$draws)==r$final_draws*r$chains &&
+    f$seed==r$final_seed,TRUE)))
+  if (r$stage!="11J") {
+    single_db$fits[[k]] <- fit$parts[[1]]
+    single_db$links$pass[single_db$links$job==k] <- r$pass
+    if (r$model=="M0") {
+      m <- joint_db$links$job==k
+      joint_db$links$audit_key[m] <- r$key
+      joint_db$links$side[m] <- 1L
+      joint_db$links$pass[m] <- r$pass
+      if (any(m)) joint_db$fits[[k]] <- fit$parts[[1]]
+    }
+  } else {
+    joint_db$pool[[k]] <- fit$pool
+    for (j in 1:2) {
+      tag <- paste(k,j,sep="_")
+      m <- joint_db$links$job==tag
+      stopifnot(sum(m)==1)
+      joint_db$fits[[tag]] <- fit$parts[[j]]
+      joint_db$links$audit_key[m] <- r$key
+      joint_db$links$side[m] <- j
+      joint_db$links$pass[m] <- r$pass
+    }
+  }
+}
+stopifnot(!anyNA(joint_db$links),!anyNA(single_db$links))
+db <- list(independent=single_db,hierarchical=joint_db,tables=list(forecast=forecast))
+verify_links <- function(obj) {
+  v <- obj$links
+  for (i in seq_len(nrow(v))) {
+    a <- v[i,]
+    s <- obj$sets[[a$split]]
+    y <- obj$fits[[a$job]]$draws
+    b <- forecast[forecast$key==a$audit_key & forecast$side==a$side & forecast$year==s$horizon,]
+    stopifnot(nrow(b)==1,a$pass==b$pass,
+        identical(median(exp(curve10(y,a$model,s$horizon-s$anchor,obj$prior))),b$mid))
+  }
+  nrow(v)
+}
+verified <- verify_links(single_db)+verify_links(joint_db)
+# Recompute paired contrasts against the same target records.
+contrasts <- bind10(lapply(seq_len(nrow(joint_db$links)),function(i) {
+  a <- joint_db$links[i,]
+  s <- joint_db$sets[[a$split]]
+  b <- subset(single_db$links,split==a$split & model==a$model)
+  getrow <- function(r) forecast[forecast$key==r$audit_key & forecast$side==r$side &
+                                 forecast$year==s$horizon,]
+  u <- getrow(b)
+  v <- getrow(a)
+  data.frame(scenario=a$scenario,split=a$split,model=a$model,year=s$horizon,unit=v$unit,
+    median_ind=u$mid,median_joint=v$mid,width_ratio=(v$hi-v$lo)/(u$hi-u$lo),
+    shift_sd=(v$mid-u$mid)/u$post_sd,pass=a$pass && b$pass,
+    review=u$needs_review || v$needs_review)
+}))
+stopifnot(all(contrasts$width_ratio[contrasts$model=="M0"]==1))
+```
+
+
+```{r tilt}
+# Repeat the Stage 11 prior-location comparison with the new posterior draws.
+prior_effects <- bind10(lapply(seq_len(nrow(h$tables$diagnostics)),function(i) {
+  job <- h$tables$diagnostics[i,]
+  r <- h$pairs[h$pairs$scenario==job$scenario,]
+  pair <- select11(joint_db,r$scenario,FALSE)
+  ss <- c(r$left,r$right)
+  y <- lapply(ss,function(k) resolve10(pair,k,job$model,TRUE)$fit$draws)
+  pool <- joint_db$pool[[job$key]]
+  terms <- paste0("z.",2:x$models$dimension[x$models$model==job$model])
+  bind10(lapply(1:2,function(side) {
+    b <- resolve10(single_db,ss[side],job$model,TRUE)
+    u <- b$fit$draws
+    time <- b$set$horizon-b$set$anchor
+    p <- curve10(y[[side]],job$model,time,x$prior)
+    q <- curve10(u,job$model,time,x$prior)
+    shifts <- c(-mh$shift,mh$shift)
+    delta <- function(v,w) diff(vapply(1:2,function(j) weighted.mean(v,w[,j]),0))
+    size <- function(w) min(colSums(w)^2/colSums(w^2))
+    bind10(lapply(terms,function(k) {
+      w <- vapply(shifts,function(s) tilt11(y[[1]][[k]],y[[2]][[k]],pool,h$rho,s),numeric(nrow(pool)))
+      v <- exp(outer(u[[k]],shifts)-mh$shift^2/2)
+      row <- subset(contrasts,scenario==r$scenario & split==ss[side] & model==job$model)
+      data.frame(scenario=r$scenario,analysis=r$analysis,model=job$model,split=ss[side],
+        parameter=k,pass=row$pass,independent=delta(q,v),joint=delta(p,w),
+        min_kish=min(size(w),size(v)))
+    }))
+  }))
+}))
+early <- subset(prior_effects,analysis=="Early" & pass)
+early_old <- subset(h$tables$prior_shifts,analysis=="Early" & pass)
+early_summary <- data.frame(run=c("11","11B"),contrasts=c(nrow(early_old),nrow(early)),
+  lower=c(sum(abs(early_old$tilt_joint)<abs(early_old$tilt_ind)),sum(abs(early$joint)<abs(early$independent))),
+  median_ind=c(median(abs(early_old$tilt_ind)),median(abs(early$independent))),
+  median_joint=c(median(abs(early_old$tilt_joint)),median(abs(early$joint))))
+tab(early_summary)
+```
+
+## Final checks
+
+```{r summary}
+summary11b <- data.frame(item=c("Unique fitted tasks","Tasks with endpoint alerts","Tasks selected",
+  "First-pass replacements","Second-pass replacements","Original fits retained","Final sampling screens passed",
+  "Post-warmup draws generated","Before endpoint alerts","First-pass endpoint alerts","Final endpoint alerts",
+  "Before 11A target alerts","Final 11A target alerts","Final center alerts","Original cross-run alerts",
+  "Original cross-run alerts persisting","Final cross-run alerts","Within-run shift alerts",
+  "Before upper-ratio alerts","Final upper-ratio alerts","Before near-cutoff directions",
+  "Final near-cutoff directions","Directions changing flag","Verified interface links","Late outcomes scored"),
+  value=c(nrow(plan),sum(plan$tails>0),sum(plan$selected),length(pending),length(more),
+     sum(!plan$selected),sum(screens$pass),sum(with(history[history$round>0,],chains*chain_draws)),
+     sum(before$tail_review),sum(interim$tail_review),sum(forecast$tail_review),
+     sum(before$tail_review & before$target),sum(forecast$tail_review & forecast$target),
+     sum(forecast$center_review),sum(before$gap_review),sum(forecast$gap_review & before$gap_review),
+     sum(forecast$gap_review),sum(forecast$shift_review),sum(before$shape_review),
+     sum(forecast$shape_review),sum(oldpar$boundary),sum(coeff$boundary),sum(coeff$old_flag!=coeff$flag),verified,0))
+risk <- subset(forecast,needs_review)
+status <- if (any(!plan$pass)) "Diagnostic holds" else if (nrow(risk)) "Review flagged projections" else "Precision screens passed"
+diagnostics <- data.frame(max_rhat=max(screens$max_rhat),min_bulk=min(screens$min_bulk),
+  min_tail=min(screens$min_tail),min_bfmi=min(screens$min_bfmi),divergences=sum(screens$divergences),
+  depth_hits=sum(screens$depth_hits),max_likelihood_error=max(screens$likelihood_error))
+tab(summary11b)
+tab(diagnostics)
+```
+
+
+```{r export}
+helper <- path("R",paste0("11B_refinement_",id,".R"))
+dump(c("select11b","predict11b","observed11b"),file=helper,envir=environment(),
+     control=c("keepInteger","keepNA","showAttributes","hexNumeric"))
+manifest <- data.frame(snapshot=id,stage10=sha(f10),stage11=sha(f11),stage11A=sha(af),
+   notebook=sha(input),helper=sha(helper),cmdstan=version,seed=params$seed,
+   margin=params$margin,cap=params$cap,center=limits$mcse_limit,tail=limits$tail_limit,status=status)
+stopifnot(manifest$stage10==limits$stage10,manifest$stage11==limits$stage11,
+          sha(af)==substr(sums[trimws(substring(sums,65))=="audit.rds"],1,64))
+tables <- list(manifest=manifest,run_summary=summary11b,plan=plan,fit_history=history,
+  screens=screens,diagnostics=diagnostics,parameter_diagnostics=checks,forecast=forecast,
+  precision=precision,review=risk,cross_environment=cross,extreme_tails=extremes,
+  parameter_precision=coeff,flags=flags,flag_summary=flag_summary,
+  scenario_comparisons=contrasts,prior_effects=prior_effects,early_summary=early_summary,
+  independent_links=single_db$links,hierarchical_links=joint_db$links)
+db$tables <- tables
+file_db <- file.path(out,"refined_models.rds")
+tmp <- tempfile(tmpdir=out)
+saveRDS(db,tmp,compress=FALSE,version=3)
+local({
+  test <- readRDS(tmp)
+  env <- new.env(parent=as.environment("package:stats"))
+  for (f in c(helpers,helper)) sys.source(f,envir=env)
+  stopifnot(verify_links(test$independent)+verify_links(test$hierarchical)==verified)
+  for (sc in c("independent","fix_visit")) {
+    obj <- select11b(test,sc)
+    ok <- obj$links$split=="hope2" & obj$links$pass
+    for (model in obj$links$model[ok]) {
+      stopifnot(identical(predict11b(db,"hope2",model,5,sc),
+                          env$predict11b(test,"hope2",model,5,sc)))
+    }
+  }
+  stopifnot(inherits(try(select11b(test,"locf"),silent=TRUE),"try-error"),
+            inherits(try(predict11b(test,"hope2","M2",2),silent=TRUE),"try-error"))
+})
+if (file.exists(file_db)) file.remove(file_db)
+stopifnot(file.rename(tmp,file_db))
+for (k in names(tables)) write.csv(tables[[k]],file.path(out,paste0(k,".csv")),row.names=FALSE,na="")
+writeLines(capture.output(sessionInfo()),file.path(out,"sessionInfo.txt"))
+files <- c(paste0(names(tables),".csv"),"sampling_plan.csv",basename(file_db),"sessionInfo.txt")
+writeLines(paste(vapply(file.path(out,files),sha,""),files,sep="  "),file.path(out,"SHA256SUMS"))
+```
+
+## Decision and handoff
+
+**`r status`**. The endpoint screen flagged `r sum(before$tail_review)`
+rows before refinement and `r sum(forecast$tail_review)` after it.
+Among linked targets, `r sum(forecast$linked_target & forecast$tail_review)`
+require endpoint review. The number of upper limits above ten times the
+median changed from `r sum(before$shape_review)` to `r sum(forecast$shape_review)`.
+The shape screen signals extrapolation risk. More draws alone cannot
+stabilize an unconstrained terminal slope.
+
+```{r priority}
+tab(head(forecast[order(-forecast$tail_error),c("key","side","year","unit","tail_error","tail_review")],10))
+tab(head(forecast[order(-forecast$upper_ratio),c("key","side","year","unit","mid","hi","upper_ratio")],10))
+```
+
+The database contains separate independent and hierarchical views.
+Failed sampling screens block prediction. Inspect review.csv before
+reporting an interval. The attached audit applies to the native reference
+method and the audited population-mean horizons. Other statistics require
+their own precision checks. The profile name hope2 reuses the HOPE-B
+records through month 24. For Stage 12 form new reviewed training folds
+and refit with refit10 or refit11. Fixed-origin draws must not enter
+earlier validation folds. Keep sensitivity designs separate.
+
+```{r example,eval=FALSE,echo=TRUE}
+id <- "v1"
+for (stem in c("09_aggregate_likelihood","10_trajectory","11_hierarchical","11B_refinement"))
+  source(file.path("R",paste0(stem,"_",id,".R")))
+db <- readRDS(file.path("data","interim","11B_targeted_sampling_refinement",id,"refined_models.rds"))
+db$tables$run_summary
+db$tables$precision
+db$tables$cross_environment
+p <- predict11b(db,"hope2","M2",5,"fix_visit")
+quantile(p$mean,c(.025,.5,.975))
+attr(p,"audit")
+```

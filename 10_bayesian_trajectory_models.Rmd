@@ -1,0 +1,917 @@
+---
+title: "DURA-GT | 10 Bayesian trajectories"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot: "v1"
+  seed: 10301
+  simulations: 2400
+  warmup: 800
+  samples: 1200
+  chains: 4
+  workers: 3
+  adapt_delta: 0.95
+  max_depth: 12
+  reuse: true
+---
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE, error=FALSE, message=FALSE, fig.width=9,fig.height=5)
+find_root <- function(folder) {
+  folder <- normalizePath(folder, mustWork = TRUE)
+  repeat {
+    if (dir.exists(file.path(folder, "data", "interim", "09_aggregate_likelihood")))
+      return(folder)
+    if (dirname(folder) == folder) return(NULL)
+    folder <- dirname(folder)
+  }
+}
+
+find_notebook <- function() {
+  if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+    active <- tryCatch(rstudioapi::getSourceEditorContext()$path,
+                       error = function(e) NULL)
+    if (length(active) == 1L && file.exists(active) &&
+        grepl("^10_bayesian_trajectory_models.*[.]Rmd$", basename(active),
+              ignore.case = TRUE)) return(active)
+  }
+  project <- find_root(getwd())
+  if (!is.null(project)) {
+    files <- file.path(project, c("Rmd", "rmd", "."), "10_bayesian_trajectory_models.Rmd")
+    files <- unique(normalizePath(files[file.exists(files)]))
+    if (length(files) == 1L) return(files)
+  }
+  if (!interactive()) stop("Cannot locate Stage 10 from ", getwd(), ". Render the saved Rmd by path.")
+  message("Select the saved Stage 10 Rmd file.")
+  file.choose()
+}
+
+input <- knitr::current_input(dir = TRUE)
+if (!length(input) || !nzchar(input)) {
+  input <- find_notebook()
+  header <- rmarkdown::yaml_front_matter(input)
+  if (!identical(header$title, "DURA-GT | 10 Bayesian trajectories"))
+    stop("Select the DURA-GT Stage 10 notebook.")
+  params <- header$params
+}
+input <- normalizePath(input, mustWork = TRUE)
+root <- find_root(dirname(input))
+if (is.null(root))
+  stop("Stage 09 output not found above ", input,
+       ". Save the notebook in the project's Rmd folder and check data/interim/09_aggregate_likelihood.")
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+stopifnot(grepl("^[a-zA-Z0-9_-]+$",id),params$chains>=4,params$samples>=500,
+          params$warmup>=300,params$simulations>=1000)
+for (pkg in c("digest","jsonlite","posterior"))
+  if (!requireNamespace(pkg,quietly=TRUE)) stop("Install R package ",pkg)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+hash <- function(obj) digest::digest(obj,algo="sha256")
+get_stage <- function(stage,name) {
+  p <- path("data","interim",stage,id)
+  lines <- readLines(file.path(p,"SHA256SUMS"))
+  f <- file.path(p,name)
+  stopifnot(identical(sha(f),substr(lines[trimws(substring(lines,65))==name],1,64)))
+  f
+}
+f9 <- get_stage("09_aggregate_likelihood","aggregate_likelihood.rds")
+f6 <- get_stage("06A_validation_cohort_review","cohort_review.rds")
+f8 <- get_stage("08A_longitudinal_cohort_review","longitudinal_review.rds")
+eng <- path("R",paste0("09_aggregate_likelihood_",id,".R"))
+s9 <- readRDS(f9)
+meta <- s9$input_manifest
+stopifnot(meta$snapshot==id,meta$stage06a_sha256==sha(f6),meta$stage08a_sha256==sha(f8),
+          meta$engine_sha256==sha(eng),all(s9$held_thresholds$locked),all(s9$held_bands$locked))
+source(eng,local=TRUE)
+out <- path("data","interim","10_bayesian_trajectory_models",id)
+cache <- file.path(out,"cache")
+for (dir10 in c(out,cache,path("R"),path("stan"))) dir.create(dir10,recursive=TRUE,showWarnings=FALSE)
+bind10 <- function(xs) { a <- do.call(rbind,unname(xs)); rownames(a) <- NULL; a }
+tab10 <- function(a,digits=3) knitr::kable(a,format="html",row.names=FALSE,digits=digits)
+seed <- as.integer(params$seed)
+```
+
+<style>
+body {max-width:1100px;margin:30px auto;padding:0 4%;font:16px/1.55 system-ui,sans-serif;color:#193748}
+h2 {margin-top:2em;border-top:2px solid #0a7769;padding-top:.5em}
+table {display:block;overflow:auto;border-collapse:collapse;font-size:88%}
+th,td {padding:.4em .65em;border-bottom:1px solid #ccdade}
+th {background:#173e54;color:white} tr:nth-child(even) {background:#f2f7fa}
+a {color:#076e62}
+</style>
+
+## Scope
+
+Fit independent cohort models on reported activity. No cross-cohort borrowing,
+future outcome scores or stacking weights are estimated here. The analysis
+uses a retrospective split. No split has certified calendar-time availability.
+The year-five reports were already known during feasibility assessment.
+Training follows the source-specific decisions in 06A and 08A.
+The R notebook writes its Stan model and reusable R functions on rendering.
+Set CMDSTAN to an installed CmdStan directory or configure cmdstanr.
+Use a project path without spaces for direct Make builds.
+
+## Training sets
+
+```{r folds}
+# Only the columns below enter the trajectory builder. No reference kernel,
+# fitted shape, measured ratio, late denominator or held count is passed in.
+keep10 <- c("record","trial","family","cohort","product","source","year","method",
+            "unit","n","mean","sd","q1","median","q3","block","annual")
+build10 <- function(ref,history,members,variants) {
+  sets <- list()
+  add <- function(name,z,origin,horizon,role,reference,rule) {
+    z <- z[order(z$year,z$method),keep10,drop=FALSE]
+    rownames(z) <- NULL
+    stopifnot(length(unique(z$block))==1,!anyDuplicated(z$record),
+      !anyDuplicated(z[c("method","year")]),length(unique(z$unit))==1,
+      reference %in% z$method,all(z$year<=origin),horizon>origin,
+      all(z$n>1),all(z$mean>0),all(z$sd>0),!name %in% names(sets))
+    sets[[name]] <<- list(z=z,origin=origin,horizon=horizon,role=role,
+      reference=reference,rule=rule,calendar=FALSE,anchor=min(z$year))
+  }
+  # Take the mean and SD from the early releases. No retrospective medians.
+  early <- function(trial,sensitivity=FALSE) {
+    a <- history[history$trial==trial & (history$scenario=="elapsed_screen" |
+      (sensitivity & history$scenario=="earlier_release_sensitivity")),]
+    a$assay <- if (trial=="HOPE-B") "OSA" else "CSA"
+    z <- ref[match(paste(trial,a$visit,a$assay),paste(ref$trial,ref$visit,ref$assay)),]
+    stopifnot(all(z$trial==a$trial),all(z$unit==a$unit))
+    z[c("source","n","mean","sd")] <- a[c("source","n","mean","sd")]
+    z$record <- paste(a$source,a$visit,a$assay,sep="_")
+    z$q1 <- z$q3 <- z$median <- NA_real_
+    z
+  }
+  h <- early("HOPE-B")
+  g <- early("GENEr8-1")
+  add("HOPE_3_5",subset(h,year>=1),3,5,"elapsed","OSA/unreported","06A numeric M12 to M24")
+  add("HOPE_early",h,3,5,"sensitivity","OSA/unreported","Include M6")
+  add("GEN_3_5",g,3,5,"elapsed","CSA/unreported","Past-only imputation")
+  add("GEN_early",early("GENEr8-1",TRUE),3,5,"sensitivity","CSA/unreported",
+      "Earlier W104 release, next assessment unresolved")
+  select <- function(cohort_id,origin,start=1)
+    ref[ref$cohort==cohort_id & ref$year>=start & ref$year<=origin,]
+  add("ALTA_3_5",select("CO054",3),3,5,"nominal","CSA/unreported","Fixed visits, reported floor")
+  add("ALTA_2_3",select("CO054",2),2,3,"nominal","CSA/unreported","Shorter origin")
+  add("AMT_early",select("CO10A",3,0),3,5,"sensitivity","OSA/unreported","Include week 6")
+  add("BENE_2_3",select("CO13A",2),2,3,"nominal","CSA/unreported",
+      "Reported imputation, three concurrent methods")
+  add("SPK_3_5",select("CO12A",3),3,5,"annual","OSA/Actin FSL","Annual index only")
+  # Honor the 08A allowlists, including alternate LOCF sources.
+  for (name in unique(members$split)) {
+    q <- members[members$split==name,]
+    z <- ref[match(q$record,ref$record),]
+    for (j in which(is.na(z$record))) {
+      a <- variants[variants$record==q$record[j],]
+      stopifnot(nrow(a)==1,a$cohort==q$cohort[j])
+      k <- which(ref$cohort==a$cohort & ref$assay==a$assay)[1]
+      z[j,] <- ref[k,]
+      for (v in c("record","source","year","mean","sd","n","unit")) z[[v]][j] <- a[[v]]
+    }
+    stopifnot(identical(z$record,q$record),all(z$year==q$input_year),
+      all(z$cohort==q$cohort),all(z$assay==q$assay),!any(q$target %in% z$record))
+    z$q1 <- z$q3 <- z$median <- NA_real_
+    add(name,z,unique(q$origin_year),unique(q$target_year),
+      if (all(z$annual)) "annual" else "dose_sensitivity",unique(z$method),"08A allowlist")
+  }
+  sets
+}
+history <- readRDS(f6)$historical_review
+sets <- build10(s9$reference_records,history,s9$stage08a_forecast,s9$stage08a_variants)
+# Perturb post-origin summaries and explicitly excluded early source versions.
+# Changes to candidate targets must leave the selected object identical.
+for (nm in names(sets)) {
+  s <- sets[[nm]]
+  r <- s9$reference_records
+  a <- history
+  v <- s9$stage08a_variants
+  fields <- c("mean","sd","median","q1","q3","n")
+  r[r$year>s$origin,fields] <- 99999L
+  a[a$scenario=="excluded",c("mean","sd","n")] <- 99999L
+  v[v$year>s$origin,c("mean","sd","n")] <- 99999L
+  stopifnot(identical(s,build10(r,a,s9$stage08a_forecast,v)[[nm]]))
+}
+plan <- bind10(lapply(names(sets),function(nm) {
+  s <- sets[[nm]]
+  z <- s$z
+  data.frame(split=nm,trial=z$trial[1],cohort=z$cohort[1],unit=z$unit[1],type=s$role,
+    anchor=s$anchor,origin=s$origin,horizon=s$horizon,rows=nrow(z),
+    visits=length(unique(z$year)),methods=length(unique(z$method)),calendar=FALSE,
+    eligible=length(unique(z$year))>=2,rule=s$rule,training_hash=hash(z))
+}))
+active <- plan$split[plan$eligible]
+ledger <- bind10(lapply(names(sets),function(nm) data.frame(split=nm,sets[[nm]]$z)))
+stopifnot(!any(ledger$record %in% c("AC0056","AC0065","AC0016","AC0031","AC0107","AC0109")))
+tab10(plan[c("split","trial","type","origin","horizon","visits","methods","eligible")])
+rm(s9,history)
+```
+
+The default anchor is the first accepted observation at or after year one.
+Two early-start sensitivity fits use a pre-year-one visit. At least two
+distinct visits are required. A single time point cannot establish a
+trajectory. ALTA uses point visits. SPK predicts the annual summary of
+participant geometric means on an annual index. The first five SPK
+summaries enter only in the separate year-six exercise. Later-origin
+fits never supply priors, calibration, or model weights to earlier fits.
+An eligible split is a computational exercise unless the timing flag
+explicitly supports elapsed-time training.
+
+
+## Joint observation model
+
+For each training set, rebuild the stage 09 Gaussian synthetic likelihood
+from the design, with a common positive-component CV across visits and
+methods. Keep log means, log SDs and eligible reported quantiles together.
+The 08A compound summaries use the requested mean and SD coordinates.
+The reference assay has log shift zero. Other assays share one shift per
+method and reagent within a cohort. No external or derived ratio is fitted.
+The likelihood targets reported values. Reporting floors and imputation
+are part of the reported estimand. Substitution counts and individual
+missingness are unknown. There is no latent untreated-value correction.
+
+The working shape grid has equal family masses and discretized lognormal
+CV masses. The grid was extended from 0.16 to 2.35 in the pilot to
+0.10 to 6.50 in the final run after boundary mass was observed in a
+training fit. No held-out accuracy measure entered this change.
+The continuous low component is uniform from zero to 10% of
+the current mean with 10% probability. This relative low component gives
+a scale family, distinct from the stage 07 absolute cut and any coded value.
+All three laws have unit total mean before translation. Changing the
+fixed mixture settings is a sensitivity analysis. The absolute-floor
+version requires regeneration at each level. The stage 09 copula uses
+nested hypothetical rosters, time correlation 0.5 per year and concurrent
+assay correlation 0.7. These are assumptions, not patient-level estimates.
+
+```{r likelihood}
+grid10 <- function(cv=c(.10,.16,.25,.36,.46,.58,.73,.92,1.16,1.46,1.85,2.35,3.0,3.85,5.0,6.5),
+                   weight=.10,low=.10) {
+  br <- c(-Inf,head(log(cv),-1)+diff(log(cv))/2,Inf)
+  mass <- diff(pnorm(br,log(.75),.65))
+  g <- expand.grid(cv=cv,law=c("Lognormal","Gamma","Mixture"),stringsAsFactors=FALSE)
+  g$mass <- rep(mass,3)/3
+  g$weight <- ifelse(g$law=="Mixture",weight,0)
+  g$low <- low
+  g
+}
+law10 <- function(g) {
+  m <- (1-g$weight*g$low/2)/(1-g$weight)
+  ag_dist(m,g$cv,g$law,g$weight,g$low)
+}
+# Compress the Gaussian quadratic without dropping the determinant.
+# z maps each log summary to one method-specific mean.
+bank10 <- function(z,grid,B,seed,rt=.5,ra=.7) {
+  N <- nrow(z)
+  Q <- matrix(0,nrow(grid),N*N)
+  L <- matrix(0,nrow(grid),N)
+  c0 <- err <- ev <- numeric(nrow(grid))
+  kernels <- vector("list",nrow(grid))
+  for (j in seq_len(nrow(grid))) {
+    d <- law10(grid[j,])
+    laws <- setNames(rep(list(d),N),z$record)
+    f <- ag_prepare(z,laws,B,seed,rt,ra)
+    stopifnot(max(abs(f$base_mean-1))<1e-10)
+    A <- diag(N)[f$map$index,,drop=FALSE]
+    U <- chol(f$cov)
+    X <- forwardsolve(t(U),A)
+    b <- forwardsolve(t(U),f$y-f$center)
+    Q[j,] <- as.vector(crossprod(X))
+    L[j,] <- drop(crossprod(X,b))
+    c0[j] <- ag_score(f)
+    ev[j] <- min(eigen(cov2cor(f$cov),symmetric=TRUE,only.values=TRUE)$values)
+    eta <- setNames(seq(1,3,length.out=N),z$record)
+    direct <- if (f$scale_free) ag_score(f,eta) else
+      ag_logpdf(f$y,f$center+drop(A %*% eta),f$cov)
+    err[j] <- abs(direct-(c0[j]+sum(L[j,]*eta)-sum(Q[j,]*tcrossprod(eta))/2))
+    kernels[[j]] <- f
+  }
+  stopifnot(max(err)<1e-6,all(ev>0))
+  list(K=nrow(grid),constant_term=c0+log(grid$mass),linear_term=L,precision_flat=Q,
+       grid=grid,kernels=kernels,error=max(err),min_eigen=min(ev),rt=rt,ra=ra,
+       seed=seed,simulations=B)
+}
+prior10 <- list(mu_level=log(25),sd_level=1.25,mu_rate=log(.20),sd_rate=1,
+  mu_gap=log(.8),sd_gap=.8,sd_fraction=1.25,sd_slope=.32,sd_change=.18,knot=1)
+model10 <- data.frame(id=0:4,model=paste0("M",0:4),dimension=c(1,2,3,4,3),
+  label=c("Stable","Exponential","Plateau","Biphasic","Regularized log spline"))
+design10 <- function(s) {
+  z <- s$z
+  methods <- setdiff(unique(z$method),s$reference)
+  H <- outer(z$method,methods,"==")*1
+  colnames(H) <- methods
+  # The paired FVIII-BDD design in the training ledger is ALTA.
+  fviii <- z$trial[1]=="ALTA"
+  list(N=nrow(z),J=length(methods),time=z$year-s$anchor,H=H,
+    mu_delta=rep(if (fviii) log(1.6) else 0,length(methods)),
+    sd_delta=rep(if (fviii) .25 else .55,length(methods)))
+}
+data10 <- function(s,bank,model,prior=prior10) {
+  stopifnot(nrow(model)==1,identical(s$z$record,names(bank$kernels[[1]]$base_mean)))
+  c(list(model_id=model$id,D=model$dimension),design10(s),
+    bank[c("K","constant_term","linear_term","precision_flat")],prior)
+}
+grid <- grid10()
+kernel_key <- function(s) hash(list(s$z,meta$engine_sha256,grid,params$simulations,
+    seed,body(bank10),body(law10),R.version.string))
+keys <- vapply(sets[active],kernel_key,"")
+unique_keys <- unique(keys)
+parallel10 <- function(x,fun,workers) {
+  ans <- if (.Platform$OS.type=="windows" || workers<2L || interactive()) lapply(x,fun) else
+    parallel::mclapply(x,fun,mc.cores=min(length(x),workers),mc.preschedule=FALSE,mc.set.seed=FALSE)
+  if (any(vapply(ans,function(a) is.null(a)||inherits(a,"try-error"),TRUE)))
+    stop("Worker failed: ",paste(vapply(ans,function(a) if(inherits(a,"try-error")) as.character(a) else "",""),collapse=" "))
+  ans
+}
+cached10 <- function(file,create,reuse) {
+  if (reuse && file.exists(file)) return(readRDS(file))
+  val <- create()
+  tmp <- tempfile(tmpdir=dirname(file))
+  saveRDS(val,tmp,version=3)
+  if (file.exists(file)) file.remove(file)
+  stopifnot(file.rename(tmp,file))
+  val
+}
+banks <- parallel10(unique_keys,function(k) {
+  nm <- names(keys)[match(k,keys)]
+  cached10(file.path(cache,paste0("bank_",k,".rds")),function()
+    bank10(sets[[nm]]$z,grid,params$simulations,seed+11L),params$reuse)
+},params$workers)
+names(banks) <- unique_keys
+kernel_report <- bind10(lapply(active,function(nm) {
+  b <- banks[[keys[[nm]]]]
+  data.frame(split=nm,dimension=length(b$kernels[[1]]$y),shapes=b$K,
+             min_eigen=b$min_eigen,max_error=b$error)
+}))
+tab10(kernel_report,7)
+```
+
+
+## Bayesian model
+
+The five curves model the population arithmetic mean on the native
+reference assay. A common shape within a posterior draw makes its median
+proportional to that mean. Time is elapsed years since the anchor. M0
+is constant. M1 decays exponentially. M2 has an asymptotic fraction.
+M3 orders its two rates by adding a positive gap to the slow rate.
+M4 uses a shrinkage prior on a linear spline in log activity with one
+knot a year after the anchor. Its terminal slope continues beyond the knot.
+An unobserved slope change is prior driven. Report it as such.
+
+Working priors are log level N(log 25, 1.25 squared), log rate
+N(log 0.20, 1 squared), log gap N(log 0.8, 0.8 squared), and logit
+fraction N(0, 1.25 squared). Slope and slope change have zero-centered
+normal priors with SD 0.32 and 0.18. ALTA uses a log OSA to CSA prior
+centered at log 1.6 with SD 0.25. FIX reagent shifts have mean zero and
+SD 0.55. A single assay defines its own reference. No unmeasured contrast
+is inferred. These settings are working analysis decisions, without
+preregistration.
+
+For a shape j write the log density as c[j] + L[j] eta minus half
+eta' Q[j] eta. Its constant includes the log determinant, the residual
+quadratic at unit mean and log prior mass. Marginalize the discrete
+shape once for the whole block. Draw its index conditional on each
+continuous posterior draw to preserve dependence with calibration.
+
+```{r stan}
+stan_text <- r"---(data {
+  int<lower=0,upper=4> model_id;
+  int<lower=1> N;
+  int<lower=1> K;
+  int<lower=0> J;
+  int<lower=1> D;
+  vector<lower=0>[N] time;
+  matrix[N,J] H;
+  vector[J] mu_delta;
+  vector<lower=0>[J] sd_delta;
+  vector[K] constant_term;
+  matrix[K,N] linear_term;
+  matrix[K,N*N] precision_flat;
+  real mu_level;
+  real<lower=0> sd_level;
+  real mu_rate;
+  real<lower=0> sd_rate;
+  real mu_gap;
+  real<lower=0> sd_gap;
+  real<lower=0> sd_fraction;
+  real<lower=0> sd_slope;
+  real<lower=0> sd_change;
+  real<lower=0> knot;
+}
+parameters {
+  vector[D] z;
+  vector[J] z_delta;
+}
+transformed parameters {
+  real log_level = mu_level + sd_level * z[1];
+  vector[J] delta = mu_delta + sd_delta .* z_delta;
+  vector[N] eta = rep_vector(log_level,N) + H * delta;
+  vector[K] log_terms;
+  if (model_id >= 1 && model_id <= 3) {
+    real k = exp(mu_rate + sd_rate * z[2]);
+    if (model_id == 1) eta -= k * time;
+    else {
+      real share = inv_logit(sd_fraction * z[3]);
+      real slow = 0;
+      real fast = k;
+      if (model_id == 3) {
+        slow = k;
+        fast = k + exp(mu_gap + sd_gap * z[4]);
+      }
+      for (i in 1:N)
+        eta[i] += log_mix(share, -slow * time[i], -fast * time[i]);
+    }
+  }
+  if (model_id == 4) {
+    for (i in 1:N)
+      eta[i] += sd_slope * z[2] * time[i] + sd_change * z[3] * fmax(time[i]-knot,0);
+  }
+  log_terms = constant_term + linear_term * eta
+              - 0.5 * (precision_flat * to_vector(eta * eta'));
+}
+model {
+  z ~ std_normal();
+  z_delta ~ std_normal();
+  target += log_sum_exp(log_terms);
+}
+generated quantities {
+  real log_lik = log_sum_exp(log_terms);
+  simplex[K] prob = softmax(log_terms);
+})---"
+stan_path <- path("stan","10_trajectory.stan")
+if (!file.exists(stan_path) || !identical(readLines(stan_path),strsplit(stan_text,"\n")[[1]]))
+  writeLines(stan_text,stan_path)
+home10 <- Sys.getenv("CMDSTAN")
+if (!nzchar(home10) && requireNamespace("cmdstanr",quietly=TRUE))
+  home10 <- cmdstanr::cmdstan_path()
+if (!file.exists(file.path(home10,"makefile"))) stop("Set CMDSTAN to an installed CmdStan directory.")
+home10 <- normalizePath(home10,winslash="/")
+cmd_version <- grep("^CMDSTAN_VERSION",readLines(file.path(home10,"makefile")),value=TRUE)[1]
+compile10 <- function(stan_path,home) {
+  if (requireNamespace("cmdstanr",quietly=TRUE)) {
+    cmdstanr::set_cmdstan_path(home)
+    return(cmdstanr::cmdstan_model(stan_path,quiet=TRUE)$exe_file())
+  }
+  exe <- paste0(tools::file_path_sans_ext(stan_path),if (.Platform$OS.type=="windows") ".exe" else "")
+  wd <- setwd(home)
+  on.exit(setwd(wd))
+  log <- tempfile()
+  rc <- system2("make",shQuote(exe),stdout=log,stderr=log)
+  if (rc!=0 || !file.exists(exe)) stop(paste(tail(readLines(log),15),collapse="\n"))
+  exe
+}
+exe10 <- compile10(stan_path,home10)
+if (.Platform$OS.type=="windows") {
+  tbb <- file.path(home10,"stan/lib/stan_math/lib/tbb")
+  Sys.setenv(PATH=paste(tbb,Sys.getenv("PATH"),sep=.Platform$path.sep))
+}
+```
+
+```{r backend}
+sample10 <- function(dat,exe,settings,seed,grid) {
+  folder <- tempfile("trajectory")
+  dir.create(folder)
+  on.exit(unlink(folder,recursive=TRUE))
+  json <- file.path(folder,"data.json")
+  # Preserve vector and matrix dimensions, including single reagent contrasts.
+  scalars <- vapply(dat,function(a) is.null(dim(a)) && length(a)==1,TRUE)
+  scalars[c("mu_delta","sd_delta","time","constant_term")] <- FALSE
+  dat[scalars] <- lapply(dat[scalars],jsonlite::unbox)
+  jsonlite::write_json(dat,json,digits=NA,auto_unbox=FALSE)
+  result <- lapply(seq_len(settings$chains),function(ch) {
+    csv <- file.path(folder,paste0(ch,".csv"))
+    log <- file.path(folder,"log")
+    args <- c("sample",paste0("num_warmup=",settings$warmup),
+      paste0("num_samples=",settings$samples),"adapt",paste0("delta=",settings$adapt_delta),
+      "algorithm=hmc","engine=nuts",paste0("max_depth=",settings$max_depth),
+      paste0("id=",ch),"random",paste0("seed=",seed),"data",shQuote(paste0("file=",json)),
+      "output",shQuote(paste0("file=",csv)),"refresh=0","sig_figs=12")
+    rc <- system2(exe,args,stdout=log,stderr=log)
+    if (rc!=0) stop(paste(readLines(log),collapse="\n"))
+    a <- read.csv(csv,comment.char="#",check.names=FALSE)
+    stopifnot(nrow(a)==settings$samples,all(is.finite(a$lp__)))
+    a$chain <- ch
+    a
+  })
+  raw <- do.call(rbind,result)
+  probs <- as.matrix(raw[,startsWith(names(raw),"prob."),drop=FALSE])
+  stopifnot(ncol(probs)==dat$K,max(abs(rowSums(probs)-1))<1e-7)
+  set.seed(seed+1000000L)
+  u <- runif(nrow(raw))
+  cum <- numeric(length(u))
+  index <- rep(1L,length(u))
+  for (j in seq_len(ncol(probs)-1L)) {
+    cum <- cum+probs[,j]
+    index <- index+(u>cum)
+  }
+  keep <- !grepl("^(prob|log_terms|z_delta)\\.",names(raw))
+  list(draws=data.frame(raw[,keep,drop=FALSE],shape=index,
+       conditional_log_cv=drop(probs %*% log(grid$cv)),check.names=FALSE),
+       mass=colMeans(probs),seed=seed)
+}
+settings <- params[c("chains","warmup","samples","adapt_delta","max_depth")]
+jobs <- expand.grid(model=model10$model,key=unique_keys,stringsAsFactors=FALSE)
+jobs$split <- names(keys)[match(jobs$key,keys)]
+jobs$seed <- seed+seq_len(nrow(jobs))*37L
+jobs$job <- paste(jobs$split,jobs$model,sep="_")
+fit_job <- function(i) {
+  j <- jobs[i,]
+  d <- data10(sets[[j$split]],banks[[j$key]],model10[model10$model==j$model,])
+  h <- hash(list(d,settings,j$seed,sha(stan_path),cmd_version,body(sample10)))
+  cached10(file.path(cache,paste0("fit_",h,".rds")),function()
+    sample10(d,exe10,settings,j$seed,grid),params$reuse)
+}
+fits <- parallel10(seq_len(nrow(jobs)),fit_job,params$workers)
+names(fits) <- jobs$job
+```
+
+
+## Posterior diagnostics
+
+Screen continuous coefficients, fitted locations, log likelihood, the
+conditional posterior expectation of log CV and the forecast log mean.
+Use the conditional expectation because repeated discrete CV values can
+produce a constant 5th or 95th percentile indicator and undefined tail ESS.
+Report shape boundary mass separately. Require rank-normalized split R-hat below 1.01, bulk and tail ESS
+of at least 400, no divergences or maximum-depth hits and minimum chain
+E-BFMI above 0.30. The uncertainty of a rare shape category requires
+separate examination. A passed sampling screen does not establish
+identification. Compare posterior SD to prior SD on the standardized
+coordinates. A ratio above 0.9 flags a prior-sensitive direction.
+
+```{r diagnostics}
+curve10 <- function(draws,model,time,prior) {
+  stopifnot(length(time)==1,time>=0,model %in% paste0("M",0:4))
+  a <- draws$log_level
+  if (model=="M0") return(a)
+  if (model=="M4") return(a+prior$sd_slope*draws$z.2*time+
+    prior$sd_change*draws$z.3*max(time-prior$knot,0))
+  k <- exp(prior$mu_rate+prior$sd_rate*draws$z.2)
+  if (model=="M1") return(a-k*time)
+  p <- plogis(prior$sd_fraction*draws$z.3)
+  if (model=="M2") return(a+log(p+(1-p)*exp(-k*time)))
+  gap <- exp(prior$mu_gap+prior$sd_gap*draws$z.4)
+  a-k*time+log(p+(1-p)*exp(-gap*time))
+}
+check10 <- function(fit,s,model,grid,prior,max_depth) {
+  a <- fit$draws
+  b <- a[,grepl("^(z\\.|delta\\.|eta\\.|log_lik$)",names(a)),drop=FALSE]
+  b$projection <- curve10(a,model,s$horizon-s$anchor,prior)
+  b$log_cv <- a$conditional_log_cv
+  methods <- design10(s)
+  for (i in seq_len(nrow(s$z))) {
+    eta <- curve10(a,model,methods$time[i],prior)
+    if (methods$J>0) eta <- eta+drop(as.matrix(a[paste0("delta.",seq_len(methods$J))]) %*% methods$H[i,])
+    stopifnot(max(abs(eta-a[[paste0("eta.",i)]]))<1e-7)
+  }
+  nc <- length(unique(a$chain))
+  diag <- bind10(lapply(names(b),function(k) {
+    v <- matrix(b[[k]],ncol=nc)
+    data.frame(parameter=k,rhat=posterior::rhat(v),bulk=posterior::ess_bulk(v),
+      tail=posterior::ess_tail(v),sd_ratio=if (startsWith(k,"z.")) sd(c(v)) else NA_real_)
+  }))
+  bfmi <- vapply(split(a$energy__,a$chain),function(y) mean(diff(y)^2)/var(y),0)
+  screen <- data.frame(max_rhat=max(diag$rhat),min_bulk=min(diag$bulk),
+    min_tail=min(diag$tail),divergences=sum(a$divergent__),depth_hits=sum(a$treedepth__>=max_depth),
+    min_bfmi=min(bfmi),weak=sum(diag$sd_ratio>.9,na.rm=TRUE),
+    edge_mass=sum(fit$mass[grid$cv %in% range(grid$cv)]))
+  screen$pass <- with(screen,all(is.finite(unlist(screen))) && max_rhat<1.01 &&
+    min_bulk>=400 && min_tail>=400 && divergences==0 && depth_hits==0 && min_bfmi>.3)
+  list(summary=screen,detail=diag)
+}
+audit <- lapply(seq_len(nrow(jobs)),function(i) {
+  j <- jobs[i,]
+  check10(fits[[i]],sets[[j$split]],j$model,grid,prior10,settings$max_depth)
+})
+screen <- cbind(jobs[c("job","split","model")],bind10(lapply(audit,"[[","summary")))
+detail <- bind10(lapply(seq_along(audit),function(i) data.frame(job=jobs$job[i],audit[[i]]$detail)))
+by_model <- bind10(lapply(split(screen,screen$model),function(a)
+  data.frame(model=a$model[1],fits=nrow(a),pass=sum(a$pass),max_rhat=max(a$max_rhat),
+    min_bulk=min(a$min_bulk),min_tail=min(a$min_tail),divergences=sum(a$divergences),
+    depth_hits=sum(a$depth_hits),weak_fits=sum(a$weak>0))))
+tab10(by_model,4)
+```
+
+
+## Reusable prediction interface
+
+The first interface returns joint draws of the population mean, median
+and threshold probabilities. Match threshold units to the native scale.
+For SPK the random variable is a participant's annual geometric mean.
+The bounds from stage 08 refer to a published sample and cannot restrict
+a future population probability.
+
+The second interface conditions on earlier summaries for an observed
+future sample mean. Specify a design size before seeing its outcome.
+Generate an augmented covariance under the same law and copula, then
+apply the conditional Gaussian regression to the whitened history.
+This preserves the training marginal even if a larger hypothetical future
+roster changes the simulation order. Evaluate the lognormal mixture density
+on the original measurement scale. The predictive distribution for
+observed means is wider than the uncertainty in a latent mean in general.
+Neither function estimates weights or accesses held observations.
+
+```{r interface}
+resolve10 <- function(object,split,model,allow_failed=FALSE) {
+  link <- object$links
+  j <- which(link$split==split & link$model==model)
+  stopifnot(length(j)==1)
+  job <- link$job[j]
+  if (!allow_failed && !isTRUE(link$pass[j])) stop("Sampling diagnostic hold: ",job)
+  list(set=object$sets[[split]],bank=object$banks[[link$key[j]]],
+    fit=object$fits[[job]],prior=object$prior,job=job)
+}
+predict10 <- function(object,split,model,year,method=NULL,cuts=c(3,5,10,40),
+                      allow_failed=FALSE) {
+  a <- resolve10(object,split,model,allow_failed)
+  z <- a$set
+  g <- a$bank$grid
+  d <- a$fit$draws
+  if (is.null(method)) method <- z$reference
+  stopifnot(length(year)==1,year>z$origin,method %in% z$z$method,
+            !anyDuplicated(cuts),all(cuts>0))
+  eta <- curve10(d,model,year-z$anchor,a$prior)
+  if (method!=z$reference) {
+    j <- match(method,colnames(design10(z)$H))
+    eta <- eta+d[[paste0("delta.",j)]]
+  }
+  mu <- exp(eta)
+  med <- vapply(seq_len(nrow(g)),function(j) ag_quant(law10(g[j,]),.5),0)
+  out <- data.frame(draw=seq_along(mu),chain=d$chain,shape=d$shape,law=g$law[d$shape],
+    cv_component=g$cv[d$shape],mean=mu,median=mu*med[d$shape])
+  for (cut in cuts) {
+    p <- numeric(nrow(d))
+    for (j in unique(d$shape)) {
+      ii <- which(d$shape==j)
+      p[ii] <- 1-ag_raw(law10(g[j,]),0,cut/mu[ii])
+    }
+    out[[paste0("ge",cut)]] <- pmin(1,pmax(0,p))
+  }
+  out
+}
+observed10 <- function(object,split,model,year,n,method=NULL,seed=75L) {
+  a <- resolve10(object,split,model)
+  if (is.null(method)) method <- a$set$reference
+  pred <- predict10(object,split,model,year,method,cuts=numeric())
+  z <- a$set$z
+  stopifnot(length(n)==1,n>=2,n==floor(n))
+  extra <- z[match(method,z$method),]
+  extra$record <- "NEW"
+  extra$year <- year
+  extra$n <- n
+  extra$mean <- 1
+  extra$sd <- extra$q1 <- extra$q3 <- extra$median <- NA_real_
+  aug <- rbind(z,extra)
+  b <- a$bank
+  eta <- as.matrix(a$fit$draws[paste0("eta.",seq_len(nrow(z)))])
+  loc <- log(pred$mean)
+  sig <- numeric(length(loc))
+  for (j in unique(pred$shape)) {
+    ii <- which(pred$shape==j)
+    law <- law10(b$grid[j,])
+    laws <- setNames(rep(list(law),nrow(aug)),aug$record)
+    joint <- ag_prepare(aug,laws,b$simulations,b$seed,b$rt,b$ra)
+    f <- b$kernels[[j]]
+    L <- t(chol(joint$cov))
+    m <- length(f$y)
+    stopifnot(nrow(L)==m+1L)
+    residual <- sweep(-eta[ii,f$map$index,drop=FALSE],2,f$y-f$center,"+")
+    w <- forwardsolve(t(chol(f$cov)),t(residual))
+    loc[ii] <- loc[ii]+joint$center[m+1]+drop(crossprod(L[m+1,seq_len(m)],w))
+    sig[ii] <- L[m+1,m+1]
+  }
+  set.seed(seed)
+  data.frame(log_location=loc,log_sd=sig,replicate_mean=rlnorm(length(loc),loc,sig))
+}
+score10 <- function(prediction,value) {
+  stopifnot(length(value)==1,is.finite(value),value>0)
+  ll <- dlnorm(value,prediction$log_location,prediction$log_sd,log=TRUE)
+  max(ll)+log(mean(exp(ll-max(ll))))
+}
+# The next stage supplies hierarchical predictors for the records in a block.
+likelihood10 <- function(bank,log_mean) {
+  stopifnot(identical(names(log_mean),names(bank$kernels[[1]]$base_mean)))
+  v <- bank$constant_term+drop(bank$linear_term %*% log_mean)-
+       .5*drop(bank$precision_flat %*% as.vector(tcrossprod(log_mean)))
+  max(v)+log(sum(exp(v-max(v))))
+}
+links <- expand.grid(split=active,model=model10$model,stringsAsFactors=FALSE)
+links$key <- unname(keys[links$split])
+links$job <- jobs$job[match(paste(links$key,links$model),paste(jobs$key,jobs$model))]
+links$pass <- screen$pass[match(links$job,screen$job)]
+stopifnot(!anyNA(links),!anyDuplicated(links[c("split","model")]))
+object <- list(sets=sets[active],links=links,prior=prior10,models=model10,
+               banks=banks,fits=fits)
+```
+
+
+## What the early data support
+
+All time points at or below the origin are unavailable to the prediction
+interface. Outputs summarize latent population functions on the original
+scale. The fifth-year columns are not prediction intervals for an observed
+sample mean. The tenth year is an extrapolation scenario. Unit-specific
+threshold columns on percent-normal scales refer to numerical cutoffs in
+that native unit. Never pool them with IU/dL by default.
+
+```{r summaries}
+q10 <- function(x) unname(quantile(x,c(.025,.5,.975)))
+summaries <- calibrations <- family_mass <- list()
+for (i in seq_len(nrow(links))) {
+  link <- links[i,]
+  s <- sets[[link$split]]
+  f <- fits[[link$job]]
+  g <- banks[[link$key]]$grid
+  dd <- design10(s)
+  years <- sort(unique(c(s$horizon,3,5,7,10)))
+  years <- years[years>s$origin]
+  for (yr in years) {
+    p <- predict10(object,link$split,link$model,yr,allow_failed=TRUE)
+    v <- q10(p$mean)
+    r <- q10(p$median)
+    entry <- data.frame(split=link$split,model=link$model,job=link$job,
+      year=yr,trial=s$z$trial[1],cohort=s$z$cohort[1],reference=s$reference,
+      unit=s$z$unit[1],target=yr==s$horizon,passed=link$pass,
+      mean_lo=v[1],mean_mid=v[2],mean_hi=v[3],posterior_mean=mean(p$mean),
+      median_lo=r[1],median_mid=r[2],median_hi=r[3])
+    for (k in grep("^ge",names(p),value=TRUE)) {
+      v <- q10(p[[k]])
+      entry[paste0(k,c("_lo","_mid","_hi"))] <- as.list(v)
+    }
+    summaries[[length(summaries)+1]] <- entry
+  }
+  if (dd$J>0) {
+    for (j in seq_len(dd$J)) {
+      delta <- f$draws[[paste0("delta.",j)]]
+      v <- q10(exp(delta))
+      calibrations[[length(calibrations)+1]] <- data.frame(split=link$split,model=link$model,
+        numerator=colnames(dd$H)[j],reference=s$reference,prior_mid=exp(dd$mu_delta[j]),
+        lower=v[1],ratio=v[2],upper=v[3],sd_ratio=sd(delta)/dd$sd_delta[j],passed=link$pass)
+    }
+  }
+  family_mass[[i]] <- data.frame(split=link$split,model=link$model,
+    law=unique(g$law),posterior=vapply(unique(g$law),function(l) sum(f$mass[g$law==l]),0))
+}
+forecast <- bind10(summaries)
+calibration <- bind10(calibrations)
+mass <- bind10(family_mass)
+stopifnot(all(is.finite(forecast$mean_hi)),all(forecast$ge3_mid>=forecast$ge5_mid),
+  all(forecast$ge5_mid>=forecast$ge10_mid),all(forecast$ge10_mid>=forecast$ge40_mid))
+focus <- subset(forecast,split=="HOPE_3_5" & year==5)
+tab10(focus[c("model","mean_lo","mean_mid","mean_hi","median_mid","ge5_mid","passed")])
+```
+
+```{r plot,fig.cap="Reference OSA population mean under five models trained on HOPE-B months 12, 18 and 24. Bars span central 95% credible intervals. No late outcomes are shown."}
+plot10 <- subset(forecast,split=="HOPE_3_5" & year %in% c(5,7))
+par(mfrow=c(1,2),mar=c(4,4,2,1),las=1,mgp=c(2.4,.6,0))
+for (yr in c(5,7)) {
+  a <- plot10[plot10$year==yr,]
+  b <- rev(seq_len(nrow(a)))
+  plot(NA,xlim=c(0,max(plot10$mean_hi)*1.05),ylim=c(.4,max(b)+.6),yaxt="n",bty="n",
+    xlab="FIX activity (IU/dL)",ylab="",main=paste("Year",yr))
+  axis(2,at=b,labels=a$model,tick=FALSE)
+  abline(h=b,col="#e1e8e9")
+  segments(a$mean_lo,b,a$mean_hi,b,col="#197866",lwd=2.5)
+  points(a$mean_mid,b,pch=19,col=ifelse(a$passed,"#15475a","#b34214"),cex=1.2)
+}
+```
+
+## Checks of downstream interfaces
+
+```{r validation}
+# Stage 11 requires the density at a supplied predictor, including calibration.
+# Verify its numerical equality to the saved Stan log likelihood.
+density_error <- vapply(seq_len(nrow(jobs)),function(i) {
+  a <- fits[[i]]$draws
+  b <- banks[[jobs$key[i]]]
+  cols <- grep("^eta\\.",names(a))
+  ids <- names(b$kernels[[1]]$base_mean)
+  ix <- unique(round(seq(1,nrow(a),length.out=15)))
+  max(vapply(ix,function(j) {
+    eta <- setNames(as.numeric(a[j,cols]),ids)
+    abs(likelihood10(b,eta)-a$log_lik[j])
+  },0))
+},0)
+stopifnot(all(density_error<1e-5))
+# Stage 12 interface test, with a design N taken from training and a
+# synthetic input to the density. No actual future value is scored.
+test_split <- "ALTA_2_3"
+use <- subset(links,split==test_split & pass)
+if (!nrow(use)) stop("No eligible fit for interface test")
+test_model <- use$model[1]
+sample_n <- min(sets[[test_split]]$z$n)
+pred_test <- observed10(object,test_split,test_model,3,sample_n)
+test_score <- score10(pred_test,median(pred_test$replicate_mean))
+stopifnot(is.finite(test_score),all(pred_test$log_sd>0),
+  inherits(try(predict10(object,test_split,test_model,2),silent=TRUE),"try-error"),
+  inherits(try(predict10(object,"GEN_3_5","M0",5),silent=TRUE),"try-error"))
+tab10(data.frame(reconstructions=length(density_error),max_error=max(density_error),
+                 positive_predictive_sd=all(pred_test$log_sd>0),future_scores_used=0),9)
+```
+
+The two year-five prediction exercises for 270-201 predicting
+year six and year seven share the same posterior. They belong to one
+dose and one training dataset. Fit identifiers retain this dependence.
+Do not multiply the likelihood by the number of requested horizons.
+Do not pool overlapping versions of a cohort or count parallel assays
+as independent cohorts.
+
+
+## Handoff and reproducibility
+
+The result contains raw draws, standardized trajectory coefficients,
+calibration shifts, covariance kernels, shape masses and training
+provenance. Use `likelihood10` to evaluate each independent block once.
+For partial pooling, replace the independent parameter priors while
+retaining the training design. Never use a stage 10 posterior as a prior
+on the same observations. For stacking, rebuild the training set at each
+earlier origin. Use `observed10` and `score10` with admissible future
+measurements after fitting. A single joint density is a block likelihood,
+not a vector of pointwise cross-validation scores.
+
+```{r export}
+# Supply a refit interface for rolling origins. Inputs contain training
+# data only and require an explicit source review before each refit.
+refit10 <- function(training,model,prior,settings,exe,grid,B,seed,rt=.5,ra=.7) {
+  z <- training$z
+  stopifnot(length(unique(z$year))>=2,all(z$year<=training$origin),
+    training$origin<training$horizon,training$anchor==min(z$year),
+    length(unique(z$block))==1,training$reference %in% z$method,
+    identical(training$source_reviewed,TRUE))
+  b <- bank10(z,grid,B,seed,rt,ra)
+  dat <- data10(training,b,model,prior)
+  f <- sample10(dat,exe,settings,seed+100L,grid)
+  a <- check10(f,training,model$model,grid,prior,settings$max_depth)
+  link <- data.frame(split="refit",model=model$model,key="refit",job="refit",pass=a$summary$pass)
+  list(sets=list(refit=training),links=link,prior=prior,models=model,
+       banks=list(refit=b),fits=list(refit=f),diagnostics=a)
+}
+helpers <- c("bind10","grid10","law10","bank10","prior10","model10","design10",
+             "data10","compile10","sample10","curve10","check10","resolve10",
+             "predict10","observed10","score10","likelihood10","refit10")
+r_path <- path("R",paste0("10_trajectory_",id,".R"))
+# Preserve binary floating-point values when R reloads the exported helpers.
+dump(helpers,file=r_path,control=c("keepInteger","keepNA","showAttributes","hexNumeric"),
+     envir=environment())
+env <- new.env(parent=as.environment("package:stats"))
+sys.source(eng,envir=env)
+sys.source(r_path,envir=env)
+if (!identical(env$prior10, prior10)) {
+  detail <- all.equal(prior10, env$prior10, tolerance = 0, scale = 1)
+  stop("Stage 10 prior export mismatch: ", paste(detail, collapse = " | "))
+}
+stopifnot(identical(env$model10,model10),
+          identical(env$predict10(object,test_split,test_model,3),
+                    predict10(object,test_split,test_model,3)))
+manifest <- data.frame(snapshot=id,stage09_sha256=sha(f9),stage06a_sha256=sha(f6),
+  stage08a_sha256=sha(f8),engine_sha256=sha(eng),helper_sha256=sha(r_path),
+  stan_sha256=sha(stan_path),notebook_sha256=sha(input),cmdstan=cmd_version,
+  seed=seed,chains=settings$chains,warmup=settings$warmup,samples=settings$samples,
+  adapt_delta=settings$adapt_delta,max_depth=settings$max_depth,simulations=params$simulations,
+  status=if (all(screen$pass)) "sampling_screen_passed" else "diagnostic_holds")
+run_summary <- data.frame(item=c("Training plans","Eligible plans","Unique training blocks",
+ "Model fits","Model and horizon links","Sampling screens passed",
+ "Fits with prior-sensitive directions","Divergences","Depth hits",
+ "Training perturbation checks","Calendar-certified plans","Late outcome scores"),
+ value=c(nrow(plan),length(active),length(banks),nrow(jobs),nrow(links),sum(screen$pass),
+         sum(screen$weak>0),sum(screen$divergences),sum(screen$depth_hits),nrow(plan),
+         sum(plan$calendar),0))
+risks <- data.frame(risk=c(1,3,5),checkpoint=c("12,18,20,23","12,15,19,20,23","12,17,23"),
+  follow_up=c("Check release dates, imputation and independent validation outcomes",
+    "Assess transfer, assay correlations and unobserved calibration",
+    "Assess prior dependence, hierarchical sampling, grid sensitivity and SBC"))
+tables <- list(input_manifest=manifest,run_summary=run_summary,training_plan=plan,
+  training_ledger=ledger,grid=grid,models=model10,priors=as.data.frame(prior10),
+  kernel_checks=kernel_report,fit_index=jobs,model_summary=by_model,
+  diagnostics=transform(screen,stan_density_error=density_error),
+  parameter_diagnostics=detail,links=links,calibration=calibration,shape_mass=mass,
+  population_forecasts=forecast,risk_followup=risks)
+object$tables <- tables
+for (k in names(tables)) write.csv(tables[[k]],file.path(out,paste0(k,".csv")),
+   na="",row.names=FALSE,fileEncoding="UTF-8")
+saveRDS(object,file.path(out,"trajectory_models.rds"),version=3)
+writeLines(capture.output(sessionInfo()),file.path(out,"sessionInfo.txt"))
+files <- c(paste0(names(tables),".csv"),"trajectory_models.rds","sessionInfo.txt")
+sums <- vapply(file.path(out,files),sha,"")
+writeLines(paste(sums,files,sep="  "),file.path(out,"SHA256SUMS"))
+stopifnot(identical(readRDS(get_stage("10_bayesian_trajectory_models","trajectory_models.rds"))$links,links))
+tab10(run_summary)
+```
+
+Generated files are stored under the selected snapshot in
+`data/interim/10_bayesian_trajectory_models`. The cache is optional.
+The following example reads the handoff after an independent R restart
+from the project root.
+
+```{r example,eval=FALSE,echo=TRUE}
+id <- "v1"
+source(file.path("R",paste0("09_aggregate_likelihood_",id,".R")))
+source(file.path("R",paste0("10_trajectory_",id,".R")))
+models <- readRDS(file.path("data","interim","10_bayesian_trajectory_models",id,
+                            "trajectory_models.rds"))
+p <- predict10(models,"HOPE_3_5","M2",5)
+quantile(p$mean,c(.025,.5,.975))
+```
+
