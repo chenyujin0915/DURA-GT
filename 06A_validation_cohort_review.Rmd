@@ -1,0 +1,628 @@
+---
+title: "DURA-GT | 06A Validation cohort review"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+  minimum_visits: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE)
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (is.null(input)) params <- list(snapshot_id = "v1", minimum_visits = 2)
+id <- params$snapshot_id
+min_visits <- params$minimum_visits
+stopifnot(length(id) == 1L, grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id),
+          min_visits >= 2, min_visits == floor(min_visits))
+cfg <- readRDS(path("config", "project.rds"))
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+checked <- function(stage, name) {
+  dir <- path("data", "interim", stage, id)
+  f <- file.path(dir, name)
+  sums <- readLines(file.path(dir, "SHA256SUMS"))
+  expected <- substr(sums[trimws(substring(sums, 65)) == name], 1, 64)
+  if (!identical(sha(f), expected)) stop("Checksum mismatch for ", f)
+  f
+}
+f04 <- checked("04_quality_audit", "audited.rds")
+f05a <- checked("05A_source_adjudication", "adjudicated.rds")
+f06 <- checked("06_assay_discrepancy", "assay_discrepancy.rds")
+z <- readRDS(f04)
+u <- readRDS(f05a)
+six <- readRDS(f06)
+info <- six$input_manifest
+stopifnot(info$snapshot == id, info$status == "descriptive_assay_comparisons",
+          info$stage05a_sha256 == sha(f05a), info$stage04_sha256 == sha(f04),
+          u$input_manifest$stage04_sha256 == sha(f04), u$input_manifest$snapshot == id)
+tab <- function(x) knitr::kable(x, row.names = FALSE, format = "html", digits = 4,
+                                col.names = gsub("_", " ", names(x)))
+one <- function(x) {
+  if (nrow(x) != 1L) stop("Expected one evidence row. Review the snapshot.")
+  x
+}
+trials <- c("GENEr8-1", "HOPE-B")
+a <- subset(u$activity, clinical & trial_name %in% trials)
+th <- subset(z$threshold, trial_name %in% trials & primary_candidate)
+gate <- u$target_status
+stopifnot(!anyDuplicated(a$activity_id), !anyDuplicated(gate$target_id),
+          all(th$target_id %in% gate$target_id[gate$primary_candidate]),
+          !any(a$primary_candidate & (a$hold | a$blocked | a$alternate)))
+cohorts <- subset(z$cohort, trial_name %in% trials)
+g <- subset(a, trial_name == trials[1] & cohort_type == "full_cohort" & assay_std == "CSA")
+h <- subset(a, trial_name == trials[2] & cohort_type == "full_cohort" & assay_std == "OSA")
+stopifnot(length(unique(g$cohort_id)) == 1L, length(unique(h$cohort_id)) == 1L)
+```
+
+<style>
+body { max-width: 1060px; margin: 32px auto; padding: 0 4%; font: 16px/1.55 system-ui,sans-serif; color: #16334a; }
+h1 { font-size: 1.8em; } h2 { font-size: 1.32em; border-top: 2px solid #11776f; padding-top: .65em; }
+a { color: #076761; } table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 90%; }
+th, td { padding: .42em .65em; border-bottom: 1px solid #d6e1e5; }
+th { background: #184458; color: white; } tr:nth-child(even) { background: #f1f7f8; }
+</style>
+
+## Evidence and scope
+
+This review separates cross-sectional reconstruction, count validation
+and historical prediction. Use one version per cohort, assay and visit.
+Upstream snapshots remain unchanged. The two external documents below
+supply fixed transcriptions, so rendering requires no network access.
+Their rows are identifiable separately from the frozen sources.
+
+```{r documents}
+# Bind manual transcriptions to the reviewed source versions.
+
+reviewed <- c(
+  F01 = "5001a231b8951054b38efbf0f2049dc089147f4c662b9d87f3f427937ab9befa",
+  F02 = "73b0cc9a83f1aa73551d9d895633413d903bc2418d07733763916ea1277fa94c",
+  F04 = "b02aad39e0b4dbb3eefef955d2d0f067b7249f92baddca929280a7c8aca7abef",
+  F28 = "fc1482fee0f387b81092ec6135c452fddea41533637f906b53d3884090d04eaa",
+  F34 = "4dba4d93c49d29fff54de16459a64adba5aa71b08e36384bebd4fe20a5364aba",
+  F35 = "1cdef3ead846fa9c0ba5e5b8beccaf3b3d82380d317c52643f1dbba586a7e6e7",
+  F36 = "9501f48b3fa218adc64ebabe129202c7528c4d5c0174ea1504802186484a116e",
+  F37 = "84425b316dcf857e1dd74dfc67c7ad7bbf740cfbefaed8f92ce926e1deaf552f",
+  F43 = "946cc56883575517e7f1ad6293f2ce4d0773cb5dfca137636bf0121159e689a5",
+  F46 = "bf9592a098f9abb74eeeb8722fc8559082ec30a1ce732ec3fec13028fcb88a1b",
+  S01 = "28498709c952c817a6db3ac8c1208197eb4fc5ba4b6d55baf0144cd0cbc318e9",
+  S03 = "33e4e4b7a3b76ef803834194b5cfa240546ca25bdaff9b42080f192a5eb40ba7",
+  S06 = "f766f56de4b1c4a794f3a93f9f42929444adfb8261ea3eda3d6405bc16fe98bb")
+src <- z$sources[match(names(reviewed), z$sources$source_id), ]
+files <- setNames(path(cfg$frozen, id, src$frozen_path), names(reviewed))
+if (!identical(vapply(files, sha, ""), reviewed) || !all(src$sha256 == reviewed))
+  stop("The frozen evidence has changed. Recheck the manual transcriptions.")
+external <- data.frame(source_id = c("SAP301", "FDA26"),
+  version = c("270-301 SAP v2.0, 2021-12-13", "HEMGENIX US label, 2026-04"),
+  location = c("Sections 5.3, 5.6, 13.3.1 and 20.1, PDF pp. 30-31, 51, 75-76",
+               "Section 12.2, Table 6, PDF p. 17"),
+  url = c("https://cdn.clinicaltrials.gov/large-docs/13/NCT03370913/SAP_001.pdf",
+          "https://www.fda.gov/media/163467/download"),
+  frozen_v1 = FALSE)
+reg_g <- jsonlite::read_json(files[["F43"]])
+reg_h <- jsonlite::read_json(files[["F46"]])
+stopifnot(reg_g$protocolSection$identificationModule$nctId == "NCT03370913",
+          reg_h$protocolSection$identificationModule$nctId == "NCT03569891",
+          any(vapply(reg_g$documentSection$largeDocumentModule$largeDocs,
+            function(d) d$filename == basename(external$url[1]) && d$date == "2021-12-13", logical(1))))
+tab(external[c("source_id", "version", "location")])
+```
+
+## GENEr8-1
+
+The full treated population comprises 134 participants. The modified
+intention-to-treat population comprises 112 rollover participants and
+20 directly enrolled HIV-negative participants (F04, PDF p. 3).
+Rollover belongs to the mITT cohort. Its visit-specific denominators
+in F35 Table 11 differ from the enrollment count. Never add the two
+populations or substitute subgroup means for mITT means.
+
+### Absolute FVIII activity by CSA
+
+```{r gener8}
+# F37, EMA/685615/2022, Tables 14 and 15, mITT columns only.
+ema_g <- data.frame(week = c(52, 104), n = c(132, 132), mean = c(42.89, 23.04),
+  sd = c(45.51, 32.94), median = c(23.92, 11.75), minimum = c(0, 0),
+  maximum = c(231.2, 187.1), below3 = c(12, 19), from3to5 = c(4, 13),
+  from5to40 = c(66, 80), ge40 = c(50, 20), locator = c("F37 p.71 T14", "F37 p.72 T15"))
+bands <- c("below3", "from3to5", "from5to40", "ge40")
+stopifnot(all(rowSums(ema_g[bands]) == ema_g$n))
+pop <- subset(cohorts, trial_name == trials[1])
+roll <- one(subset(pop, cohort_label == "Rollover"))
+direct <- one(subset(pop, cohort_label == "Direct enrollment"))
+full <- one(subset(pop, cohort_type == "full_cohort"))
+stopifnot(roll$n_cohort + direct$n_cohort == full$n_cohort, roll$n_cohort == 112,
+          all(ema_g$n == roll$n_cohort + 20), full$n_cohort == 134)
+gpop <- subset(a, trial_name == trials[1] & assay_std == "CSA",
+  select = c(activity_id, source_id, cohort_id, cohort_label, analysis_population, nominal_year,
+             n_cohort, n_analyzed, measure_type, mean_std, sd_std, primary_candidate))
+gpop$full_mitt <- gpop$cohort_id == full$cohort_id & gpop$n_analyzed == ema_g$n[1]
+gpop$pool_with_mitt <- FALSE
+# Only a common, fixed baseline permits this translation without a covariance term.
+outcome <- reg_g$resultsSection$outcomeMeasuresModule$outcomeMeasures[[3]]
+change <- one(subset(g, source_id == "F43" & measure_type == "change_from_baseline" & primary_candidate))
+m <- outcome$classes[[1]]$categories[[1]]$measurements[[1]]
+den <- outcome$denoms[[1]]$counts[[1]]
+stopifnot(grepl("Week 104", outcome$title), grepl("duplicate", outcome$description),
+          grepl("imputed as 1 IU/dL for each subject", outcome$description, fixed = TRUE),
+          grepl("mITT", outcome$populationDescription), outcome$unitOfMeasure == "IU/dL",
+          outcome$dispersionType == "Standard Deviation", m$groupId == den$groupId,
+          as.numeric(den$value) == change$n_analyzed, change$n_analyzed == ema_g$n[2],
+          as.numeric(m$value) == change$mean_std, as.numeric(m$spread) == change$sd_std)
+late <- subset(g, primary_candidate & measure_type == "absolute")
+late <- late[order(late$nominal_year), ]
+stopifnot(nrow(late) == 3L, all(late$nominal_year == 3:5),
+          all(late$n_analyzed == ema_g$n[1]), all(late$unit_std == "IU_dL"),
+          all(late$source_id == c("F04", "F02", "F02")),
+          all(late$mean_std == c(18.4, 15.9, 13.7)), all(late$sd_std[c(1, 3)] == c(30.8, 23.6)),
+          is.na(late$sd_std[2]), late$se_std[2] == 2.5)
+# Study day 1 is the infusion day. Use the FVIII rows of SAP Appendix 20.1.
+gen <- data.frame(week = c(52, 104, 156, 208, 260),
+  start_day = c(341, 715, 1080, 1447, 1812), end_day = c(368, 743, 1117, 1482, 1840),
+  nominal_day = c(365, 730, 1096, 1461, 1826),
+  source_id = c("F37", "F43", late$source_id),
+  locator = c("T14 p.71", "Outcome 3", "p.5 Sec 3.3", "p.6 Fig 2A", "pp.5-6 Fig 2"),
+  record = c("G52_EMA", "G104_corrected", late$activity_id),
+  n = c(ema_g$n[1], change$n_analyzed, late$n_analyzed),
+  mean = c(ema_g$mean[1], change$mean_std + 1, late$mean_std),
+  sd = c(ema_g$sd[1], change$sd_std, late$sd_std), se = c(NA, NA, NA, late$se_std[2:3]),
+  median = c(ema_g$median[1], NA, late$median_std), q1 = c(NA, NA, late$q1_std),
+  q3 = c(NA, NA, late$q3_std), lloq_assay = c(3, rep(1.5, 4)), reporting_cut = 3,
+  missing_rule = c("Past only LOCF", rep("Adjacent values or extrapolation", 4)),
+  restart = c("Year 1 primary endpoint", "Verify separately", "After restart excluded in F04 methods",
+              "Included per F02", "Included per F02"))
+gen$window_source <- "SAP301 Appendix 20.1 (planned)"
+gen$end_elapsed_days <- gen$end_day - 1
+gen$extends_past_nominal <- gen$end_day > gen$nominal_day
+gen$may_use_next <- gen$week != 52
+gen$source_activity <- c(NA_character_, change$activity_id, late$activity_id)
+gen$before_year3 <- gen$end_day <= gen$nominal_day[gen$week == 156]
+gen$elapsed_screen <- gen$before_year3 & !gen$may_use_next
+gen$mean_sd_ready <- is.finite(gen$sd)
+gen$quartiles_ready <- is.finite(gen$q1) & is.finite(gen$q3)
+tab(gen[c("week", "start_day", "end_day", "source_id", "n", "mean", "sd", "se", "median")])
+```
+
+F37 p. 64 specifies past-only carry-forward for the first-year endpoint.
+For W104 the registry corrected a duplicate at the three-year analysis.
+Adding the common baseline of 1 IU/dL restores the absolute mean without
+changing the SD. The earlier EMA W104 version stays with its own counts.
+F37 Table 15 W156 covers 17 mITT participants and cannot replace F04.
+
+The documented SAP windows are planned study-day ranges, not verified
+last observation dates for every release. Later analyses set post-dropout
+and below-quantification values to zero. Intermittent missing values may
+use the smaller of prior and subsequent valid values. Without a next value,
+the rule uses prior observations for linear extrapolation. Individual
+imputation histories are unavailable. F04 p. 3 excludes post-restart
+activity, while F02 Figure 2 includes participants who resumed prophylaxis.
+Both exclude measurements within 72 hours of exogenous FVIII. Retain this
+distinction even when rounded summaries agree. The assay limit changed
+after year one. The 3 IU/dL reporting boundary remains a separate field.
+
+F01 reports W208 mean 16.1 and SE 2.5 with 130 participants in the text.
+Use F02's 132-person update. Do not substitute an SE for an SD.
+
+### Version-specific count checks
+
+```{r gen-counts}
+fy <- subset(th, cohort_id == full$cohort_id & source_id == "F02" & partition_type == "exclusive")
+fy <- fy[order(fy$nominal_year, fy$lower_std), ]
+stopifnot(nrow(fy) == length(gen$week) * length(bands), all(fy$n_total == gen$n[1]),
+          all(fy$lower_std == rep(c(-Inf, 3, 5, 40), length(gen$week))))
+fy$week <- fy$nominal_year * 52
+fy$link_rule <- c("Different release", "Different release", "Restart policy differs",
+                  "Same release, quartile fit", "Same release, count validation")[match(fy$week, gen$week)]
+fy$exact_validation <- fy$week == 260 & is.finite(fy$n_category)
+stopifnot(sum(fy$n_category[fy$exact_validation]) == tail(gen$n, 1))
+# Retain percentages as percentages. Never infer exact counts for the final early-year figures.
+gcheck <- data.frame(week = ema_g$week, n = ema_g$n,
+  ema_ge5 = ema_g$from5to40 + ema_g$ge40, ema_ge40 = ema_g$ge40,
+  final_ge5_pct = vapply(ema_g$week, function(w) sum(fy$percent_raw[fy$week == w & fy$lower_std >= 5]), 0),
+  final_ge40_pct = fy$percent_raw[fy$week %in% ema_g$week & fy$lower_std == 40])
+gcheck$ema_ge5_pct <- 100 * gcheck$ema_ge5 / gcheck$n
+gcheck$ema_ge40_pct <- 100 * gcheck$ema_ge40 / gcheck$n
+tab(gcheck)
+```
+
+Validate W52 and the original W104 only against their own EMA strata.
+Keep the corrected W104 version separate. Never score both W104 versions
+as independent validation visits. The later F02 percentages do not supply
+the original EMA counts.
+
+## HOPE-B
+
+### Source and unit audit
+
+```{r hope}
+# FDA26 Table 6. The label reports activity in percent of normal.
+label <- read.table(header = TRUE, text = "
+visit n median minimum maximum mean sd
+W3 43 23.7 4.9 56.7 26.8 12.7
+M3 51 33.8 7.6 91.0 36.8 18.2
+M6 51 37.3 8.2 97.1 39.0 18.7
+M12 50 39.9 5.9 113.0 41.5 21.7
+M18 50 33.6 4.5 122.9 36.9 21.4
+M24 50 33.9 4.7 99.2 36.7 19.0
+M36 48 36.0 4.8 80.3 38.6 17.8
+M48 47 34.6 4.7 80.1 37.4 16.7
+M60 48 35.5 5.5 74.5 36.1 15.7")
+label$source_id <- "FDA26"
+label$unit <- "percent_normal"
+# F34 p.63, Table 6. Use the result columns, never adjusted change.
+ema_h <- data.frame(visit = c("M6", "M12", "M18", "M24"), n = c(51, 50, 50, 50),
+  mean = c(38.95, 41.48, 36.90, 36.66), sd = c(18.72, 21.71, 21.40, 18.96),
+  median = c(37.30, 39.90, 33.55, 33.85), minimum = c(8.2, 5.9, 4.5, 4.7),
+  maximum = c(97.1, 113, 122.9, 99.2))
+ho <- reg_h$resultsSection$outcomeMeasuresModule$outcomeMeasures[[1]]
+stopifnot(grepl("central laboratory", ho$description), grepl("One-stage", ho$description),
+          ho$unitOfMeasure == "Factor IX activity (%)", ho$dispersionType == "Standard Deviation")
+registry <- do.call(rbind, lapply(ho$classes[-1], function(cl) {
+  val <- cl$categories[[1]]$measurements[[1]]
+  nn <- cl$denoms[[1]]$counts[[1]]
+  stopifnot(nn$groupId == val$groupId)
+  data.frame(visit = paste0("M", sub(" .*", "", cl$title)), n = as.numeric(nn$value),
+             mean = as.numeric(val$value), sd = as.numeric(val$spread))
+}))
+numeric_h <- subset(h, primary_candidate & phase == "post_infusion" & measure_type == "absolute")
+numeric_h$visit <- paste0("M", numeric_h$time_value)
+stopifnot(!anyDuplicated(numeric_h$visit), all(numeric_h$time_unit == "month"),
+          setequal(numeric_h$visit, c(ema_h$visit, "M60")), all(numeric_h$assay_std == "OSA"),
+          setequal(registry$visit, c("M6", "M12", "M18")))
+e <- ema_h[match(registry$visit, ema_h$visit), ]
+stopifnot(all(registry$n == e$n), all(registry$mean == e$mean), all(registry$sd == e$sd))
+early <- numeric_h[match(ema_h$visit, numeric_h$visit), ]
+stopifnot(all(early$unit_std == "percent_normal"), all(early$n_analyzed == ema_h$n),
+          all(early$mean_std == ema_h$mean), all(early$sd_std == ema_h$sd),
+          all(early$median_std == ema_h$median))
+y5 <- one(subset(numeric_h, visit == "M60"))
+stopifnot(y5$source_id == "S01", y5$laboratory == "Central", y5$unit_std == "IU_dL")
+crosswalk <- merge(label, data.frame(visit = numeric_h$visit, source = numeric_h$source_id,
+  original_unit = numeric_h$unit_std, original_n = numeric_h$n_analyzed,
+  original_mean = numeric_h$mean_std, original_sd = numeric_h$sd_std), by = "visit")
+crosswalk$compatible <- with(crosswalk, n == original_n & abs(mean - original_mean) <= .05 + 1e-9 &
+                              abs(sd - original_sd) <= .05 + 1e-9)
+stopifnot(all(crosswalk$compatible), any(crosswalk$original_unit == "IU_dL"),
+          any(crosswalk$original_unit == "percent_normal"))
+hope <- label
+hope$visit_year <- as.numeric(sub("^.", "", hope$visit)) / ifelse(grepl("^W", hope$visit), 52, 12)
+hope$record <- paste0("FDA26_", hope$visit)
+hope$unit_original <- hope$unit
+hope$unit <- "IU_dL"
+hope$multiplier <- 1
+hope$median_source <- hope$range_source <- "FDA26"
+k <- match(numeric_h$visit, hope$visit)
+hope$record[k] <- numeric_h$activity_id
+hope$source_id[k] <- numeric_h$source_id
+hope$unit_original[k] <- numeric_h$unit_std
+hope$mean[k] <- numeric_h$mean_std
+hope$sd[k] <- numeric_h$sd_std
+j <- match(ema_h$visit, hope$visit)
+hope$median[j] <- ema_h$median
+hope$minimum[j] <- ema_h$minimum
+hope$maximum[j] <- ema_h$maximum
+hope$median_source[j] <- hope$range_source[j] <- "F34"
+hope$role <- ifelse(hope$visit %in% ema_h$visit, "early_numeric",
+                    ifelse(hope$visit == "M60", "target", "external_numeric"))
+labs <- data.frame(source = c("F46 outcome 1", "F34 pp.47,63", "F36 p.28", "F28 p.3",
+                              "S01 pp.5-6", "S03 pp.30-32", "FDA26 Table 6", "S06 pp.488-489,506"),
+  method = c("Central aPTT OSA", "Central OSA, Unilabs Copenhagen, HemosIL SynthASil",
+             "aPTT OSA, F34 corroborates central method", "Central SynthASil vs local methods and CSA",
+             "Central OSA, reagent not repeated", "Central OSA, FAS bands and annual subgroups",
+             "aPTT OSA, laboratory not specified in table", "Visit assignment and contamination"),
+  action = c("Check M6-M18", "Prefer unadjusted means through M24", "Check M6-M18",
+             "Calibration only", "Use text at M60", "Separate S4A and S4B",
+             "Fill numeric gaps and check units", "Retain timing restrictions"))
+tab(hope[c("visit", "record", "n", "unit_original", "mean", "sd", "median", "role")])
+```
+
+The 1:1 translation applies only to the matched HOPE-B endogenous FIX
+OSA series. At M60 the label in percent and S01 in IU/dL agree on N,
+mean and SD. At M6-M24 the label agrees with EMA and the registry at
+their respective precision. Preserve the raw unit. Do not convert local
+reagent results, chromogenic results or other products by this rule.
+The trial laboratory is identified in F34. Later reports do not independently
+confirm its reagent at each visit. Exclude samples within five half-lives of
+exogenous FIX. S06 p. 506 reports no participant with zero uncontaminated
+central results at the M18 cut. Do not apply an adjustment to the observed N.
+
+```{r labs}
+tab(labs)
+```
+
+### Valid measurements and full-cohort categories
+
+```{r hope-counts}
+hs <- subset(th, source_id == "S03" & cohort_id == y5$cohort_id &
+               nominal_year == y5$nominal_year & partition_type == "exclusive")
+b <- hs[!hs$is_status, ]
+b <- b[order(b$lower_std), ]
+status <- subset(hs, is_status)
+fas <- one(subset(cohorts, cohort_id == y5$cohort_id))$n_cohort
+valid <- sum(b$n_category)
+n_missing <- one(subset(status, category_label == "missing_or_contaminated"))$n_category
+n_lack <- one(subset(status, category_label == "lack_of_efficacy"))$n_category
+stopifnot(all(hs$unit_std == y5$unit_std), all(hs$assay_std == y5$assay_std),
+          all(hs$time_label == y5$time_label), all(hs$n_total == fas),
+          all(b$lower_closed & !b$upper_closed), all(b$lower_std == c(5, 12, 40)),
+          all(b$upper_std == c(12, 40, 100)), all(b$n_category == c(5, 26, 17)),
+          valid == y5$n_analyzed, valid + n_missing + n_lack == fas,
+          n_missing == 4, n_lack == 2, all(hs$summary_set_id != y5$summary_set_id))
+target <- one(subset(hope, visit == "M60"))
+stopifnot(target$minimum >= min(b$lower_std), target$maximum < max(b$upper_std),
+          target$mean >= weighted.mean(b$lower_std, b$n_category),
+          target$mean < weighted.mean(b$upper_std, b$n_category))
+cuts <- sort(unique(c(z$threshold_bounds$cut_ge, b$lower_std)))
+bounds <- do.call(rbind, lapply(cuts, function(k) {
+  lo <- sum(b$n_category[b$lower_std >= k])
+  hi <- sum(b$n_category[b$upper_std > k])
+  data.frame(cut = k, confirmed = lo, possible_classified = hi, valid_n = valid, fas_n = fas,
+             valid_low = lo / valid, valid_high = hi / valid, fas_confirmed = lo / fas,
+             fas_upper_unknown6 = (hi + n_missing + n_lack) / fas,
+             fas_upper_lack_as_failure = (hi + n_missing) / fas)
+}))
+cum <- one(subset(th, source_id == "S01" & cohort_id == y5$cohort_id & threshold_value_std == 12))
+stopifnot(round(100 * bounds$fas_confirmed[bounds$cut == 12]) == cum$percent_raw)
+link <- data.frame(activity_id = y5$activity_id, activity_set = y5$summary_set_id,
+  threshold_set = unique(hs$summary_set_id), valid_n = valid, fas_n = fas,
+  missing_or_contaminated = n_missing, lack_of_efficacy = n_lack,
+  status = "Aggregate-compatible at M60. Participant identities unavailable.",
+  use = "Validate on classified N only. Hold counts out of fitting.",
+  independent_likelihood = FALSE)
+tab(bounds)
+```
+
+S03 Figure S4A and S01 Figure 2 support a conditional comparison at M60.
+Participant identifiers are unavailable. The four missing or contaminated
+observations and two lack-of-efficacy classifications are separate statuses.
+Do not turn these six into observed zeros. The FAS columns distinguish
+confirmed attainment, bounds with all six unknown and a scenario treating
+lack of efficacy as failure. Values at 10 IU/dL are interval identified.
+S03 S4B summarizes within-person annual means by antibody subgroup.
+Its values cannot stand in for the M60 visit.
+
+## Digitized FIX series
+
+```{r readings}
+plots <- subset(a, trial_name == trials[2] & extraction_method == "digitized")
+d <- z$digitization[match(plots$target_id, z$digitization$target_id), ]
+stopifnot(nrow(plots) > 0, !anyNA(d$target_id), !anyDuplicated(d$target_id),
+          all(d$reads_verified), all(d$source_id == plots$source_id),
+          all(plots$alternate & !plots$primary_candidate), all(plots$unit_std == "IU_dL"),
+          all(plots$assay_std == "OSA" & plots$laboratory == "Central"),
+          all(plots$q1_std <= plots$median_std & plots$median_std <= plots$q3_std))
+d$cohort_id <- plots$cohort_id
+d$year <- plots$nominal_year
+d$audited_window <- ifelse(d$source_id == "S03", "annual", "point")
+d$audited_within_person <- ifelse(d$source_id == "S03", "arithmetic_mean", "single_value")
+j <- match(d$time_label, hope$visit)
+d$matched <- d$source_id == "S01" & !is.na(j)
+stopifnot(all(d$n_analyzed[d$matched] == hope$n[j[d$matched]]))
+anchors <- data.frame(d[d$matched, c("target_id", "time_label", "n_analyzed", "mean", "median")],
+  numeric_mean = hope$mean[j[d$matched]], numeric_median = hope$median[j[d$matched]])
+anchors$mean_error <- anchors$mean - anchors$numeric_mean
+anchors$median_error <- anchors$median - anchors$numeric_median
+d$action <- ifelse(d$source_id == "S03", "annual_subgroup_only",
+            ifelse(d$matched, "use_numeric", ifelse(d$time_label == "W12",
+                   "possible_M3_overlap", "visit_sensitivity")))
+d$primary <- FALSE
+d$strict_training <- FALSE
+d$sensitivity <- d$reads_verified & !d$cut_changes & !plots$blocked & !plots$hold &
+                 d$action %in% c("annual_subgroup_only", "visit_sensitivity")
+read_audit <- do.call(rbind, lapply(split(d, d$source_id), function(v)
+  data.frame(source = v$source_id[1], reads = nrow(v), max_read_delta = max(v$max_delta),
+             rounding_changes = sum(v$rounding_changes), cut_changes = sum(v$cut_changes),
+             sensitivity = sum(v$sensitivity))))
+# Bound stress shifts from numerical anchors. Keep post-cutoff values out of early estimates.
+early_anchors <- subset(anchors, time_label %in% ema_h$visit)
+error_summary <- function(x, label) {
+  data.frame(scope = label, matches = nrow(x), mean_MAE = mean(abs(x$mean_error)),
+             max_mean_error = max(abs(x$mean_error)), max_median_error = max(abs(x$median_error)))
+}
+errors <- rbind(error_summary(early_anchors, "M6 to M24"), error_summary(anchors, "All matched visits"))
+vis_plot <- subset(d, sensitivity & action == "visit_sensitivity")
+stress <- do.call(rbind, lapply(c(-2, -1, 0, 1, 2), function(k) {
+  width <- errors$max_mean_error[1]
+  data.frame(vis_plot[c("target_id", "time_label", "year", "mean")],
+             width = width, scenario = k, shifted_mean = pmax(0, vis_plot$mean + k * width))
+}))
+tab(errors)
+```
+
+No digitized mean is primary in this release. Use an unmatched S01 point
+only in a separate sensitivity series after checking source, denominator,
+window, assay, repeat reads and threshold stability. Week 12 and month 3
+are flagged for possible overlap. The S03 annual subgroup rows are
+reclassified in this review and remain outside the full-cohort trajectory.
+
+Repeat reads measure reading precision. They cannot detect a shared plotting
+offset. The stress grid shifts all unmatched S01 means together by zero,
+one or two times the largest early matched absolute mean error in either
+direction. These are stress scenarios, not sampling SDs or confidence limits.
+Do not infer an SD from plot whiskers. No numeric error calibration transfers
+to subgroup panels or quartiles. Late publications stay outside strict
+historical estimation, including estimation of the error scale.
+
+```{r reading-results}
+tab(read_audit)
+```
+
+## Historical cutoffs
+
+Separate elapsed follow-up from public availability. For year 3, use
+the GENEr8-1 nominal day 1096. W156 ends on day 1117. The W104 window
+closes earlier but the timing of the next observation used in imputation
+is unverified. The corrected registry result also incorporates a later
+revision. Use the original EMA W104 only in the earlier-release scenario.
+The W52 estimate alone cannot establish an individual cohort trajectory.
+
+For HOPE-B use the contemporaneous EMA Table 6 values through M24.
+The scheduled M36 visit permits a two-week margin. S06, PDF pp. 488-489,
+also allows a nearby unscheduled assessment before or after the planned
+time when the scheduled value is missing. The selected early visits all
+have their next scheduled visit before M36. Actual sampling dates and
+individual public availability are not established. Treat this as a
+retrospective elapsed-time screen. A separate publication-date analysis
+requires a dated origin and accessible source versions.
+
+```{r cutoffs}
+# This table carries training inputs only. Outcome data are released separately.
+training <- function(trial, visit, source, n, mu, sd, scenario) {
+  data.frame(trial = trial, visit = visit, source = source, n = n, mean = mu, sd = sd,
+             unit = "IU_dL", scenario = scenario, cutoff_year = 3, public_asof_verified = FALSE)
+}
+early_g <- training(trials[1], paste0("W", ema_g$week), "F37", ema_g$n, ema_g$mean, ema_g$sd,
+  ifelse(ema_g$week %in% gen$week[gen$elapsed_screen], "elapsed_screen", "earlier_release_sensitivity"))
+early_h <- training(trials[2], ema_h$visit, "F34", ema_h$n, ema_h$mean, ema_h$sd, "elapsed_screen")
+train <- subset(rbind(early_g, early_h), scenario == "elapsed_screen")
+train$assay <- ifelse(train$trial == trials[1], "CSA", "OSA")
+train$source_locator <- ifelse(train$source == "F37", "Table 14", "Table 6")
+ntrain <- as.integer(table(factor(train$trial, levels = trials)))
+readiness <- data.frame(trial = trials, elapsed_visits = ntrain, minimum = min_visits,
+                        enough_visits = ntrain >= min_visits, calendar_verified = FALSE)
+train$enough_visits <- readiness$enough_visits[match(train$trial, readiness$trial)]
+history <- rbind(early_g, early_h)
+history$reason <- c("Past-only carry-forward", "Next assessment date unresolved",
+                    rep("Numeric early report, next planned visit before M36", nrow(ema_h)))
+history <- rbind(history, transform(training(trials[1], c("W104", "W156"),
+  gen$source_id[2:3], gen$n[2:3], gen$mean[2:3], gen$sd[2:3], "excluded"),
+  reason = c("Duplicate correction and possible future imputation",
+             "Window crosses cutoff and possible future imputation")),
+  transform(training(trials[2], "M36", "FDA26", label$n[label$visit == "M36"],
+                     label$mean[label$visit == "M36"], label$sd[label$visit == "M36"], "excluded"),
+            reason = "Late report and potential post-cutoff sampling"))
+y5g <- one(subset(gen, week == 260))
+targets <- data.frame(trial = trials, record = c(y5g$record, target$record),
+  visit = c("W260", "M60"), assay = c("CSA", "OSA"), n = c(y5g$n, target$n),
+  mean = c(y5g$mean, target$mean), sd = c(y5g$sd, target$sd), unit = "IU_dL",
+  estimand = c("Imputed mITT window medians", "Uncontaminated central OSA visit"))
+tab(readiness)
+```
+
+## Handoff to stages 07 and 08
+
+Use the selected rows below for the two focal cohorts, retaining the
+remaining cohorts from 05A. Do not append the selected rows to duplicate
+summaries. Hold the strata out of distribution fitting. The separate
+EMA W104 validation uses the original version as a replacement only.
+The W208 row supports quantile-based reconstruction, without an exact
+SD. Clinical activity values are in IU/dL.
+
+```{r release}
+g_in <- data.frame(trial = trials[1], cohort_id = full$cohort_id, assay = "CSA",
+  visit = paste0("W", gen$week), year = gen$week / 52, record = gen$record, source_id = gen$source_id,
+  n = gen$n, mean = gen$mean, sd = gen$sd, median = gen$median, q1 = gen$q1, q3 = gen$q3,
+  within_person = "median", unit_original = "IU_dL", median_source = gen$source_id)
+g_in$median_source[is.na(g_in$median)] <- NA_character_
+h_in <- data.frame(trial = trials[2], cohort_id = y5$cohort_id, assay = "OSA",
+  visit = hope$visit, year = hope$visit_year, record = hope$record, source_id = hope$source_id,
+  n = hope$n, mean = hope$mean, sd = hope$sd, median = hope$median, q1 = NA_real_, q3 = NA_real_,
+  within_person = "single_value", unit_original = hope$unit_original, median_source = hope$median_source)
+reconstruction <- rbind(g_in, h_in)
+reconstruction$unit <- "IU_dL"
+reconstruction$mean_sd_ready <- is.finite(reconstruction$sd)
+reconstruction$quartiles_ready <- with(reconstruction, is.finite(q1) & is.finite(q3))
+reconstruction$needs_positive_support_review <- reconstruction$assay == "CSA"
+reconstruction$use_as_training_file <- FALSE
+reconstruction$external_summary <- reconstruction$source_id == "FDA26"
+reconstruction$activity_origin <- reconstruction$record
+reconstruction$activity_origin[reconstruction$record == "G104_corrected"] <- change$activity_id
+reconstruction$activity_origin[!reconstruction$activity_origin %in% a$activity_id] <- NA_character_
+# A dedicated ledger prevents inherited point or restart fields from bypassing the review.
+ledger <- a[c("activity_id", "trial_name", "cohort_id", "source_id", "time_label", "assay_std",
+              "window_type", "within_person", "restart_policy", "disposition", "restrictions")]
+ledger$review_role <- "outside_focal_series"
+ledger$review_role[ledger$activity_id %in% reconstruction$activity_origin] <- "selected_via_reconstruction"
+ledger$review_role[ledger$activity_id == change$activity_id] <- "translate_change_once"
+ledger$review_role[ledger$activity_id %in% d$target_id] <- d$action[match(
+  ledger$activity_id[ledger$activity_id %in% d$target_id], d$target_id)]
+ledger$review_role[a$blocked | a$hold] <- "hold"
+ledger$review_role[a$alternate & !a$activity_id %in% d$target_id & !a$blocked] <- "alternate"
+ledger$reviewed_window <- ifelse(ledger$source_id == "S03", "annual", ledger$window_type)
+ledger$reviewed_within <- ifelse(ledger$source_id == "S03", "arithmetic_mean", ledger$within_person)
+ledger$reviewed_restart <- ledger$restart_policy
+ledger$reviewed_restart[ledger$source_id == "F04"] <- "post_restart_activity_excluded"
+ledger$reviewed_restart[ledger$source_id == "F01"] <- "post_restart_imputation_rule"
+ledger$reviewed_restart[ledger$source_id == "F02"] <- "include_with_washout"
+ledger$direct_training <- FALSE
+# Check counts against their own release. No percentage-derived counts enter this table.
+count_check <- function(record, source, use, n, lower, upper, count) {
+  stopifnot(sum(count) == n, all(count >= 0), all(lower < upper))
+  data.frame(record = record, count_source = source, use = use, n = n,
+             lower_inclusive = lower, upper_exclusive = upper, count = count, fit_weight = 0)
+}
+breaks <- c(0, 3, 5, 40, Inf)
+gen_bands <- function(record, src, use, n, counts)
+  count_check(record, src, use, n, head(breaks, -1), tail(breaks, -1), counts)
+validation <- rbind(
+  gen_bands(gen$record[1], "F37 T14", "main", ema_g$n[1], unlist(ema_g[1, bands])),
+  gen_bands("G104_EMA", "F37 T15", "replacement_only", ema_g$n[2], unlist(ema_g[2, bands])),
+  gen_bands(y5g$record, "F02 Fig 2B", "main", y5g$n, fy$n_category[fy$exact_validation]),
+  count_check(y5$activity_id, "S03 Fig S4A", "conditional", valid,
+              c(0, b$lower_std, 100), c(5, b$upper_std, Inf), c(0, b$n_category, 0)))
+validation$count_basis <- ifelse(validation$record == y5$activity_id & validation$count == 0,
+  "Derived empty tail among 48 classified observations", "Reported")
+rownames(validation) <- NULL
+ema_g$record <- c(gen$record[1], "G104_EMA")
+ema_g$use <- c("main", "replacement_only")
+stopifnot(!anyDuplicated(reconstruction[c("trial", "cohort_id", "assay", "visit")]),
+          !anyDuplicated(reconstruction$record), all(reconstruction$mean_sd_ready | reconstruction$quartiles_ready),
+          !any(reconstruction$record %in% d$target_id), !any(train$visit %in% targets$visit),
+          !any(train$source %in% external$source_id), all(train$scenario == "elapsed_screen"),
+          !anyDuplicated(train[c("trial", "visit")]), all(validation$fit_weight == 0),
+          all(validation$record %in% c(reconstruction$record, ema_g$record)),
+          all(sha(f05a) == info$stage05a_sha256, sha(f04) == info$stage04_sha256))
+summary_values <- c(
+  "GENEr8-1 mITT annual CSA summaries" = nrow(gen),
+  "GENEr8-1 annual summaries with SD" = sum(gen$mean_sd_ready),
+  "GENEr8-1 early EMA count partitions" = nrow(ema_g),
+  "GENEr8-1 visits passing three-year elapsed screen" = ntrain[1],
+  "HOPE-B numeric OSA summaries" = nrow(hope),
+  "HOPE-B visits passing three-year elapsed screen" = ntrain[2],
+  "HOPE-B assessed at month 60" = valid, "HOPE-B full analysis population" = fas,
+  "Digitized records reviewed" = nrow(d), "Digitized primary records" = sum(d$primary),
+  "Annual subgroup rows reclassified" = sum(d$audited_window == "annual"),
+  "Digitized means with numeric checks" = nrow(anchors),
+  "Year-five mean targets" = nrow(targets),
+  "Cohorts meeting elapsed visit minimum" = sum(readiness$enough_visits),
+  "Calendar-time releases certified" = sum(readiness$calendar_verified))
+summary06a <- data.frame(item = names(summary_values), value = unname(summary_values))
+manifest <- data.frame(snapshot = id, stage04_sha256 = sha(f04), stage05a_sha256 = sha(f05a),
+  stage06_sha256 = sha(f06), code_sha256 = if (is.null(input)) NA_character_ else sha(input),
+  minimum_visits = min_visits, cutoff_year = 3, status = "reconstruction_with_temporal_restrictions")
+result <- list(input_manifest = manifest, run_summary = summary06a, external_sources = external,
+  frozen_sources = src[c("source_id", "file_name", "sha256", "source_url")],
+  activity_review = ledger, reconstruction = reconstruction, validation_bands = validation,
+  gen_windows = gen, gen_populations = gpop, gen_ema = ema_g, gen_final_bands = fy,
+  gen_version_checks = gcheck, hope_numeric = hope, hope_fda = label, hope_ema = ema_h,
+  hope_labs = labs, hope_units = crosswalk, hope_link = link, hope_categories = hs,
+  hope_bounds = bounds, plot_decisions = d, plot_repeats = read_audit, plot_anchors = anchors,
+  plot_errors = errors, plot_sensitivity = stress, historical_review = history,
+  time_screen = readiness, year3_inputs = train, year5_targets = targets)
+out <- path("data", "interim", "06A_validation_cohort_review", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+dest <- file.path(out, "cohort_review.rds")
+saveRDS(result, dest, version = 3)
+stopifnot(identical(readRDS(dest), result))
+csv <- file.path(out, paste0(names(result), ".csv"))
+for (i in seq_along(result)) {
+  write.csv(result[[i]], csv[i], row.names = FALSE, na = "", fileEncoding = "UTF-8")
+}
+artifacts <- c(dest, csv)
+writeLines(paste(vapply(artifacts, sha, ""), basename(artifacts), sep = "  "),
+           file.path(out, "SHA256SUMS"))
+capture.output(sessionInfo(), file = path(cfg$logs, paste0("06A_session_", id, ".txt")))
+if (is.null(input)) print(summary06a, row.names = FALSE) else tab(summary06a)
+```
+
+External documents used for this targeted review:
+
+- [GENEr8-1 Statistical Analysis Plan](https://cdn.clinicaltrials.gov/large-docs/13/NCT03370913/SAP_001.pdf)
+- [FDA HEMGENIX prescribing information, April 2026](https://www.fda.gov/media/163467/download)
+

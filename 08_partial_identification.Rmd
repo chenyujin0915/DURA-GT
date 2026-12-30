@@ -1,0 +1,651 @@
+---
+title: "DURA-GT | 08 Partial identification of threshold attainment"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+  install_missing: true
+  alpha: 0.05
+  grid_size: 64
+  margin: 0.000001
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE,
+  fig.width = 9, fig.height = 4.8, dpi = 130, out.width = "100%")
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (is.null(input)) params <- list(snapshot_id = "v1", install_missing = TRUE,
+  alpha = .05, grid_size = 64, margin = 1e-6)
+if (!requireNamespace("lpSolve", quietly = TRUE) && isTRUE(params$install_missing))
+  install.packages("lpSolve", repos = "https://cloud.r-project.org")
+if (!requireNamespace("lpSolve", quietly = TRUE)) stop("Install lpSolve before rendering.")
+id <- params$snapshot_id
+alpha <- params$alpha
+eps <- params$margin
+ng <- params$grid_size
+stopifnot(grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id), alpha > 0, alpha < 1,
+          eps > 0, eps < .001, ng >= 16, ng == floor(ng))
+cfg <- readRDS(path("config", "project.rds"))
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+checked <- function(stage, name) {
+  dir <- path("data", "interim", stage, id)
+  f <- file.path(dir, name)
+  sums <- readLines(file.path(dir, "SHA256SUMS"))
+  expected <- substr(sums[trimws(substring(sums, 65)) == name], 1, 64)
+  if (!identical(sha(f), expected)) stop("Checksum mismatch for ", f)
+  f
+}
+f04 <- checked("04_quality_audit", "audited.rds")
+f05a <- checked("05A_source_adjudication", "adjudicated.rds")
+f06a <- checked("06A_validation_cohort_review", "cohort_review.rds")
+f07 <- checked("07_distribution_reconstruction", "distribution_reconstruction.rds")
+z <- readRDS(f04)
+u <- readRDS(f05a)
+w <- readRDS(f06a)
+v <- readRDS(f07)
+info <- v$input_manifest
+stopifnot(info$snapshot == id, info$status == "cross_sectional_reconstruction",
+          info$stage04_sha256 == sha(f04), info$stage05a_sha256 == sha(f05a),
+          info$stage06a_sha256 == sha(f06a))
+primary <- info$primary_cut
+cuts <- sort(unique(c(primary, 3, 10, 40)))
+stopifnot(all(cuts %in% v$primary_models$cut))
+tab <- function(x, digits = 3) knitr::kable(x, row.names = FALSE, format = "html",
+  digits = digits, col.names = gsub("_", " ", names(x)))
+bind <- function(x) {
+  y <- do.call(rbind, x)
+  rownames(y) <- NULL
+  y
+}
+grouped <- function(x, keys, f) {
+  stopifnot(nrow(x) > 0, !anyNA(x[keys]))
+  key <- do.call(paste, c(x[keys], sep = "\r"))
+  bind(lapply(split(seq_len(nrow(x)), key), function(i)
+    cbind(x[i[1], keys, drop = FALSE], f(x[i, , drop = FALSE]))))
+}
+```
+
+<style>
+body { max-width: 1070px; margin: 34px auto; padding: 0 4%; font: 16px/1.52 system-ui,sans-serif; color: #17344a; }
+h1 { font-size: 1.85em; } h2 { font-size: 1.3em; margin-top: 1.8em; border-top: 2px solid #10776f; padding-top: .65em; }
+a { color: #086760; } table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 90%; }
+th, td { padding: .42em .65em; border-bottom: 1px solid #d6e1e5; }
+th { background: #184458; color: white; } tr:nth-child(even) { background: #f1f7f8; }
+</style>
+
+## Estimand and evidence
+
+For each assay and visit, bound the fraction of the reported sample at or
+above the cutoff. The default ladder uses nonnegative activity, arithmetic
+mean, sample SD, median and quartiles. Each step keeps earlier constraints.
+No distribution family or patient trajectory is assumed. Missing summaries
+add no restrictions. Percent-normal results stay separate from IU/dL.
+Keep the 06A crosswalk and the earlier week 104 replacement separate.
+
+```{r evidence}
+extra <- subset(v$record_ledger, eligible & n > 1 & reason %in% c("zero_SD", "inadequate_summaries") &
+                  (is.finite(mean) | is.finite(median)))
+d <- rbind(v$fit_input[names(extra)], extra)
+d$pool <- ifelse(d$scope == "replacement_only", "replacement",
+                 ifelse(d$record %in% extra$record, "supplement", "main"))
+a <- u$activity[match(d$record, u$activity$activity_id), ]
+p <- z$provenance[match(a$evidence_id, z$provenance$evidence_id), ]
+stopifnot(!anyDuplicated(d$record), setequal(d$record[d$pool == "main"], v$analysis_input$record),
+          all(d$n >= 2 & d$n == round(d$n)), all(!is.finite(d$mean) | d$mean_type == "arithmetic"),
+          all(!is.finite(d$sd) | (is.finite(d$mean) & d$sd >= 0)), !any(d$timing_use),
+          all(is.na(a$multiplier) | a$multiplier == 1))
+d$minimum <- a$minimum_std
+d$maximum <- a$maximum_std
+d$range_source <- ifelse(is.finite(d$minimum), d$source, NA_character_)
+for (s in list(w$gen_ema, w$hope_numeric)) {
+  i <- match(s$record, d$record)
+  stopifnot(!anyNA(i), all(d$n[i] == s$n))
+  d$minimum[i] <- s$minimum
+  d$maximum[i] <- s$maximum
+  d$range_source[i] <- if ("range_source" %in% names(s)) s$range_source else d$source[i]
+}
+# Use field-level precision when retained. A one-decimal working rule
+# for missing metadata is checked against exact printed centers.
+digits <- function(x) {
+  z <- sub("^[^.]*[.]?", "", formatC(abs(x), format = "f", digits = 7))
+  nchar(sub("0+$", "", z))
+}
+fields <- c("mean", "sd", "median", "q1", "q3", "minimum", "maximum")
+d$reported_decimals <- p$reported_decimals
+for (f in fields) {
+  x <- d[[f]]
+  k <- pmax(1L, digits(x))
+  if (f %in% c("mean", "median", "q1", "q3")) {
+    use <- !is.na(p$reported_decimals) & (f == "mean" | !is.finite(d$mean))
+    k[use] <- pmax(k[use], p$reported_decimals[use])
+  }
+  if (f == "sd") {
+    raw <- sub(".*Standard Deviation / ([0-9.]+).*", "\\1", p$raw_statistic)
+    use <- which(grepl("^[0-9]+[.][0-9]+$", raw))
+    k[use] <- nchar(sub(".*[.]", "", raw[use]))
+    k[d$source == "F32"] <- pmax(k[d$source == "F32"], 3L)
+  }
+  if (f %in% c("mean", "sd", "median")) {
+    use <- d$source %in% c("F37", "F43")
+    k[use] <- pmax(k[use], 2L)
+  }
+  d[[paste0(f, "_half")]] <- ifelse(is.finite(x), .5 * 10^(-k), NA_real_)
+}
+d$range_available <- is.finite(d$minimum) & is.finite(d$maximum)
+d$has_quantile <- rowSums(is.finite(as.matrix(d[c("q1","median","q3")]))) > 0
+d$has_quartile <- is.finite(d$q1) | is.finite(d$q3)
+key <- c("record", "pool", "trial", "family", "product", "cohort", "source", "assay",
+         "reagent", "visit", "year", "window", "unit", "n", "scope")
+meta <- d[key]
+tab(grouped(d, c("pool", "unit"), function(x) data.frame(records = nrow(x),
+  means = sum(is.finite(x$mean)), SDs = sum(is.finite(x$sd)), medians = sum(is.finite(x$median)),
+  quartiles = sum(x$has_quartile), ranges = sum(x$range_available))))
+```
+
+The supplement recovers informative records without a continuous fit in
+stage 07. No missing SD is replaced by a standard error. Extreme values
+are reserved for an additional analysis because a reported minimum above
+the target implies every participant reached the cutoff. Quantile rank
+constraints allow ties. The median lies between the two middle ranks.
+For quartiles use a conservative bracket from floor(np) to ceiling(np+1),
+clipped to the sample. These are necessary inequalities under conventional
+sample quantile rules. They relax exact interpolation formulas.
+
+## Optimization for integer counts
+
+For each candidate number above the cutoff, split the sorted sample into
+two blocks. All rank, range and count information gives coordinate bounds.
+For a specified sum, clipping a common value to these bounds minimizes
+the sum of squares. Filling the largest ranks first maximizes the sum of
+squares by majorization. For a rounded mean, the maximum centered sum of
+squares occurs at a feasible endpoint or a change of filling rank, since
+each intermediate segment is convex. The unconstrained minimum has a
+clipping level equal to the resulting mean. Otherwise the nearest feasible
+mean endpoint binds. The feasible box with a sum interval is connected,
+so every intermediate variance is attainable under the relaxed ranks.
+
+Use the sample variance divisor n minus one. Closed boundaries give
+conservative outer bounds. A second solve moves open sides inward by
+`r eps` native units to detect dependence on equality. The reported span
+is an envelope, without claiming every intermediate count is attainable.
+
+```{r solver}
+limits <- function(r, f, scale = 1) {
+  x <- r[[f]]
+  if (!is.finite(x)) return(c(0, Inf))
+  h <- scale * r[[paste0(f, "_half")]]
+  c(max(0, x - h), x + h)
+}
+box <- function(r, stage, scale = 1, bands = NULL, margin = 0) {
+  n <- r$n
+  lo <- rep(0, n)
+  hi <- rep(Inf, n)
+  add <- function(i, j, f) {
+    b <- limits(r, f, scale)
+    hi[i] <<- min(hi[i], b[2])
+    lo[j] <<- max(lo[j], b[1])
+  }
+  if (stage >= 3) add(ceiling(n / 2), floor(n / 2) + 1, "median")
+  if (stage >= 4) {
+    add(max(1, floor(n / 4)), min(n, ceiling(n / 4 + 1)), "q1")
+    add(max(1, floor(.75 * n)), min(n, ceiling(.75 * n + 1)), "q3")
+  }
+  if (stage >= 5) {
+    add(1, 1, "minimum")
+    add(n, n, "maximum")
+  }
+  if (!is.null(bands) && nrow(bands) > 0L) {
+    stopifnot(sum(bands$count) == n, all(diff(bands$lo) >= 0))
+    lo <- pmax(lo, rep(bands$lo, bands$count))
+    hi <- pmin(hi, rep(bands$hi, bands$count) - margin)
+  }
+  list(n = n, lo = cummax(lo), hi = rev(cummin(rev(hi))),
+    m = if (stage >= 1) limits(r, "mean", scale) else c(0, Inf),
+    s = if (stage >= 2 && is.finite(r$sd)) limits(r, "sd", scale) else NULL)
+}
+
+# Test intersection with the reported first two moments.
+possible <- function(l, h, m, s) {
+  if (any(l > h)) return(FALSE)
+  n <- length(l)
+  a <- max(mean(l), m[1])
+  b <- min(mean(h), m[2])
+  if (a > b + 1e-10) return(FALSE)
+  if (is.null(s)) return(TRUE)
+  b <- max(a, b)
+  h <- pmin(h, n * b)
+  clamp <- function(t) pmin(h, pmax(l, t))
+  avg <- function(t) mean(clamp(t))
+  root1 <- function(f, x, y) {
+    if (abs(f(x)) <= 1e-10) return(x)
+    if (abs(f(y)) <= 1e-10) return(y)
+    uniroot(f, c(x, y), tol = 1e-10)$root
+  }
+  # Find the least possible sample SD.
+  t <- if (avg(a) < a) root1(function(x) avg(x) - a, a, max(h)) else
+    if (avg(b) > b) root1(function(x) avg(x) - b, min(l), b) else
+      root1(function(x) avg(x) - x, a, b)
+  if (sd(clamp(t)) > s[2] + 1e-8) return(FALSE)
+  if (s[1] == 0) return(TRUE)
+  # Evaluate both ends of every intersecting filling segment.
+  cap <- rev(h - l)
+  start <- c(0, head(cumsum(cap), -1))
+  left <- pmax(0, n * a - sum(l) - start)
+  right <- pmin(cap, n * b - sum(l) - start)
+  i <- which(left <= right + 1e-8)
+  base <- sum(l^2) + c(0, head(cumsum(rev(h^2 - l^2)), -1))
+  centered <- function(t) base[i] + 2 * rev(l)[i] * t + t^2 -
+    (sum(l) + start[i] + t)^2 / n
+  length(i) > 0 && max(centered(left[i]), centered(right[i])) + 1e-7 >= (n - 1) * s[1]^2
+}
+search_counts <- function(B, cut, op = "ge", margin = 0, candidates = 0:B$n) {
+  below <- cut - if (op == "ge") margin else 0
+  above <- cut + if (op == "gt") margin else 0
+  ks <- candidates[candidates >= sum(B$lo > below) & candidates <= sum(B$hi >= above)]
+  rank <- seq_len(B$n)
+  ks[vapply(ks, function(k) {
+    top <- rank > B$n - k
+    possible(pmax(B$lo, above * top), pmin(B$hi, ifelse(top, Inf, below)), B$m, B$s)
+  }, TRUE)]
+}
+span <- function(k, n) {
+  if (!length(k)) return(c(NA_real_, NA_real_, NA_real_))
+  c(min(k), max(k), 100 * diff(range(k)) / n)
+}
+```
+
+## Information gained from each summary
+
+Widths and reductions use percentage points. A blank interval flags an
+incompatible constraint set. The rank stage is the last stage used for
+held-out checks. Extreme values and observed bands enter separate branches.
+
+```{r ladder}
+levels08 <- c("support", "mean", "moments", "median", "ranks", "range")
+solve_one <- function(r, cut, op = "ge") {
+  n <- r$n
+  ks <- 0:n
+  active <- c(FALSE, is.finite(r$mean), is.finite(r$sd), is.finite(r$median),
+              r$has_quartile, r$range_available)
+  ans <- vector("list", length(levels08))
+  for (j in seq_along(levels08)) {
+    old <- span(ks, n)[3]
+    if (active[j]) ks <- search_counts(box(r, j - 1), cut, op, candidates = ks)
+    bounds <- span(ks, n)
+    ans[[j]] <- data.frame(record = r$record, cut = cut, op = op, stage = levels08[j],
+      added = active[j], lo_n = bounds[1], hi_n = bounds[2], width_pp = bounds[3],
+      gain_pp = old - bounds[3], feasible = length(ks), holes = bounds[2] - bounds[1] + 1 - length(ks))
+    if (j == 5) held <- ks
+  }
+  # Parallel sensitivity checks, entirely free of validation outcomes.
+  strict <- search_counts(box(r, 4), cut, op, eps, held)
+  exact <- search_counts(box(r, 4, 0), cut, op, candidates = held)
+  list(ladder = bind(ans), check = data.frame(record = r$record, cut = cut, op = op,
+    strict_lo = span(strict,n)[1], strict_hi = span(strict,n)[2],
+    exact_lo = span(exact,n)[1], exact_hi = span(exact,n)[2],
+    margin_changed = !identical(strict, held), centers_changed = !identical(exact, held),
+    feasible_counts = paste(held, collapse = "|")))
+}
+# Only the design keys of extra reported thresholds are needed here.
+design <- unique(rbind(data.frame(record = rep(d$record, each = length(cuts)), cut = cuts, op = "ge"),
+                       v$validation_targets[c("record", "cut", "op")]))
+by_visit <- c("record","cut","op")
+all_fits <- lapply(seq_len(nrow(design)), function(i)
+  solve_one(d[match(design$record[i], d$record), ], design$cut[i], design$op[i]))
+ladder <- merge(meta, bind(lapply(all_fits, "[[", "ladder")), by = "record", sort = FALSE)
+checks <- bind(lapply(all_fits, "[[", "check"))
+ladder$lower <- ladder$lo_n / ladder$n
+ladder$upper <- ladder$hi_n / ladder$n
+ladder$compatible <- ladder$feasible > 0
+primary_set <- subset(ladder, pool == "main" & op == "ge" & cut %in% cuts)
+stopifnot(nrow(primary_set) == nrow(v$analysis_input) * length(cuts) * length(levels08),
+          !anyDuplicated(ladder[c(by_visit, "stage")]), all(ladder$gain_pp >= -1e-7, na.rm = TRUE))
+summ <- grouped(primary_set, c("unit", "cut", "stage"), function(x) {
+  ok <- x$compatible
+  data.frame(records = nrow(x), compatible = sum(ok), added = sum(x$added),
+    narrower = sum(x$gain_pp > 1e-7, na.rm = TRUE),
+    median_width = median(x$width_pp[ok]), mean_width = mean(x$width_pp[ok]),
+    mean_gain = mean(x$gain_pp[ok]), point_identified = sum(x$width_pp[ok] == 0))
+})
+summ <- summ[order(summ$unit, summ$cut, match(summ$stage, levels08)), ]
+tab(subset(summ, cut == primary), 2)
+```
+
+### Matched comparison
+
+Restrict the comparison to records with both arithmetic moments and at
+least one quantile. Calculate each reduction within a record before
+summarizing. Repeated assays and visits from a single study are dependent.
+The number of records is not the number of independent studies.
+
+```{r paired}
+ids <- with(d, record[has_quantile & is.finite(mean) & is.finite(sd)])
+paired <- merge(subset(primary_set, stage == "moments" & record %in% ids,
+  select = c(record, cut, unit, trial, family, n, width_pp)),
+  subset(primary_set, stage == "ranks", select = c(record,cut,width_pp)),
+  by = c("record","cut"), suffixes = c("_moments","_ranks"))
+paired$reduction_pp <- with(paired, width_pp_moments - width_pp_ranks)
+matched <- grouped(paired, c("unit","cut"), function(x) data.frame(
+  records = nrow(x), families = length(unique(x$family)), narrower = sum(x$reduction_pp > 1e-7),
+  median_initial = median(x$width_pp_moments), median_final = median(x$width_pp_ranks),
+  median_reduction = median(x$reduction_pp)))
+tab(subset(matched, cut == primary), 2)
+```
+
+## Discrete support linear programs
+
+As a second formulation, optimize free nonnegative masses on nested grids.
+Include cutoff neighbors and quantile edges explicitly. Bound support using
+the sample mean and SD inequality for the largest observation, or the total
+sum. With ranks alone, mass beyond the last knot is interchangeable.
+Use centered squared deviations from the printed mean and allow the
+squared rounding radius in the upper bound. Rank inequalities are cumulative
+mass restrictions. Fractional empirical weights, discretization and the
+second-moment relaxation mean these results need not nest with integer
+bounds. Report both resolutions and verify primal residuals.
+
+```{r discrete}
+grid_lp <- function(r, cut, size, policy = "base") {
+  B <- box(r, 4)
+  n <- B$n
+  m <- B$m
+  s <- B$s
+  knots <- unique(c(0, cut, B$lo, B$hi, r$substitute, r$assay_lloq))
+  knots <- knots[is.finite(knots)]
+  top <- if (!is.null(s)) m[2] + (n - 1) * s[2] / sqrt(n) else
+    if (is.finite(m[2])) n * m[2] else max(knots) + 1
+  x <- sort(unique(c(top * (0:size / size)^2, knots, knots - eps, knots + eps, r$mean)))
+  x <- x[is.finite(x) & x >= 0 & x <= top]
+  if (policy == "limit_gap") x <- x[x == r$substitute | x >= r$assay_lloq]
+  fail <- function(reason) data.frame(lp_low = NA_real_, lp_high = NA_real_,
+                                     residual = NA_real_, status = reason)
+  if (!length(x)) return(fail("empty_grid"))
+  A <- matrix(1, 1, length(x))
+  dir <- "="
+  rhs <- 1
+  add <- function(row, sense, value) {
+    A <<- rbind(A, as.numeric(row))
+    dir <<- c(dir, sense)
+    rhs <<- c(rhs, value)
+  }
+  if (is.finite(r$mean)) {
+    add(x, ">=", m[1])
+    add(x, "<=", m[2])
+  }
+  if (!is.null(s)) {
+    add((x - r$mean)^2, ">=", (n - 1) / n * s[1]^2)
+    add((x - r$mean)^2, "<=", (n - 1) / n * s[2]^2 + r$mean_half^2)
+  }
+  for (q in unique(B$lo[B$lo > 0])) add(x >= q, ">=", mean(B$lo >= q))
+  for (q in unique(B$hi[is.finite(B$hi)])) add(x <= q, ">=", mean(B$hi <= q))
+  if (policy == "one_coded") add(x == r$substitute, ">=", 1 / n)
+  scale <- pmax(1, apply(abs(A), 1, max))
+  A <- A / scale
+  rhs <- rhs / scale
+  objective <- as.numeric(x >= cut)
+  vals <- numeric(2)
+  err <- 0
+  for (j in 1:2) {
+    fit <- lpSolve::lp(c("min", "max")[j], objective, A, dir, rhs, scale = 0)
+    if (fit$status != 0) return(fail(paste0("solver_", fit$status)))
+    e <- drop(A %*% fit$solution) - rhs
+    err <- max(err, -fit$solution, e[dir != ">="], -e[dir != "<="])
+    vals[j] <- sum(objective * fit$solution)
+  }
+  if (err > 1e-7 || vals[1] > vals[2] + 1e-7) return(fail("residual"))
+  data.frame(lp_low = max(0, vals[1]), lp_high = min(1, vals[2]), residual = err, status = "ok")
+}
+grid_cases <- expand.grid(record = v$analysis_input$record, cut = cuts,
+  size = c(ng, 2 * ng), policy = "base", stringsAsFactors = FALSE)
+for (policy in c("one_coded","limit_gap")) {
+  take <- d$pool == "main" & is.finite(d$substitute)
+  if (policy == "limit_gap") take <- take & is.finite(d$assay_lloq) & d$assay_lloq > d$substitute
+  if (any(take)) grid_cases <- rbind(grid_cases,
+    expand.grid(record = d$record[take], cut = cuts, size = 2 * ng,
+                policy = policy, stringsAsFactors = FALSE))
+}
+grid <- cbind(grid_cases, bind(lapply(seq_len(nrow(grid_cases)), function(i) {
+  g <- grid_cases[i, ]
+  grid_lp(d[match(g$record, d$record), ], g$cut, g$size, g$policy)
+})))
+grid <- merge(meta, grid, by = "record")
+grid$width_pp <- 100 * (grid$lp_high - grid$lp_low)
+cols <- c("record", "cut", "lp_low", "lp_high")
+grid_diff <- merge(subset(grid, size == ng & policy == "base", select = cols),
+                   subset(grid, size == 2 * ng & policy == "base", select = cols),
+                   by = c("record","cut"), suffixes = c("_coarse","_fine"))
+grid_diff$shift_pp <- 100 * with(grid_diff, pmax(abs(lp_low_coarse - lp_low_fine),
+                                                abs(lp_high_coarse - lp_high_fine)))
+tab(grouped(grid, c("size","policy","status"), function(x)
+  data.frame(program_pairs = nrow(x), records = length(unique(x$record)))))
+```
+
+The coded-value scenario assumes at least one reported substitution.
+The limit-gap scenario restricts support to the substitution or values at
+or above the assay limit. It is exploratory for within-person summaries.
+A reporting cutoff is distinct from an assay limit. No assumption converts
+a below-limit measurement into a biological zero. Unreported counts of
+substitutions or withdrawals are never treated as known. The main analysis
+bounds the published outcome under the trial's own imputation rules.
+
+## Withheld observations
+
+Assess compatibility with each exact target using the actual feasible
+integer set. For an interval target, test overlap only. Report strict
+greater-than comparisons separately. The overlap check is descriptive.
+It does not estimate out-of-sample coverage.
+
+```{r validation}
+ranks <- subset(ladder, stage == "ranks")
+audit <- merge(v$validation_targets, ranks, by = c(by_visit, "n"))
+audit <- merge(audit, checks[c(by_visit,"feasible_counts")], by = by_visit)
+stopifnot(nrow(audit) == nrow(v$validation_targets))
+audit$agrees <- mapply(function(s, a, b) {
+  k <- as.integer(strsplit(s, "|", fixed = TRUE)[[1]])
+  any(k >= a & k <= b)
+}, audit$feasible_counts, audit$lower_n, audit$upper_n)
+audit$kind <- ifelse(audit$exact, "exact", "interval")
+tab(grouped(audit, c("use", "kind"), function(x)
+  data.frame(checks = nrow(x), compatible = sum(x$agrees), records = length(unique(x$record)))))
+```
+
+## Conditional use of count information
+
+In a separate branch, impose all compatible observed bands as sorted rank
+blocks. Bounds from this branch never count as validation results. Exact
+threshold counts are bookkeeping identities here. The scientific target
+is a cutoff inside a published band. The last column of constraints adds
+compatible sample extremes. Keep the week 208 rounded percentages outside
+the count bank. The earlier week 104 version stays separate.
+
+```{r bands}
+bands <- v$validation_bands
+stopifnot(all(bands$count >= 0), all(bands$count == floor(bands$count)))
+targets <- subset(audit, record %in% bands$record & op == "ge")
+conditional <- bind(lapply(seq_len(nrow(targets)), function(i) {
+  t <- targets[i, ]
+  r <- d[match(t$record, d$record), ]
+  g <- bands[bands$record == r$record, ]
+  g <- g[order(g$lo), ]
+  stopifnot(all(g$n == r$n), g$lo[1] == 0, is.infinite(tail(g$hi, 1)),
+            all(head(g$hi, -1) == tail(g$lo, -1)))
+  base <- t$lower_n:t$upper_n
+  k <- search_counts(box(r, 4, bands = g), t$cut, candidates = base)
+  h <- search_counts(box(r, 5, bands = g), t$cut, candidates = k)
+  strict <- search_counts(box(r, 5, bands = g, margin = eps), t$cut, margin = eps, candidates = h)
+  data.frame(t[c(key, "use", "cut", "exact","lower_n","upper_n","lo_n","hi_n")],
+    band_width = 100 * (t$upper_n - t$lower_n) / r$n,
+    joint_lo = span(k,r$n)[1], joint_hi = span(k,r$n)[2], joint_width = span(k,r$n)[3],
+    final_lo = span(h,r$n)[1], final_hi = span(h,r$n)[2], final_width = span(h,r$n)[3],
+    margin_changed = !identical(h, strict), feasible = length(h))
+}))
+conditional$gain_over_bands <- conditional$band_width - conditional$joint_width
+conditional$gain_over_ranks <- 100 * (conditional$hi_n - conditional$lo_n) / conditional$n -
+  conditional$joint_width
+stopifnot(all(conditional$gain_over_bands >= -1e-8, na.rm = TRUE),
+          all(conditional$gain_over_ranks >= -1e-8, na.rm = TRUE))
+tab(subset(conditional, !exact & cut == 10, select = c(trial, visit, use, n,
+           lower_n, upper_n, joint_lo, joint_hi, final_lo, final_hi)))
+```
+
+### Full cohort and sampling scenarios
+
+At month 60 in HOPE-B, separate classified measurements from the full
+cohort. The supplementary range uses the minimum and maximum from the
+matched regulatory summary. Its application assumes the same evaluated
+participants across reports. Six unclassified statuses contribute no
+measured activities. One full-cohort scenario treats all unclassified
+statuses as unknown. A second assigns nonattainment to lack of efficacy.
+
+The sampling envelope takes the outside endpoints of equal-tailed exact
+binomial intervals over all compatible counts. This is an illustrative
+pointwise population calculation assuming independent participants with
+a common probability, valid summaries and fixed visit eligibility.
+It does not resolve selection into the measured sample, dependence across
+visits, or uncertain imputation. The main bounds concern the observed sample.
+
+```{r uncertainty}
+link <- w$hope_link
+hope <- subset(conditional, record == link$activity_id & cut %in% w$hope_bounds$cut)
+stopifnot(nrow(link) == 1L, all(hope$n == link$valid_n),
+          link$fas_n == link$valid_n + link$missing_or_contaminated + link$lack_of_efficacy)
+hope$full_n <- link$fas_n
+hope$confirmed_lower <- hope$final_lo / hope$full_n
+hope$upper_unknown <- (hope$final_hi + link$fas_n - link$valid_n) / hope$full_n
+hope$upper_failure <- (hope$final_hi + link$missing_or_contaminated) / hope$full_n
+tab(hope[c("cut", "n", "final_lo", "final_hi", "full_n", "confirmed_lower",
+           "upper_unknown","upper_failure")])
+envelope <- function(lo, hi, n) {
+  low <- qbeta(alpha / 2, pmax(1, lo), n - lo + 1)
+  high <- qbeta(1 - alpha / 2, hi + 1, pmax(1, n - hi))
+  data.frame(sampling_lower = ifelse(lo == 0, 0, low),
+             sampling_upper = ifelse(hi == n, 1, high))
+}
+intervals <- cbind(ranks, envelope(ranks$lo_n, ranks$hi_n, ranks$n))
+conditional <- cbind(conditional, envelope(conditional$final_lo, conditional$final_hi, conditional$n))
+stopifnot(all(intervals$sampling_lower <= intervals$lower + 1e-10, na.rm = TRUE),
+          all(intervals$sampling_upper >= intervals$upper - 1e-10, na.rm = TRUE))
+```
+
+## Relation to the parametric reconstructions
+
+Compare stage 07 predictions with empirical spans for context. Population
+probabilities from fitted models need not lie on a finite count grid.
+A difference from the span does not constitute a formal rejection test.
+The figure shows the change in sample bounds before the counts are used.
+Dots show withheld proportions for the same visits.
+
+```{r comparison, fig.height=5.2}
+cmp <- merge(subset(v$primary_models, cut %in% cuts),
+             subset(intervals, pool == "main" & op == "ge", select = c(record, cut, lower, upper)),
+             by = c("record","cut"))
+cmp$distance_pp <- with(cmp, 100 * pmax(0, lower - prob, prob - upper))
+years <- subset(audit, scope == "focal" & year == 5 & op == "ge" & exact & cut == primary)
+focus <- subset(ladder, record %in% years$record & cut == primary & op == "ge")
+focus <- focus[order(focus$trial, match(focus$stage, levels08)), ]
+focus$reported <- years$lower_prob[match(focus$record, years$record)]
+plot_bounds <- function(x) {
+  old <- par(mar = c(4, 8.5, 2.3, 1.2), mfrow = c(length(unique(x$trial)), 1),
+             las = 1, family = "sans", col.axis = "#204456", col.lab = "#204456")
+  on.exit(par(old))
+  for (g in split(x, x$trial)) {
+    g <- g[g$stage %in% c("moments","median","ranks","range"), ]
+    y <- rev(seq_len(nrow(g)))
+    plot(NA, xlim = c(-1,101), ylim = c(.5,4.5), axes = FALSE, xlab = "Attainment (%)", ylab = "")
+    axis(1, at = seq(0,100,20), tick = FALSE, line = -.6)
+    labels <- c("Mean + SD","+ Median","+ Quartiles","+ Range")
+    labels[!g$added] <- "No new data"
+    axis(2, at = y, labels = labels, tick = FALSE)
+    title(main = paste0(g$trial[1], "   |   ", g$visit[1], "   |   N = ", g$n[1]),
+          adj = 0, col.main = "#123E52", cex.main = 1)
+    abline(v = seq(0,100,20), col = "#DEE8ED")
+    segments(100*g$lower, y, 100*g$upper, y, col = ifelse(g$added, "#14817C", "#9DB1B4"), lwd = 6)
+    points(100*g$lower, y, pch = 16, col = "#14817C", cex = .8)
+    points(100*g$reported, y, pch = 18, cex = 1.5, col = "#B44718")
+  }
+}
+if (nrow(focus)) plot_bounds(focus)
+tab(focus[c("trial","visit","stage","added","lo_n","hi_n","n","width_pp","reported")])
+```
+
+## Checks and release
+
+The main output separates sample bounds, pointwise sampling envelopes,
+validation results, conditional bounds, LP diagnostics and sensitivity
+scenarios. No observations in this release authorize temporal training.
+All visit summaries are descriptive. Precision sensitivity compares
+rounding intervals with fixed printed centers. Shared participants receive
+no independent-study interpretation.
+
+```{r audit}
+# Check a two-person identity, a mean-only limit and a binding SD constraint.
+test <- list(n = 2, lo = c(0,0), hi = c(Inf,Inf), m = c(5,5), s = rep(sqrt(8),2))
+stopifnot(identical(search_counts(test, 5, margin = eps), 1L),
+          !possible(c(0,0), c(6,6), c(5,5), c(3,3)),
+          possible(c(0,0), c(3,8), c(4.9,5.1), c(2.8,3)))
+test$s <- NULL
+stopifnot(identical(search_counts(test, 6, margin = eps), 0:1))
+incompatible <- subset(ladder, !compatible)
+grid_flags <- subset(grid, status != "ok")
+printed <- unique(v$percentage_check[c("record","cut","reported_pct","rounding_pp")])
+printed <- merge(printed, subset(ranks, op == "ge", select = c(record, cut, lower, upper)),
+                 by = c("record","cut"))
+printed$overlap <- with(printed, reported_pct - rounding_pp <= 100 * upper &
+                                  reported_pct + rounding_pp >= 100 * lower)
+exact5 <- subset(audit, exact & cut == primary & unit == "IU_dL" & op == "ge")
+summary_values <- c(
+  "Main records" = sum(d$pool == "main"),
+  "Study families" = length(unique(d$family[d$pool == "main"])),
+  "Products" = length(unique(d$product[d$pool == "main"])),
+  "Supplementary records" = nrow(extra),
+  "Replacement records" = sum(d$pool == "replacement"),
+  "Main record-cutoff pairs" = sum(primary_set$stage == "ranks"),
+  "Incompatible ladder rows" = nrow(incompatible),
+  "Exact withheld comparisons" = sum(audit$exact),
+  "Exact counts inside feasible sets" = sum(audit$exact & audit$agrees),
+  "Primary IU/dL checks across roles" = nrow(exact5),
+  "Compatible primary IU/dL checks" = sum(exact5$agrees),
+  "Interval targets checked" = sum(!audit$exact),
+  "Interval targets overlapping" = sum(!audit$exact & audit$agrees),
+  "Conditional partitions" = length(unique(conditional$record)),
+  "Incompatible joint checks" = sum(conditional$feasible == 0),
+  "Open boundary changes" = sum(checks$margin_changed) + sum(conditional$margin_changed),
+  "Printed-center sensitivity changes" = sum(checks$centers_changed),
+  "Grid LP pairs" = nrow(grid),
+  "Grid LP flags" = nrow(grid_flags),
+  "Largest base grid shift in pp" = max(grid_diff$shift_pp, na.rm = TRUE))
+summary08 <- data.frame(item = names(summary_values), value = unname(summary_values))
+manifest <- data.frame(snapshot = id, stage04_sha256 = sha(f04), stage05a_sha256 = sha(f05a),
+  stage06a_sha256 = sha(f06a), stage07_sha256 = sha(f07),
+  code_sha256 = if (is.null(input)) NA_character_ else sha(input),
+  primary_cut = primary, alpha = alpha, grid_size = ng, margin = eps,
+  lp_version = as.character(packageVersion("lpSolve")),
+  status = if (nrow(incompatible) || nrow(grid_flags) || any(!audit$agrees) ||
+               any(conditional$feasible == 0)) "review_required" else "empirical_bounds")
+result <- list(input_manifest = manifest, run_summary = summary08, summary_inputs = d,
+  constraint_ladder = ladder, widths = summ, matched_comparison = matched,
+  paired_reductions = paired, rank_bounds = intervals, sensitivity = checks,
+  lp_bounds = grid, grid_stability = grid_diff, held_out_checks = audit,
+  printed_checks = printed, conditional_bounds = conditional, hope_full_cohort = hope,
+  parametric_comparison = cmp, year5_primary = focus, conflicts = incompatible,
+  solver_flags = grid_flags)
+out <- path("data", "interim", "08_partial_identification", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+dest <- file.path(out, "partial_identification.rds")
+saveRDS(result, dest, version = 3)
+stopifnot(identical(readRDS(dest), result))
+csv <- file.path(out, paste0(names(result), ".csv"))
+for (i in seq_along(result))
+  write.csv(result[[i]], csv[i], row.names = FALSE, na = "", fileEncoding = "UTF-8")
+files <- c(dest, csv)
+writeLines(paste(vapply(files, sha, ""), basename(files), sep = "  "), file.path(out, "SHA256SUMS"))
+capture.output(sessionInfo(), file = path(cfg$logs, paste0("08_session_", id, ".txt")))
+if (is.null(input)) print(summary08, row.names = FALSE) else tab(summary08)
+```

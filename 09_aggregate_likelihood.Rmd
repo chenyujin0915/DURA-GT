@@ -1,0 +1,1152 @@
+---
+title: "DURA-GT | 09 Joint aggregate likelihood and covariance"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+  seed: 91230
+  draws: 3000
+  validation_draws: 12000
+  pilot_draws: 6000
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE,
+  fig.width = 9, fig.height = 4.8, dpi = 130, out.width = "100%")
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (is.null(input)) params <- list(snapshot_id = "v1", seed = 91230, draws = 3000, validation_draws = 12000, pilot_draws = 6000)
+id <- params$snapshot_id
+stopifnot(grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id))
+cfg <- readRDS(path("config", "project.rds"))
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+checked <- function(stage, name) {
+  dir <- path("data", "interim", stage, id)
+  f <- file.path(dir, name)
+  sums <- readLines(file.path(dir, "SHA256SUMS"))
+  expected <- substr(sums[trimws(substring(sums, 65)) == name], 1, 64)
+  if (!identical(sha(f), expected)) stop("Checksum mismatch for ", f)
+  f
+}
+f04 <- checked("04_quality_audit", "audited.rds")
+f05a <- checked("05A_source_adjudication", "adjudicated.rds")
+f06a <- checked("06A_validation_cohort_review", "cohort_review.rds")
+f07 <- checked("07_distribution_reconstruction", "distribution_reconstruction.rds")
+f08 <- checked("08_partial_identification", "partial_identification.rds")
+f06 <- checked("06_assay_discrepancy","assay_discrepancy.rds")
+f08a <- checked("08A_longitudinal_cohort_review","longitudinal_review.rds")
+six <- readRDS(f06)
+review <- readRDS(f06a)
+rec <- readRDS(f07)
+bounds <- readRDS(f08)
+late <- readRDS(f08a)
+m <- late$input_manifest
+stopifnot(m$snapshot == id, m$stage04_sha256 == sha(f04), m$stage05a_sha256 == sha(f05a),
+  m$stage06a_sha256 == sha(f06a), m$stage07_sha256 == sha(f07), m$stage08_sha256 == sha(f08),
+  m$status == "separate_annual_and_dose_specific_blocks",
+  rec$input_manifest$stage06_sha256 == sha(f06), bounds$input_manifest$status == "empirical_bounds")
+seed <- as.integer(params$seed)
+B <- as.integer(params$draws)
+V <- as.integer(params$validation_draws)
+P <- as.integer(params$pilot_draws)
+stopifnot(min(B,V,P) >= 500L)
+primary <- rec$input_manifest$primary_cut
+tab <- function(x,digits = 3) knitr::kable(x, format = "html", digits = digits,
+  row.names = FALSE, col.names = gsub("_"," ",names(x)))
+bind <- function(xs) {
+  x <- do.call(rbind,xs)
+  rownames(x) <- NULL
+  x
+}
+```
+
+<style>
+body { max-width: 1070px; margin: 34px auto; padding: 0 4%; font: 16px/1.52 system-ui,sans-serif; color: #17344a; }
+h1 { font-size: 1.85em; } h2 { font-size: 1.3em; margin-top: 1.8em; border-top: 2px solid #10776f; padding-top: .65em; }
+a { color: #086760; } table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 90%; }
+th, td { padding: .42em .65em; border-bottom: 1px solid #d6e1e5; }
+th { background: #184458; color: white; } tr:nth-child(even) { background: #f1f7f8; }
+</style>
+
+## Objective
+
+Preserve dependence within a visit, between assays and across visits.
+The likelihood acts on summaries of the reported sample. Use one observation
+block per compatible cohort. A block represents the participants, assays,
+visit windows, reporting policy and scale in the corresponding publication.
+A model for an annual participant geometric mean needs its own observation
+operator. No annual value is interpreted as a single draw at year end.
+
+The engine provides a Gaussian synthetic likelihood on the log scale with
+a full finite-sample covariance, an analytic influence-function benchmark,
+and an optional exact count factor with a conditional synthetic density.
+Only design checks and simulation diagnostics are performed here.
+Retrospective reference fits never serve as time-truncated training fits.
+
+## Evidence selection
+
+```{r select}
+d <- rec$analysis_input
+d$route09 <- "working_block"
+d$route09[d$cohort_type == "subgroup"] <- "nested_alternative"
+d$route09[d$trial == "ALTA" & d$window == "annual"] <- "annual_alternative"
+d$route09[d$window == "interval"] <- "separate_interval"
+d$route09[d$trial %in% c("270-201","SPK-9001")] <- "replace_from_08A"
+r <- late$stage09_blocks
+stopifnot(!any(r$include_counts), !anyDuplicated(r$record),
+          all(r$record[r$trial == "SPK-9001"] %in% d$record))
+cols <- c("record","trial","family","cohort","year","assay","unit","n",
+          "mean","sd","median","source")
+x <- subset(d,route09 == "working_block",select = cols)
+x <- rbind(x,r[cols])
+i <- match(x$record,d$record)
+new <- is.na(i)
+stopifnot(all(x$trial[new] == "270-201"))
+for (k in c("q1","q3","visit","within","window","reagent","product","blq",
+            "substitute","restart","restriction","assay_lloq","reporting_cut",
+            "imputation","n_blq","n_zero","timing_use","median_source")) x[[k]] <- d[[k]][i]
+for (k in c("observation","strict_time_training","scenario","possible_locf","confirmed_locf_n"))
+  x[[k]] <- r[[k]][match(x$record,r$record)]
+x$visit[new] <- paste0("Y", x$year[new])
+x$window[new] <- "year_end"
+x$within[new] <- "published_year_end"
+x$reagent[new] <- "unreported"
+x$product[new] <- d$product[match(x$cohort[new],d$cohort)]
+t8 <- late$bmn_early_versions
+j <- match(x$record[new], t8$record)
+x$substitute[new] <- t8$substitute[j]
+x$assay_lloq[new] <- t8$lloq[j]
+x$blq[new] <- ifelse(is.finite(t8$substitute[j]), "zero", "unreported")
+x$restriction[new] <- t8$rule[j]
+x$block <- paste(x$family,x$cohort,sep = "_")
+x$method <- paste(x$assay, x$reagent,sep = "/")
+x$annual <- x$trial == "SPK-9001"
+x$allow_automatic_training <- FALSE
+x$pilot_only <- TRUE
+x <- x[order(x$block,x$year,x$method), ]
+rownames(x) <- NULL
+keys <- c("block","year","method")
+stopifnot(!anyDuplicated(x$record), !anyDuplicated(x[keys]), all(is.finite(x$year)),
+          all(x$n > 1 & x$n == floor(x$n)), all(x$mean > 0),
+          all(x$sd > 0 | is.na(x$sd)), !any(x$record %in% late$bmn_endpoints$record),
+          all(x$assay[x$trial == "270-201"] == "CSA"))
+blocks <- split(x,x$block)
+stopifnot(all(vapply(blocks,function(z) length(unique(z$unit)) == 1, TRUE)))
+plan <- bind(lapply(blocks,function(z) data.frame(trial=z$trial[1],block=z$block[1],
+  rows=nrow(z), visits=length(unique(z$year)), methods=length(unique(z$method)),
+  min_n=min(z$n), max_n=max(z$n), unit=z$unit[1], annual=all(z$annual))))
+# No derived pair contrast, validation band or empirical bound adds a likelihood row.
+pairs <- subset(six$visit_contrasts, numerator_id %in% x$record & reference_id %in% x$record)
+pairs$likelihood_weight <- 0
+count_bank <- rec$validation_bands
+count_bank$likelihood_weight <- 0
+count_bank$locked <- TRUE
+singles <- rec$validation_targets
+singles$likelihood_weight <- 0
+singles$locked <- TRUE
+tab(plan)
+```
+
+All 06A and 08A temporal restrictions persist. A late target may appear
+in a retrospective covariance example. Selection in a forecast fold must
+precede shape estimation, simulated covariance, calibration, priors learned
+from data and stacking. The 06A elapsed-time inputs have their own source
+versions. Do not join them to later medians. Native percentages and IU/dL
+never share a scale by default.
+
+## Within-visit derivation
+
+Write m for the mean, s for the SD, q(p) for a quantile and f for
+the density of the reported distribution. The single-observation
+influence functions for log mean, log SD and log quantile are
+
+    (X - m) / m
+    ((X - m)^2 - s^2) / (2 s^2)
+    (p - I[X <= q(p)]) / (q(p) f(q(p)))
+
+For a proportion the influence function is the centered indicator.
+For each pair of summaries the asymptotic covariance equals the expected
+product divided by n. Only observed coordinates enter the score. Integrate
+products on intervals split at every quantile and threshold, using raw
+truncated moments of orders 0 to 4. With lognormal log-SD t the log
+mean and log median variances are expm1(t^2)/n and pi*t^2/(2*n).
+The covariance is (Phi(t)-1/2)*sqrt(2*pi)*t/n. The analytic formula
+requires positive density, a regular quantile and finite required moments.
+For a jump or a structural reporting rule use a simulated observation model.
+
+```{r engine-distributions}
+# A component parameterization. For a mixture m and cv describe the
+# positive component, not the mean and CV of the whole mixture.
+ag_dist <- function(m,cv,family="Lognormal",weight=0,low=3) {
+  stopifnot(length(m)==1, length(cv)==1, is.finite(m),is.finite(cv),m>0,cv>0,
+    length(family)==1,length(weight)==1,length(low)==1,is.finite(low),family %in% c("Lognormal","Gamma","Mixture"), weight>=0,weight<1,low>0,
+    family=="Mixture" || weight==0)
+  v <- log1p(cv^2)
+  list(m=m,cv=cv,family=family,w=weight,low=low,mu=log(m)-v/2,
+       sigma=sqrt(v),shape=1/cv^2,scale=m*cv^2)
+}
+ag_raw <- function(d,k,t=Inf) {
+  stopifnot(all(t>=0))
+  a <- if (d$family=="Gamma")
+    exp(lgamma(d$shape+k)-lgamma(d$shape)+k*log(d$scale)) *
+      pgamma(t,d$shape+k,scale=d$scale) else
+    exp(k*d$mu+.5*(k*d$sigma)^2)*plnorm(t,d$mu+k*d$sigma^2,d$sigma)
+  (1-d$w)*a+d$w*pmin(t,d$low)^(k+1)/((k+1)*d$low)
+}
+ag_pdf <- function(d,t) {
+  a <- if (d$family=="Gamma") dgamma(t,d$shape,scale=d$scale) else dlnorm(t,d$mu,d$sigma)
+  (1-d$w)*a+d$w*dunif(t,0,d$low)
+}
+ag_quant <- function(d,p) {
+  if (d$family=="Gamma") return(qgamma(p,d$shape,scale=d$scale))
+  if (d$w==0) return(qlnorm(p,d$mu,d$sigma))
+  # Invert the uniform + lognormal CDF below the upper edge.
+  small <- p <= ag_raw(d,0,d$low)
+  y <- p
+  y[!small] <- qlnorm((p[!small]-d$w)/(1-d$w),d$mu,d$sigma)
+  a <- numeric(sum(small))
+  b <- a+d$low
+  for (j in 1:40) {
+    t <- (a+b)/2
+    less <- ag_raw(d,0,t) < p[small]
+    a[less] <- t[less]
+    b[!less] <- t[!less]
+  }
+  y[small] <- (a+b)/2
+  y[p==0] <- 0
+  y
+}
+ag_if <- function(d,n,fields=c("mean","sd","median"),cuts=numeric()) {
+  prob <- c(q1=.25,median=.5,q3=.75)
+  stopifnot(n>1,!anyDuplicated(fields),all(fields %in% c("mean","sd",names(prob))),
+            !anyDuplicated(cuts),all(is.finite(cuts) & cuts>0))
+  m <- ag_raw(d,1)
+  s2 <- ag_raw(d,2)-m^2
+  pq <- prob[intersect(names(prob),fields)]
+  q <- setNames(ag_quant(d,pq),names(pq))
+  if (d$w>0 && any(abs(q-d$low)<1e-8)) stop("Nonregular quantile at mixture edge")
+  k <- c(fields,paste0("ge",cuts)[seq_along(cuts)])
+  mu <- c(log(c(mean=m,sd=sqrt(s2),q)[fields]),1-ag_raw(d,0,cuts))
+  names(mu) <- k
+  breaks <- sort(unique(c(0,q,cuts,Inf)))
+  M <- vapply(0:4,function(j) diff(ag_raw(d,j,breaks)),numeric(length(breaks)-1))
+  M <- matrix(M,ncol=5)
+  V <- matrix(0,length(k),length(k),dimnames=list(k,k))
+  for (i in seq_len(nrow(M))) {
+    h <- matrix(0,length(k),3,dimnames=list(k,NULL))
+    if ("mean" %in% fields) h["mean",] <- c(-1,1/m,0)
+    if ("sd" %in% fields) h["sd",] <- c(m^2-s2,-2*m,1)/(2*s2)
+    if (length(q)) h[names(q),1] <- (pq-(breaks[i+1]<=q))/(q*ag_pdf(d,q))
+    if (length(cuts)) h[length(fields)+seq_along(cuts),1] <-
+      (breaks[i]>=cuts)-(1-ag_raw(d,0,cuts))
+    V <- V+h %*% matrix(M[i,outer(0:2,0:2,"+")+1],3,3) %*% t(h)
+  }
+  list(center=mu,cov=(V+t(V))/(2*n))
+}
+```
+
+## Finite-sample observation model
+
+For each cohort generate a Gaussian copula with correlation
+rho_time^abs(year difference) times an assay kernel with unit diagonal
+and rho_assay off the diagonal. The latent Gaussian parameters represent
+sensitivity settings. Shared participants have common simulated IDs.
+An optional rotating subset uses a supplied enrollment size. No pairing
+is inferred from equal sample sizes. Across distinct IDs the simulated
+vectors are independent. In the first-order limit cross-covariance of
+two sample averages of influence functions is the single-pair covariance
+times n_shared/(n1*n2).
+
+The reference pilot uses nested participant sets and positive continuous
+laws of reported values. A laboratory floor acts on raw draws before
+aggregation only when explicitly requested. A supplied coded observation
+overrides an assay draw. Unknown substitutions and dropouts are never
+generated as zeros. If a displayed statistic has positive mass at zero,
+use a prespecified offset or omit the coordinate for the whole scenario.
+The default will stop on a nonpositive log summary.
+
+```{r engine-samples}
+ag_names <- function(r) {
+  f <- c("mean","sd","q1","median","q3")
+  f[is.finite(as.numeric(unlist(r[f])))]
+}
+ag_order <- function(x) {
+  b <- nrow(x)
+  matrix(x[order(rep(seq_len(b),ncol(x)),as.vector(x),method="radix")],nrow=b,byrow=TRUE)
+}
+ag_summary <- function(x,fields,offset=0,sorted=FALSE) {
+  n <- ncol(x)
+  mu <- rowMeans(x)
+  out <- list(mean=mu)
+  if ("sd" %in% fields) out$sd <- sqrt(rowSums((x-mu)^2)/(n-1))
+  p <- c(q1=.25,median=.5,q3=.75)
+  qs <- intersect(names(p),fields)
+  if (length(qs)) {
+    y <- if (sorted) x else ag_order(x)
+    for (q in qs) {
+      h <- 1+(n-1)*p[[q]]
+      out[[q]] <- y[,floor(h)]+(h-floor(h))*(y[,ceiling(h)]-y[,floor(h)])
+    }
+  }
+  z <- do.call(cbind,out[fields])
+  if (any(!is.finite(z) | z+offset<=0)) stop("Nonregular summary, change reporting model")
+  log(z+offset)
+}
+ag_report <- function(x,rule=NULL) {
+  if (is.null(rule)) return(x)
+  if (!is.null(rule$limit)) {
+    stopifnot(is.finite(rule$limit), is.finite(rule$below), rule$limit>=0,rule$below>=0)
+    x[x<rule$limit] <- rule$below
+  }
+  if (length(rule$indices)) {
+    stopifnot(all(rule$indices %in% seq_len(ncol(x))),length(rule$fixed)==1,rule$fixed>=0)
+    x[,rule$indices] <- rule$fixed
+  }
+  x
+}
+ag_logpdf <- function(y,center,V) {
+  y <- if (is.null(dim(y))) matrix(y,1) else as.matrix(y)
+  stopifnot(ncol(y)==length(center),nrow(V)==ncol(y))
+  U <- chol(V)
+  z <- forwardsolve(t(U),t(sweep(y,2,center,"-")))
+  -.5*(ncol(y)*log(2*base::pi)+2*sum(log(diag(U)))+colSums(z^2))
+}
+ag_normal <- function(S,shrink=0) {
+  stopifnot(nrow(S)>ncol(S)+2,shrink>=0,shrink<=1,all(is.finite(S)))
+  V <- cov(S)
+  if (any(diag(V)<=0)) stop("Deterministic coordinate, use a reduced summary set")
+  V <- (1-shrink)*V+shrink*diag(diag(V),nrow(V))
+  chol(V)
+  list(center=colMeans(S),cov=V)
+}
+ag_ids <- function(z,N=max(z$n),rotate=FALSE) {
+  stopifnot(all(z$n<=N),N==floor(N))
+  lapply(seq_len(nrow(z)),function(i) {
+    start <- if (rotate) (i-1L)*max(1L,floor(N/3)) else 0L
+    1L+((seq_len(z$n[i])-1L+start) %% N)
+  })
+}
+ag_design <- function(z,rt,ra,ids) {
+  stopifnot(length(unique(z$block))==1, length(unique(z$unit))==1,
+            !anyDuplicated(z$record),all(z$n==lengths(ids)),all(z$n>=2),
+            all(vapply(ids,function(x) !anyNA(x) && !anyDuplicated(x),TRUE)),
+            rt>=0,ra>=0,rt<1,ra<1,all(is.finite(z$year)))
+  R <- rt^abs(outer(z$year,z$year,"-")) *
+    ifelse(outer(z$method,z$method,"=="),1,ra)
+  dimnames(R) <- list(z$record,z$record)
+  M <- vapply(ids,function(i) unique(unlist(ids)) %in% i,logical(length(unique(unlist(ids)))))
+  dimnames(M) <- list(NULL,z$record)
+  list(R=R, overlap=crossprod(M*1),index=lapply(ids,match,table=unique(unlist(ids))))
+}
+# A mutually exclusive partition has one row per reported band, including empty tails.
+ag_partition <- function(d,edges,counts,n,locked,op="ge") {
+  if (!identical(locked,FALSE)) stop("Held-out partition cannot be used for fitting")
+  stopifnot(op %in% c("ge","gt"),length(edges)==length(counts)+1,
+            edges[1]==0,tail(edges,1)==Inf,all(diff(edges)>0),all(counts>=0),
+            all(counts==floor(counts)),sum(counts)==n)
+  F <- ag_raw(d,0,edges)
+  p <- diff(F)
+  if (any(p<0) || any(p==0 & counts>0)) stop("Partition outside numerical support")
+  ll <- if (length(counts)==2) dbinom(counts[2],n,p[2],log=TRUE) else
+    dmultinom(counts,prob=p,log=TRUE)
+  list(ll=ll,lower=rep(head(F,-1),counts),width=rep(p,counts),p=p)
+}
+ag_prepare <- function(z,laws,B,seed,rt=.5,ra=.7,ids=ag_ids(z),rules=list(),
+                       partition=NULL,shrink=0,offset=0) {
+  # The order of records is fixed before simulation. A common seed
+  # gives common random numbers when recomputing a candidate likelihood.
+  stopifnot(identical(names(laws),as.character(z$record)),offset>=0,
+            !length(rules) || all(names(rules) %in% z$record))
+  D <- ag_design(z,rt,ra,ids)
+  set.seed(seed)
+  nr <- nrow(z)
+  N <- max(unlist(D$index))
+  Z <- matrix(rnorm(B*N*nr),B*N,nr)
+  ll <- 0
+  if (is.null(partition)) {
+    Z <- Z %*% chol(D$R)
+  } else {
+    # Condition one partition in an independent cohort. Randomly assign
+    # band membership before propagating it to the other visits.
+    j <- match(partition$record,z$record)
+    stopifnot(length(j)==1,!is.na(j),is.null(rules[[z$record[j]]]))
+    cp <- ag_partition(laws[[j]],partition$edges,partition$counts,z$n[j],
+                       partition$locked,if (is.null(partition$op)) "ge" else partition$op)
+    ll <- cp$ll
+    u <- matrix(runif(B*z$n[j]),B)
+    u <- sweep(sweep(u,2,cp$width,"*"),2,cp$lower,"+")
+    U <- matrix(t(u)[order(rep(seq_len(B),each=z$n[j]),runif(length(u)))],B,byrow=TRUE)
+    m <- matrix(Z[,j],B,N)
+    m[,D$index[[j]]] <- qnorm(pmin(1-1e-15,pmax(1e-15,U)))
+    Z[,j] <- c(m)
+    if (nr>1) {
+      r <- D$R[-j,j]
+      Z[,-j] <- Z[,-j,drop=FALSE] %*% chol(D$R[-j,-j,drop=FALSE]-tcrossprod(r)) +
+        tcrossprod(Z[,j],r)
+    }
+  }
+  samples <- vector("list",nr)
+  layout <- vector("list",nr)
+  for (i in seq_len(nr)) {
+    r <- z[i,]
+    f <- ag_names(r)
+    g <- matrix(Z[,i],B,N)[,D$index[[i]],drop=FALSE]
+    u <- pmin(1-1e-15,pmax(1e-15,pnorm(g)))
+    X <- matrix(ag_quant(laws[[i]],as.vector(u)),B)
+    X <- ag_report(X,rules[[r$record]])
+    S <- ag_summary(X,f,offset)
+    colnames(S) <- paste(r$record,f,sep="/")
+    samples[[i]] <- S
+    layout[[i]] <- data.frame(record=r$record,field=f,index=i,
+                              observed=as.numeric(unlist(r[f])))
+  }
+  S <- do.call(cbind,samples)
+  map <- do.call(rbind,layout)
+  fit <- ag_normal(S,shrink)
+  stopifnot(all(map$observed+offset>0))
+  list(raw_mean=colMeans(exp(S))-offset,map=map,y=log(map$observed+offset),center=fit$center,cov=fit$cov,
+       overlap=D$overlap,latent=D$R,base_mean=vapply(laws,ag_raw,0,k=1),
+       count_loglik=ll,scale_free=is.null(partition) && length(rules)==0 && offset==0 &&
+         all(vapply(laws,function(d) d$w==0,TRUE)),
+       seed=seed,draws=B,shrink=shrink,offset=offset)
+}
+```
+
+## Parameter interface and shared calibration
+
+For a fixed-shape scale family, all positive sample means, SDs and
+quantiles multiply by the same scale. The simulated log summary vector
+therefore translates exactly. Retain its finite-sample centering and
+covariance rather than recomputing them at each scale. This property
+does not make the Gaussian density exact. Regenerate the kernel for
+changes of shape, absolute low component, detection limit, coded value or
+a jointly fitted count partition. An offset also breaks scale equivariance.
+
+Let A expand visit log means to summary coordinates. Given a latent
+trajectory eta, assay design H and calibration coefficient b, the center
+is offset + A(eta + H b). An independent normal calibration distribution
+with mean b0 and covariance C integrates to an added A H C H' A'.
+Use a shared coefficient for the same calibration across visits. With
+calibration from the same trial, estimate b jointly inside the model.
+Do not add a second likelihood for the derived ratios. Cross-cohort
+calibration requires stacking the blocks before marginalizing b.
+
+```{r engine-score}
+ag_scale <- function(fit) {
+  if (!isTRUE(fit$scale_free)) stop("Recompute at the proposed parameters")
+  k <- length(fit$base_mean)
+  A <- diag(k)[fit$map$index,,drop=FALSE]
+  colnames(A) <- names(fit$base_mean)
+  list(A=A,offset=fit$center-drop(A %*% log(fit$base_mean)),y=fit$y,V=fit$cov)
+}
+ag_score <- function(fit,eta=NULL,H=NULL,b=NULL,C=NULL) {
+  if (is.null(eta)) {
+    stopifnot(is.null(H),is.null(b),is.null(C))
+    return(fit$count_loglik+ag_logpdf(fit$y,fit$center,fit$cov))
+  }
+  m <- ag_scale(fit)
+  stopifnot(identical(names(eta),colnames(m$A)),all(is.finite(eta)))
+  center <- m$offset+drop(m$A %*% eta)
+  V <- m$V
+  if (!is.null(H)) {
+    stopifnot(identical(rownames(H),names(eta)),ncol(H)==length(b))
+    L <- m$A %*% H
+    center <- center+drop(L %*% b)
+    if (!is.null(C)) {
+      stopifnot(isSymmetric(C),nrow(C)==length(b),min(eigen(C,symmetric=TRUE)$values)>=-1e-10)
+      V <- V+L %*% C %*% t(L)
+    }
+  } else stopifnot(is.null(b),is.null(C))
+  ag_logpdf(m$y,center,V)
+}
+# Columns are shared scenarios. Rows must be conditionally independent blocks.
+ag_marginal <- function(log_density,mass) {
+  stopifnot(is.matrix(log_density),nrow(log_density)>0,!is.null(names(mass)),
+    identical(names(mass),colnames(log_density)),!anyDuplicated(names(mass)),
+    all(is.finite(mass) & mass>=0),abs(sum(mass)-1)<1e-8,
+    all(is.finite(log_density) | log_density == -Inf))
+  a <- log(mass)+colSums(log_density)
+  peak <- max(a)
+  if (!is.finite(peak)) return(list(loglik=-Inf,conditional_mass=mass*NA_real_))
+  ll <- peak+log(sum(exp(a-peak)))
+  list(loglik=ll,conditional_mass=exp(a-ll))
+}
+# Split into overall scale and contrasts without dropping their covariance.
+ag_contrasts <- function(fit) {
+  U <- diag(nrow(fit$map))
+  for (i in unique(fit$map$index)) {
+    ix <- which(fit$map$index==i)
+    j <- ix[fit$map$field[ix]=="mean"]
+    stopifnot(length(j)==1)
+    U[setdiff(ix,j),j] <- -1
+  }
+  list(y=drop(U %*% fit$y),center=drop(U %*% fit$center),
+       V=U %*% fit$cov %*% t(U),transform=U)
+}
+```
+
+For disjoint samples use distinct blocks. For a single shared partition
+the factorization is P(K) times f(S given K). The first term is binomial
+or multinomial. The second is simulated from the same sample conditional
+on the counts, with any associated visits generated from conditional
+Gaussian ranks. This assumes exchangeable participants, noninformative
+membership and continuous marginals at the partitioned visit. A second
+dependent partition requires a joint count model or withholding. A
+partition alone uses only the first term. Do not turn cumulative cutoffs
+from one partition into independent observations.
+
+
+## Cohort covariance at reference values
+
+Reference means and CVs define local test points, never fixed parameters
+for inference. An IQR-derived lognormal shape supplies a reference when
+an SD is absent. No SD is added to the observations. In particular the
+reported sample may contain substitutions, so the continuous pilot
+describes a working distribution of published summaries. It does not
+recover untreated activity, individual ranks, or the imputation process.
+The type 7 sample quantile is a working convention.
+
+```{r reference}
+ag_reference <- function(z,family="Lognormal") {
+  setNames(lapply(seq_len(nrow(z)),function(i) {
+    r <- z[i,]
+    cv <- r$sd/r$mean
+    if (!is.finite(cv)) {
+      stopifnot(family=="Lognormal")
+      cv <- sqrt(expm1((log(r$q3/r$q1)/(2*qnorm(.75)))^2))
+    }
+    ag_dist(r$mean,cv,family)
+  }),z$record)
+}
+ag_pairs <- function(fit,p) {
+  if (!nrow(p)) return(NULL)
+  a <- match(p$numerator_id,names(fit$base_mean))
+  b <- match(p$reference_id,names(fit$base_mean))
+  u <- which(fit$map$field=="mean")
+  V <- fit$cov[u,u,drop=FALSE]
+  ind <- diag(V)[a]+diag(V)[b]
+  data.frame(pair=p$pair_id,trial=p$trial_name,contrast=p$contrast,
+    numerator=p$numerator_id,reference=p$reference_id,
+    same_n=p$same_n,overlap=fit$overlap[cbind(a,b)],
+    se_joint=sqrt(ind-2*V[cbind(a,b)]),se_ind=sqrt(ind))
+}
+scenarios <- data.frame(label=c("central","weak","strong","rotated"),
+  rt=c(.5,.2,.8,.5),ra=c(.7,.3,.9,.7),rotate=c(FALSE,FALSE,FALSE,TRUE))
+kernels <- list()
+quality <- ratios <- list()
+for (i in seq_along(blocks)) {
+  z <- blocks[[i]]
+  key <- names(blocks)[i]
+  p <- subset(pairs,numerator_id %in% z$record)
+  stopifnot(all(p$reference_id %in% z$record))
+  laws <- ag_reference(z)
+  for (j in seq_len(nrow(scenarios))) {
+    s <- scenarios[j,]
+    fit <- ag_prepare(z,laws,B,seed+i,s$rt,s$ra,ag_ids(z,rotate=s$rotate))
+    if (s$label=="central") kernels[[key]] <- fit
+    eig <- eigen(cov2cor(fit$cov),symmetric=TRUE,only.values=TRUE)$values
+    tr <- ag_contrasts(fit)
+    ll <- ag_score(fit)
+    err <- max(abs(ll-c(ag_score(fit,log(fit$base_mean)),ag_logpdf(tr$y,tr$center,tr$V))))
+    stopifnot(err<1e-7,min(eig)>0)
+    quality[[length(quality)+1]] <- data.frame(block=key,scenario=s$label,
+      dimension=length(fit$y),min_eigen=min(eig),condition=max(eig)/min(eig),
+      log_density=ll,transform_error=err)
+    if (nrow(p)) ratios[[length(ratios)+1]] <- transform(ag_pairs(fit,p),scenario=s$label)
+  }
+}
+quality <- bind(quality)
+ratios <- transform(bind(ratios),relative_se=se_joint/se_ind)
+stopifnot(nrow(ratios)==nrow(pairs)*nrow(scenarios))
+tab(subset(quality,scenario=="central",select=-log_density),5)
+```
+
+The table below compares log ratio standard errors. The independent
+comparator sets off-diagonals to zero with the same marginal variances.
+Rotated subsets use the largest observed denominator as the hypothetical
+roster size. They do not represent a lower bound on overlap.
+
+```{r se-table}
+ratio_summary <- bind(lapply(split(ratios,ratios$scenario),function(p)
+  data.frame(scenario=p$scenario[1],pairs=nrow(p),unequal=sum(!p$same_n),
+    min_ratio=min(p$relative_se),median_ratio=median(p$relative_se),max_ratio=max(p$relative_se))))
+tab(ratio_summary)
+```
+
+## Tests of conditional sampling and calibration
+
+```{r conditional-tests}
+toy <- x[1:2,]
+toy$record <- c("A","B")
+toy$n <- c(48,40)
+toy$mean <- 10
+toy$sd <- 7
+toy$median <- NA_real_
+toy_laws <- ag_reference(toy)
+law <- toy_laws[[1]]
+part <- list(record="A",edges=c(0,5,10,Inf),counts=c(10,20,18),locked=FALSE,op="ge")
+check <- ag_prepare(toy,toy_laws,B,seed+101,partition=part)
+prob <- diff(ag_raw(law,0,part$edges))
+exact <- sum(part$counts*diff(ag_raw(law,1,part$edges))/prob)/sum(part$counts)
+vcond <- sum(part$counts*(diff(ag_raw(law,2,part$edges))/prob-
+                  (diff(ag_raw(law,1,part$edges))/prob)^2))/sum(part$counts)^2
+test_z <- unname((check$raw_mean[1]-exact)/sqrt(vcond/B))
+bin <- ag_partition(law,c(0,5,Inf),c(10,38),48,FALSE)
+blocked <- function(expr) inherits(try(force(expr),silent=TRUE),"try-error")
+stopifnot(abs(test_z)<5, is.finite(ag_score(check)),
+  abs(check$count_loglik-dmultinom(part$counts,prob=prob,log=TRUE))<1e-10,
+  abs(bin$ll-dbinom(38,48,1-ag_raw(law,0,5),log=TRUE))<1e-10,
+  blocked(ag_partition(law,c(0,5,Inf),c(10,38),48,TRUE)),
+  blocked(ag_scale(check)),
+  all(ag_report(matrix(c(.3,2,5),1),list(limit=1,below=0,indices=2,fixed=.9))==c(0,.9,5)))
+# A shared external log calibration has rank one across two visits.
+test <- ag_prepare(toy,toy_laws,B,seed+102)
+H <- matrix(1,2,1,dimnames=list(toy$record,"calibration"))
+eta <- log(test$base_mean)
+score <- ag_score(test,eta,H,0,matrix(.01))
+stopifnot(abs(score-ag_logpdf(test$y,test$center,test$cov+.01))<1e-9)
+joint_test <- ag_marginal(log(cbind(first=c(.3,.4),second=c(.5,.6))),c(first=.4,second=.6))
+stopifnot(abs(exp(joint_test$loglik)-(.4*.3*.4+.6*.5*.6))<1e-12,
+          abs(sum(joint_test$conditional_mass)-1)<1e-12)
+changed <- toy
+changed$mean <- toy$mean*c(1.2,.8)
+changed$sd <- toy$sd*c(1.2,.8)
+shift <- ag_prepare(changed,ag_reference(changed),B,seed+102)
+stopifnot(max(abs(shift$cov-test$cov))<1e-9,
+  abs(ag_score(test,log(shift$base_mean))-ag_logpdf(test$y,shift$center,shift$cov))<1e-8)
+tab(data.frame(expected=exact,simulated=check$raw_mean[1],MC_z=test_z,
+  log_count_mass=check$count_loglik,conditional_score=ag_score(check)))
+```
+
+
+## Independent simulation check
+
+Each year-five record supplies six design quantities at most, including
+the sample size and the available summary types. Stage 07 supplies
+candidate distributions. Treat each as a hypothetical data-generating
+law for a separate experiment. No simulated outcome substitutes for an
+observed outcome. The training simulations estimate a finite-sample
+center and covariance. Independent test simulations evaluate the same
+experiment. A scalar multiplier scales the entire distribution including
+any low interval. The experiment tests recovery of its log, with shape
+known and the true log multiplier set to zero.
+
+For a pair of summaries with covariance V, the GLS weight is proportional
+to inverse(V) times a vector of ones. Test the resulting nominal 95%
+interval against the same estimator built with diagonal V. Also compare
+the two joint log densities on identical test replicates. A second check
+evaluates the full summary ellipsoid using the chi-square reference and
+an independent simulation quantile. Simulation calibration applies to
+this particular law and sample size, without a guarantee under a change
+in shape, observation policy or fitted parameters.
+
+```{r pilot-functions}
+ag_from07 <- function(p) {
+  stopifnot(nrow(p)==1,p$preferred,p$purpose=="estimate")
+  if (p$model=="Gamma") return(ag_dist(p$a*p$b,1/sqrt(p$a),"Gamma"))
+  if (p$model=="Mixture") stopifnot(p$component=="uniform")
+  ag_dist(exp(p$a+p$b^2/2),sqrt(expm1(p$b^2)),p$model,p$weight,
+          if (p$model=="Mixture") p$value else 3)
+}
+ag_sample <- function(d,B,n,fields,cut,seed) {
+  set.seed(seed)
+  a <- if (d$family=="Gamma") rgamma(B*n,d$shape,scale=d$scale) else
+    rlnorm(B*n,d$mu,d$sigma)
+  if (d$w>0) {
+    i <- runif(length(a))<d$w
+    a[i] <- runif(sum(i),0,d$low)
+  }
+  a <- matrix(a,B,n)
+  list(S=ag_summary(a,fields),K=rowSums(a>=cut))
+}
+ag_interval <- function(resid,V) {
+  u <- solve(V,rep(1,ncol(V)))
+  se <- sqrt(1/sum(u))
+  est <- drop(resid %*% (u/sum(u)))
+  list(se=se,empirical=sd(est),cover=abs(est)<=qnorm(.975)*se)
+}
+ag_pilot <- function(train,test,d,n,cut) {
+  f <- c("mean","median")
+  a <- train$S[,f]
+  b <- test$S[,f]
+  V <- cov(a)
+  D <- diag(diag(V))
+  m <- colMeans(a)
+  r <- sweep(b,2,m,"-")
+  joint <- ag_interval(r,V)
+  naive <- ag_interval(r,D)
+  delta <- as.numeric(joint$cover)-as.numeric(naive$cover)
+  gain <- ag_logpdf(b,m,V)-ag_logpdf(b,m,D)
+  IF <- ag_if(d,n,colnames(train$S),cut)$cov
+  if (d$family=="Lognormal") {
+    sigma <- d$sigma
+    # A project index named pi may be present in an interactive session.
+    truth <- c(expm1(sigma^2),base::pi*sigma^2/2,
+               (stats::pnorm(sigma)-.5)*sqrt(2*base::pi)*sigma)/n
+    observed <- c(IF["mean","mean"],IF["median","median"],IF["mean","median"])
+    err <- abs(observed-truth)
+    if (any(!is.finite(err)) || any(err>=1e-9)) {
+      stop(sprintf("Lognormal covariance check failed (n=%d, sigma=%.8g). Absolute errors for mean, median and covariance: %s",
+                   n,sigma,paste(format(err,scientific=TRUE),collapse=", ")))
+    }
+  }
+  model <- ag_normal(train$S)
+  radii <- function(S) mahalanobis(S,model$center,model$cov)
+  rad <- radii(test$S)
+  mc <- function(y) sd(y)/sqrt(length(y))
+  data.frame(rho_if=cov2cor(IF)[f[1],f[2]],rho_sim=cov2cor(V)[1,2],
+    se_joint=joint$se,empirical_joint=joint$empirical,se_diag=naive$se,
+    empirical_diag=naive$empirical,coverage_joint=mean(joint$cover),
+    mcse_joint=mc(joint$cover),coverage_diag=mean(naive$cover),mcse_diag=mc(naive$cover),
+    gain_coverage=mean(delta),mcse_difference=mc(delta),gain_nats=mean(gain),mcse_nats=mc(gain),
+    full_gaussian=mean(rad<=qchisq(.95,ncol(train$S))),
+    full_empirical=mean(rad<=quantile(radii(train$S),.95)),
+    sd_if_variance_ratio=IF["sd","sd"]/model$cov["sd","sd"])
+}
+```
+
+## Count support from stage 08
+
+For each candidate, simulate paired summaries S and count K. Assign
+kernel weights proportional to exp(-distance^2 / (2 h^2)) using the
+Mahalanobis distance from the published log summaries. Zero the weight
+outside the stage 08 feasible integer set and renormalize. This is a
+local approximation to a conditional sample-count distribution, not a
+restriction on the population probability. Use only the summary-derived
+set. Its endpoints supply neither data nor an extra likelihood factor.
+The primary diagnostic bandwidth is 1, with 0.7 and 1.4 as sensitivity
+values. The distance and effective sample size flags are exploratory.
+Suppress the conditional estimate if the effective simulation size is
+below 100 or the observed summary radius exceeds the 99% chi-square
+reference. Keep the entire set for such cases. This check uses local
+plug-in parameters, so it does not provide an independent forecast score.
+
+```{r support}
+ag_support <- function(train,y,allowed,n,h=c(.7,1,1.4)) {
+  stopifnot(length(allowed)>0,all(allowed %in% 0:n))
+  S <- train$S
+  V <- cov(S)
+  dist <- mahalanobis(S,y,V)
+  radius <- mahalanobis(matrix(y,1),colMeans(S),V)
+  keep <- train$K %in% allowed
+  do.call(rbind,lapply(h,function(b) {
+    w <- numeric(nrow(S))
+    if (any(keep)) w[keep] <- exp(-.5*(dist[keep]-min(dist[keep]))/b^2)
+    ess <- if (sum(w)>0) sum(w)^2/sum(w^2) else 0
+    ok <- ess>=100 && radius<=qchisq(.99,length(y))
+    data.frame(bandwidth=b,feasible_min=min(allowed),feasible_max=max(allowed),
+      support_rate=mean(keep),radius2=radius,ess=ess,local_ok=ok,
+      conditional_fraction=if (ok) weighted.mean(train$K,w)/n else NA_real_)
+  }))
+}
+cases <- subset(rec$primary_models,record %in% review$year5_targets$record & cut==primary)
+stopifnot(!anyDuplicated(cases[c("record","model")]),all(table(cases$record,cases$model)==1),
+          setequal(cases$record,review$year5_targets$record),
+          setequal(cases$model,c("Gamma","Lognormal","Mixture")))
+pilot <- support <- benchmarks <- list()
+for (i in seq_len(nrow(cases))) {
+  u <- cases[i,]
+  r <- x[x$record==u$record,]
+  law <- ag_from07(subset(rec$parameters,fit_id==u$fit_id))
+  fields <- ag_names(r)
+  mask <- subset(bounds$sensitivity,record==u$record & op=="ge" & cut==primary)
+  stopifnot(nrow(r)==1,nrow(mask)==1,r$n==u$n,abs(1-ag_raw(law,0,primary)-u$prob)<1e-7)
+  allowed <- as.integer(strsplit(mask$feasible_counts,"|",fixed=TRUE)[[1]])
+  info <- u[c("trial","record","n","model","fit_id","prob")]
+  info$train_seed <- seed+200+2*i
+  info$test_seed <- info$train_seed+1
+  train <- ag_sample(law,V,r$n,fields,primary,info$train_seed)
+  test <- ag_sample(law,P,r$n,fields,primary,info$test_seed)
+  y <- log(as.numeric(unlist(r[fields])))
+  pilot[[i]] <- cbind(info,ag_pilot(train,test,law,r$n,primary))
+  benchmarks[[i]] <- list(info=info,analytic=ag_if(law,r$n,fields,primary),
+    finite=cov(cbind(train$S,proportion=train$K/r$n)))
+  evaluated <- ag_support(train,y,allowed,r$n)
+  support[[i]] <- cbind(info[rep(1,nrow(evaluated)),],evaluated)
+}
+pilot <- bind(pilot)
+support <- bind(support)
+# Join the held-out observation only after computing every diagnostic.
+held <- subset(singles,record %in% cases$record & cut==primary & op=="ge")
+stopifnot(all(held$locked),all(held$exact),!anyDuplicated(held$record),
+          all(held$n[match(support$record,held$record)]==support$n))
+support$observed_n <- held$lower_n[match(support$record,held$record)]
+support$use <- held$use[match(support$record,held$record)]
+tab(pilot[c("trial","model","rho_if","rho_sim","coverage_joint","coverage_diag",
+            "mcse_difference","gain_nats","full_gaussian","full_empirical")],4)
+```
+
+```{r paired-coverage, fig.height=4.3, fig.cap="Nominal 95% intervals for a common log multiplier with fixed shape. Bars show two Monte Carlo standard errors on either side. Separate simulations by study design and family."}
+at <- rev(seq_len(nrow(pilot)))
+cols <- c("#00695c","#b94c26")
+par(mar=c(4,13,2,1),las=1,mgp=c(2.2,.5,0),tcl=-.25)
+lim <- range(c(.95,pilot$coverage_joint+2*pilot$mcse_joint,pilot$coverage_diag-2*pilot$mcse_diag))
+plot(NA,xlim=100*lim+c(-1,1),ylim=c(.5,max(at)+1),xlab="Coverage (%)",
+     ylab="",yaxt="n",bty="n")
+axis(2,at=at,labels=paste(pilot$trial,pilot$model,sep="  /  "),tick=FALSE,cex.axis=.87)
+abline(h=at,col="#e0e9ed")
+abline(v=95,col="#738597",lty=2)
+for (i in 1:2) {
+  what <- c("joint","diag")[i]
+  p <- 100*pilot[[paste0("coverage_",what)]]
+  e <- 200*pilot[[paste0("mcse_",what)]]
+  segments(p-e,at,p+e,at,col=cols[i],lwd=2)
+  points(p,at,col=cols[i],pch=c(16,17)[i],cex=1.1)
+}
+legend("topleft",legend=c("Joint covariance","Diagonal covariance"),col=cols,
+       pch=c(16,17),horiz=TRUE,bty="n",cex=.87)
+```
+
+```{r support-results}
+tab(subset(support,bandwidth==1,select=c(trial,model,n,feasible_min,feasible_max,
+    prob,ess,local_ok,conditional_fraction,observed_n,use)))
+```
+
+The HOPE-B comparison refers to the activity subset with a conditional
+link to the published categories. The full enrolled cohort has a
+different denominator. No observed count was used for fitting here.
+
+
+## Estimating shape and level together
+
+A second experiment profiles the lognormal log-SD on a fixed grid.
+For each grid point simulate summaries at population mean one with common
+random numbers. Translation by log mean is exact for that family. At a
+fixed shape the synthetic log density is quadratic in log mean, with
+curvature 1' inverse(V) 1. Maximize this quadratic analytically before
+profiling shape. The statistic for a proposed log mean is twice the
+difference between the unrestricted and restricted profile maxima. The
+covariance determinant varies with shape and must stay in the objective.
+All available means, SDs, medians and quartiles enter here.
+
+The nominal confidence set inverts the one-degree chi-square test.
+An independent calibration batch at the generating lognormal shape gives
+an oracle benchmark for the critical value. This benchmark uses knowledge
+of the simulation truth. It is not an operational interval. Apply the
+same fitted family and the same benchmark cutoff to Gamma and mixture
+draws as a misspecification test. No choice of family uses test results.
+
+```{r profile}
+ag_grid <- function(n,fields,grid,B,seed,family="Lognormal",level=.95) {
+  stopifnot(all(diff(grid)>0),min(grid)>0)
+  stopifnot(family %in% c("Lognormal","Gamma"),level>0,level<1)
+  set.seed(seed)
+  idx <- seq_len(B)
+  rank <- ceiling((B+1)*level)
+  stopifnot(rank<=B)
+  if (family=="Lognormal") {
+    Z <- ag_order(rbind(matrix(rnorm(n*B),B),matrix(rnorm(n*B),B)))
+  }
+  lapply(grid,function(s) {
+    X <- if (family=="Lognormal") exp(s*Z-s^2/2) else
+      matrix(rgamma(2*n*B,shape=1/s^2,scale=s^2),2*B)
+    S <- ag_summary(X,fields,sorted=family=="Lognormal")
+    f <- ag_normal(S[idx,,drop=FALSE])
+    rad <- mahalanobis(S[-idx,,drop=FALSE],f$center,f$cov)
+    list(shape=s,center=f$center,cov=f$cov,family=family,level=level,
+         critical=sort(rad,partial=rank)[rank])
+  })
+}
+ag_profile <- function(Y,bank,null=0,independent=FALSE) {
+  stopifnot(is.matrix(Y),all(is.finite(Y)),length(null)==1)
+  best <- restricted <- rep(-Inf,nrow(Y))
+  estimate <- index <- numeric(nrow(Y))
+  for (j in seq_along(bank)) {
+    g <- bank[[j]]
+    stopifnot(identical(colnames(Y),names(g$center)))
+    V <- if (independent) diag(diag(g$cov),ncol(Y)) else g$cov
+    u <- solve(V,rep(1,ncol(Y)))
+    bhat <- drop(sweep(Y,2,g$center,"-") %*% u)/sum(u)
+    logmax <- ag_logpdf(Y-bhat,g$center,V)
+    take <- logmax>best
+    estimate[take] <- bhat[take]
+    index[take] <- j
+    best <- pmax(best,logmax)
+    restricted <- pmax(restricted,logmax-.5*sum(u)*(bhat-null)^2)
+  }
+  data.frame(lr=2*(best-restricted),estimate=estimate,
+    shape=vapply(bank,function(g) g$shape,0)[index],edge=index %in% c(1,length(bank)))
+}
+shape_grid <- exp(seq(log(.12),log(2.5),length.out=61))
+shape_results <- banks <- list()
+for (k in seq_along(review$year5_targets$record)) {
+  key <- review$year5_targets$record[k]
+  z <- x[x$record==key,]
+  fields <- ag_names(z)
+  bank <- ag_grid(z$n,fields,shape_grid,B,seed+300+k)
+  banks[[key]] <- bank
+  info <- subset(pilot,record==key)
+  a <- ag_reference(z)[[1]]
+  anchor <- ag_sample(a,P,z$n,fields,primary,seed+400+k)$S-log(a$m)
+  for (diag_only in c(FALSE,TRUE)) {
+    cal <- ag_profile(anchor,bank,independent=diag_only)
+    cutoff <- unname(quantile(cal$lr,.95,type=1))
+    for (j in seq_len(nrow(info))) {
+      u <- info[j,]
+      law <- ag_from07(subset(rec$parameters,fit_id==u$fit_id))
+      Y <- ag_sample(law,P,z$n,fields,primary,u$test_seed)$S-log(ag_raw(law,1))
+      out <- ag_profile(Y,bank,independent=diag_only)
+      keep <- out$lr<=qchisq(.95,1)
+      shape_results[[length(shape_results)+1]] <- data.frame(trial=u$trial,
+        truth=u$model,working="Lognormal",diagonal=diag_only,
+        coverage=mean(keep),mcse=sd(keep)/sqrt(P),oracle_cutoff=cutoff,
+        benchmark=mean(out$lr<=cutoff),bias_log_mean=mean(out$estimate),
+        rmse=sqrt(mean(out$estimate^2)),boundary=mean(out$edge))
+    }
+  }
+}
+shape_results <- bind(shape_results)
+tab(shape_results[,c("trial","truth","diagonal","coverage","mcse","benchmark","rmse","boundary")],4)
+```
+
+MC standard errors throughout condition on the simulation training bank.
+The two experiments reuse test draws for paired comparisons. High overlap
+or a poorly conditioned covariance warrants checking seed stability,
+reduced summary sets and regularization. Positive definiteness alone
+does not establish calibration.
+
+
+## Distribution uncertainty by test inversion
+
+This companion confidence set checks the dependence on a single chosen
+law. It has no additional likelihood weight. Let S be the log summaries
+and a the log population mean. For each candidate shape j, simulate at
+mean one and estimate center m and covariance V in a training batch.
+Use an independent batch of size B to calibrate the squared radius
+of S about m in the metric inverse(V). The critical value is order
+statistic ceiling((B+1) times 0.95). For each observed S solve
+
+    (S - m - a 1)' inverse(V) (S - m - a 1) <= critical.
+
+The solution is empty or an interval. Take the union over shapes and
+families, retaining gaps. Calibration uses the simulated empirical tail,
+without a chi-square approximation. At a fixed candidate law on the grid,
+the rank argument follows from exchangeability of the calibration radii
+and the new radius at the true a conditional on the training batch.
+The union contains the true candidate's interval. Coverage at that law
+is at least the rank divided by B+1 over calibration and test draws.
+This statement requires an independently fixed grid and the correct
+reporting model. It does not extend to off-grid truths, substituted
+observations, the mixture stress test, or unknown longitudinal overlap.
+
+The two grids index lognormal log-SD and Gamma CV. No simulated truth is
+inserted into the grids. Report exact union membership, the empty-set
+frequency and mean outer span on the log scale among nonempty sets.
+The span includes any interior gaps. Larger sets trade precision for
+coverage. An empty result flags a lack of fit across all candidates.
+The profile test and the projected set answer different inferential
+questions. Both are diagnostics for the later Bayesian analysis.
+
+```{r projected-sets}
+ag_project <- function(Y,bank,null=0,intervals=FALSE) {
+  stopifnot(is.matrix(Y),length(null)==1,nrow(Y)>0,length(bank)>0)
+  lo <- rep(Inf,nrow(Y))
+  hi <- -lo
+  covered <- rep(FALSE,nrow(Y))
+  pieces <- list()
+  for (j in seq_along(bank)) {
+    g <- bank[[j]]
+    stopifnot(identical(colnames(Y),names(g$center)))
+    u <- solve(g$cov,rep(1,ncol(Y)))
+    mid <- drop(sweep(Y,2,g$center,"-") %*% u)/sum(u)
+    room <- g$critical-mahalanobis(Y-mid,g$center,g$cov)
+    ok <- room>=0
+    h <- sqrt(pmax(0,room)/sum(u))
+    lo[ok] <- pmin(lo[ok],mid[ok]-h[ok])
+    hi[ok] <- pmax(hi[ok],mid[ok]+h[ok])
+    covered <- covered | (ok & abs(mid-null)<=h)
+    if (intervals && any(ok)) pieces[[length(pieces)+1]] <-
+      data.frame(row=which(ok),family=g$family,shape=g$shape,
+                 lower=mid[ok]-h[ok],upper=mid[ok]+h[ok])
+  }
+  if (intervals) return(do.call(rbind,pieces))
+  data.frame(covered=covered,empty=lo>hi,span=ifelse(lo<=hi,hi-lo,NA_real_))
+}
+projection <- list()
+for (k in seq_along(banks)) {
+  key <- names(banks)[k]
+  z <- x[x$record==key,]
+  fields <- ag_names(z)
+  ga <- ag_grid(z$n,fields,shape_grid,B,seed+500+k,"Gamma")
+  ln <- banks[[key]]
+  banks[[key]] <- c(ln,ga)
+  info <- subset(pilot,record==key)
+  for (j in seq_len(nrow(info))) {
+    u <- info[j,]
+    law <- ag_from07(subset(rec$parameters,fit_id==u$fit_id))
+    Y <- ag_sample(law,P,z$n,fields,primary,u$test_seed)$S-log(ag_raw(law,1))
+    for (family in c("Lognormal","Gamma","Union")) {
+      bank <- switch(family,Lognormal=ln,Gamma=ga,Union=banks[[key]])
+      res <- ag_project(Y,bank)
+      projection[[length(projection)+1]] <- data.frame(trial=u$trial,
+        truth=u$model,grid=family,coverage=mean(res$covered),mcse=sd(res$covered)/sqrt(P),
+        empty=mean(res$empty),mean_span=mean(res$span,na.rm=TRUE))
+    }
+  }
+}
+projection <- bind(projection)
+tab(projection,4)
+```
+
+
+## Evidence compatibility at year five
+
+Retain each shape-specific interval for inspection. The number of shapes
+with a nonempty interval is grid dependent. It is neither a posterior
+probability nor a model weight. These working checks treat the positive
+continuous model as the distribution of reported activity. They are not
+clinical confidence limits after accounting for imputation. In particular
+the GENEr8-1 endpoint includes imputed window summaries.
+
+```{r evidence-projection}
+pieces <- compatibility <- list()
+for (key in names(banks)) {
+  z <- x[x$record==key,]
+  Y <- log(as.matrix(z[ag_names(z)]))
+  pc <- ag_project(Y,banks[[key]],intervals=TRUE)
+  if (nrow(as.data.frame(pc))>0) pieces[[key]] <- transform(pc,record=key,trial=z$trial)
+  compatibility[[key]] <- data.frame(record=key,trial=z$trial,
+    grid=c("Lognormal","Gamma"),tested=length(shape_grid),
+    retained=c(sum(pc$family=="Lognormal"),sum(pc$family=="Gamma")))
+}
+compatibility <- bind(compatibility)
+pieces <- if (length(pieces)) bind(pieces) else data.frame(record=character())
+tab(compatibility)
+```
+
+## Prediction interface
+
+For future conditional predictive means and variances on a common scale,
+use iterated total variance. The first between-group component is the
+weighted variance of conditional means for the first grouping variable.
+Each finer partition contributes the increase in explained variance.
+The final two components capture within-cell variation of conditional
+means and expected conditional variance. A correlated mixing distribution
+makes attribution order dependent. Report the order, repeat in reverse,
+and use the same joint prediction draws. Group labels must represent
+scientific scenarios, not unique Monte Carlo indices. The function does
+not infer probabilities or calibration priors from the diagnostic grid.
+
+```{r prediction-interface}
+ag_variance <- function(draws,groups=c("distribution","trajectory","assay")) {
+  stopifnot(!anyDuplicated(groups),all(groups %in% names(draws)),
+    all(c("weight","location","variance") %in% names(draws)),
+    !anyNA(draws[groups]),all(is.finite(draws$location)),
+    all(is.finite(draws$variance) & draws$variance>=0),
+    all(is.finite(draws$weight) & draws$weight>=0),sum(draws$weight)>0)
+  draws <- draws[draws$weight>0,,drop=FALSE]
+  w <- draws$weight/sum(draws$weight)
+  y <- draws$location
+  m <- sum(w*y)
+  total <- sum(w*((y-m)^2+draws$variance))
+  previous <- rep(m,length(y))
+  out <- numeric(length(groups))
+  for (j in seq_along(groups)) {
+    g <- interaction(draws[groups[seq_len(j)]],drop=TRUE)
+    current <- ave(w*y,g,FUN=sum)/ave(w,g,FUN=sum)
+    out[j] <- sum(w*(current-previous)^2)
+    previous <- current
+  }
+  out <- c(out,sum(w*(y-previous)^2),sum(w*draws$variance))
+  stopifnot(abs(sum(out)-total)<1e-9*(1+total))
+  data.frame(component=c(groups,"within_cell","conditional_noise"),variance=out,
+             fraction=if (total>0) out/total else NA_real_)
+}
+demo <- expand.grid(distribution=1:2,trajectory=1:2,assay=1:2)
+demo <- transform(demo,weight=trajectory+assay,location=distribution*trajectory+assay,variance=.5)
+stopifnot(abs(sum(ag_variance(demo)$variance)-
+              sum(ag_variance(demo,c("assay","trajectory","distribution"))$variance))<1e-9)
+```
+
+## Decision for model development
+
+Use full within-sample dependence and compare dependence scenarios.
+Use separate observation rules where censoring, coding, annual windows or
+carry-forward alter the estimand. A covariance bank estimated at reported
+summaries is for diagnosis only. Rebuild each candidate on its admissible
+training sources. Do not treat a pilot CV as known in the primary fit.
+For continuous scale families a later model may marginalize over a
+shape grid with proper prior masses by log-sum-exp of log mass plus
+log density. Shared shapes require summing the relevant log densities
+before marginalization. Retain the log determinant. With an absolute
+mixture floor or coded outcomes, update the observation model as scale
+changes. Use a common observed vector and transformation across candidate
+densities. A change of offset requires the corresponding Jacobian.
+
+No validation count, contrast, projection or bound is an extra
+observation. Overlap, reporting assumptions and model family require
+sensitivity analysis. The small cohorts require separate calibration
+before primary inference. This stage does not estimate treatment effects,
+predict long-term activity or assign posterior variance percentages.
+
+## Reproducible outputs
+
+```{r save}
+input_manifest <- data.frame(snapshot=id,stage04_sha256=sha(f04),stage05a_sha256=sha(f05a),
+  stage06_sha256=sha(f06),stage06a_sha256=sha(f06a),stage07_sha256=sha(f07),
+  stage08_sha256=sha(f08),stage08a_sha256=sha(f08a),primary_cut=primary,seed=seed,
+  block_draws=B,training_draws=V,test_draws=P,grid_draws_per_batch=B,
+  status="reference_and_simulation_only")
+run_summary <- data.frame(item=c("Study families","Cohort blocks","Reference records",
+  "Observed summary coordinates","Paired contrasts with zero extra weight",
+  "Held band rows","Held threshold checks","Positive definite covariance matrices",
+  "Design by distribution experiments","Test replicates per experiment"),
+  value=c(length(unique(x$family)),length(blocks),nrow(x),
+          sum(quality$dimension[quality$scenario=="central"]),nrow(pairs),nrow(count_bank),
+          nrow(singles),sum(quality$min_eigen>0),nrow(pilot),P))
+tab(run_summary)
+out <- path("data","interim","09_aggregate_likelihood",id)
+dir.create(out,showWarnings=FALSE,recursive=TRUE)
+dir.create(path("R"),showWarnings=FALSE,recursive=TRUE)
+engine <- path("R",paste0("09_aggregate_likelihood_",id,".R"))
+functions09 <- c("ag_dist","ag_raw","ag_pdf","ag_quant","ag_if","ag_names","ag_order",
+  "ag_summary","ag_report","ag_logpdf","ag_normal","ag_ids","ag_design","ag_partition",
+  "ag_prepare","ag_scale","ag_score","ag_marginal","ag_contrasts","ag_reference","ag_pairs","ag_from07",
+  "ag_sample","ag_interval","ag_pilot","ag_support","ag_grid","ag_profile","ag_project","ag_variance")
+tmp <- tempfile(fileext=".R")
+dump(functions09,file=tmp,envir=environment(),control="keepInteger")
+env <- new.env(parent=asNamespace("stats"))
+sys.source(tmp,envir=env)
+stopifnot(setequal(ls(env),functions09),
+  abs(env$ag_score(kernels[[1]])-ag_score(kernels[[1]]))<1e-9)
+copied <- file.copy(tmp,engine,overwrite=TRUE)
+stopifnot(copied,sha(tmp)==sha(engine))
+unlink(tmp)
+input_manifest$engine_sha256 <- sha(engine)
+tables <- list(input_manifest=input_manifest,run_summary=run_summary,routing=d,
+  reference_records=x,block_plan=plan,scenarios=scenarios,quality=quality,
+  paired_contrasts=pairs,ratio_se=ratios,ratio_summary=ratio_summary,
+  held_bands=count_bank,held_thresholds=singles,conditional_support=support,
+  scale_pilot=pilot,shape_pilot=shape_results,projection_pilot=projection,
+  compatibility=compatibility,shape_intervals_log_mean=pieces,
+  conditional_test=data.frame(expected=exact,simulated=check$raw_mean[1],mc_z=test_z))
+result <- c(tables,list(reference_kernels=kernels,benchmarks=benchmarks,shape_banks=banks,
+  stage06a_inputs=review$year3_inputs,stage06a_targets=review$year5_targets,
+  stage08a_inputs=late$stage09_blocks,stage08a_variants=late$stage09_variants,
+  stage08a_forecast=late$forecast_members,stage08a_scenarios=late$forecast_scenarios))
+for (nm in names(tables)) write.csv(tables[[nm]],file.path(out,paste0(nm,".csv")),
+                                    row.names=FALSE,na="",fileEncoding="UTF-8")
+saveRDS(result,file.path(out,"aggregate_likelihood.rds"),version=3)
+writeLines(capture.output(sessionInfo()),file.path(out,"sessionInfo.txt"))
+files <- c(paste0(names(tables),".csv"),"aggregate_likelihood.rds","sessionInfo.txt")
+sums <- vapply(file.path(out,files),sha,"")
+writeLines(paste(sums,files,sep="  "),file.path(out,"SHA256SUMS"))
+stopifnot(identical(readRDS(checked("09_aggregate_likelihood","aggregate_likelihood.rds")),result))
+```
+
+Outputs are in `data/interim/09_aggregate_likelihood/` under the chosen
+snapshot. Source the generated versioned R file in `R/` for later model
+development after verifying its hash against the manifest.
+
+## Method references
+
+1. T. S. Ferguson. [Asymptotic joint distribution of sample mean and a sample quantile](https://www.math.ucla.edu/~tom/papers/unpublished/meanmed.pdf).
+2. M. Brautigam and M. Kratz. [On the dependence between functions of quantile and dispersion estimators](https://arxiv.org/abs/1904.11871).
+3. L. F. Price, C. C. Drovandi, A. Lee and D. J. Nott. [Bayesian synthetic likelihood](https://doi.org/10.1080/10618600.2017.1302882). Journal of Computational and Graphical Statistics, 2018.
+

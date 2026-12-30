@@ -1,0 +1,587 @@
+---
+title: "DURA-GT | 08A Longitudinal cohort review"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE,
+  fig.width = 9, fig.height = 4.8, dpi = 130, out.width = "100%")
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (is.null(input)) params <- list(snapshot_id = "v1")
+id <- params$snapshot_id
+stopifnot(grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id))
+cfg <- readRDS(path("config", "project.rds"))
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+checked <- function(stage, name) {
+  dir <- path("data", "interim", stage, id)
+  f <- file.path(dir, name)
+  sums <- readLines(file.path(dir, "SHA256SUMS"))
+  expected <- substr(sums[trimws(substring(sums, 65)) == name], 1, 64)
+  if (!identical(sha(f), expected)) stop("Checksum mismatch for ", f)
+  f
+}
+f04 <- checked("04_quality_audit", "audited.rds")
+f05a <- checked("05A_source_adjudication", "adjudicated.rds")
+f06a <- checked("06A_validation_cohort_review", "cohort_review.rds")
+f07 <- checked("07_distribution_reconstruction", "distribution_reconstruction.rds")
+f08 <- checked("08_partial_identification", "partial_identification.rds")
+z <- readRDS(f04)
+u <- readRDS(f05a)
+w <- readRDS(f06a)
+v <- readRDS(f07)
+b <- readRDS(f08)
+m <- b$input_manifest
+stopifnot(m$snapshot == id, m$status == "empirical_bounds",
+          m$stage04_sha256 == sha(f04), m$stage05a_sha256 == sha(f05a),
+          m$stage06a_sha256 == sha(f06a), m$stage07_sha256 == sha(f07),
+          v$input_manifest$stage06a_sha256 == sha(f06a),
+          w$input_manifest$stage05a_sha256 == sha(f05a))
+tab <- function(x) knitr::kable(x, format = "html", row.names = FALSE,
+                              col.names = gsub("_"," ",names(x)))
+one <- function(x) {
+  stopifnot(length(x) == 1L, !is.na(x))
+  x
+}
+```
+
+<style>
+body { max-width: 1070px; margin: 34px auto; padding: 0 4%; font: 16px/1.52 system-ui,sans-serif; color: #17344a; }
+h1 { font-size: 1.85em; } h2 { font-size: 1.3em; margin-top: 1.8em; border-top: 2px solid #10776f; padding-top: .65em; }
+a { color: #086760; } table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 90%; }
+th, td { padding: .42em .65em; border-bottom: 1px solid #d6e1e5; }
+th { background: #184458; color: white; } tr:nth-child(even) { background: #f1f7f8; }
+</style>
+
+## Evidence and scope
+
+This targeted review fixes the analysis roles of two study families before
+stage 09. It preserves upstream releases and creates a separately versioned
+overlay. Source-specific values below are transcriptions. The script checks
+local file identities and reconciles them with earlier extraction tables.
+External decisions and numeric extracts are embedded for offline rendering.
+No numerical forecast is fitted here.
+
+```{r evidence}
+reviewed <- c(
+  F05 = "aa3cc06cf93734f8ca38bea2dcf68eea2fe37a89304a103ee192a1cbbf6acb35",
+  F13 = "01b063d98fb6fad8acc5f1d51fba02573087f317f3b0979d410a24f50f89478b",
+  F19 = "6c7d7ad812a63a6bb644dfde0420784f052af4fc24922a6228517b8b8399bf35",
+  F32 = "4be02214294db58a868fda5a1fdde4e6a393f66b4a61d0be74bd09c774c7199e",
+  F37 = "84425b316dcf857e1dd74dfc67c7ad7bbf740cfbefaed8f92ce926e1deaf552f",
+  F50 = "9cdac37a1a86eafe1c09e94ca1b298a2194a80792d4f2f350f897b41b6d09f88",
+  F51 = "1fa3db670ecd49196729be173d4265de53a4d7326592ac87f53f7e31ddebd223",
+  F56 = "e12cd7d8266c2b58f10f4c621412efa5eda0a9749e823038f13f78306db0de2d")
+src <- z$sources[match(names(reviewed), z$sources$source_id), ]
+files <- setNames(path(cfg$frozen, id, src$frozen_path), names(reviewed))
+stopifnot(identical(vapply(files, sha, ""), reviewed), all(src$sha256 == reviewed))
+registry <- lapply(files[c("F50","F51","F56")], jsonlite::read_json)
+stopifnot(all(vapply(registry, function(x) x$protocolSection$identificationModule$nctId, "") ==
+                c("NCT02576795","NCT03307980","NCT02484092")))
+doc <- function(code, name) {
+  r <- registry[[code]]
+  nct <- r$protocolSection$identificationModule$nctId
+  docs <- r$documentSection$largeDocumentModule$largeDocs
+  stopifnot(sum(vapply(docs, function(x) x$filename == name, TRUE)) == 1)
+  paste0("https://cdn.clinicaltrials.gov/large-docs/", substring(nct,10), "/", nct, "/", name)
+}
+external <- data.frame(
+  source = c("SPK_SAP","SPK_ASH","BMN_SAP","BMN_PROT","P20","P21","S24"),
+  locator = c("2019 dosing SAP, dose escalation and section 10.2",
+    "George et al. 2019, Blood abstract 3347, Methods",
+    "2019 SAP sections 11.1 and 17.1, printed pp. 16 and 27-28",
+    "Amendment 10, 2021, section 12.9.2, printed p. 104",
+    "Pasi et al. 2020, Results and Fig 2",
+    "Pasi et al. 2021, FVIII activity and statistical methods",
+    "Symington et al. 2024, six-year report, Fig 3 and Results"),
+  url = c(doc("F56","SAP_000.pdf"),
+    "https://ashpublications.org/blood/article/134/Supplement_1/3347/423714/",
+    doc("F50","SAP_001.pdf"), doc("F50","Prot_000.pdf"),
+    paste0("https://doi.org/", c("10.1056/NEJMoa1908490","10.1111/hae.14391","10.1111/hae.14936"))),
+  pdf_sha256 = c("0875f40dbe670615191b32bf64143f4f1813e9dcb1ca6b2ca0a28579647be9ab", NA,
+    "0dd5a7aac553dd70b7da317147af10f33b97e04d794fa58bdbcbe6d1371f82e9",
+    "6f37857982cff279942351558fc0bf4e392de0b3a26b94bc76597503d8c91bc4", NA, NA,
+    "cfcbfff6ab3f7e535c82da98cc5e09214c706d262bab90c87b72bf644f7cc326"),
+  frozen_v1 = FALSE)
+external$pdf_origin <- ifelse(is.na(external$pdf_sha256), NA_character_, external$url)
+external$pdf_origin[external$source == "S24"] <- paste0("https://api.repository.cam.ac.uk/",
+  "server/api/core/bitstreams/93b663b6-cfd7-4ff8-85f2-68b7ecc108a5/content")
+a <- subset(u$activity, clinical & trial_name %in% c("SPK-9001","270-201"))
+stopifnot(!any(a$blocked | a$hold), !anyDuplicated(a$activity_id))
+th <- subset(z$threshold, cohort_id %in% a$cohort_id)
+tab(external[c("source","locator")])
+```
+
+## SPK-9001 | annual FIX activity
+
+The initial study enrolled 15 treated participants. Fourteen consented to
+the extension. Figure 1B of F13 uses those 14 even in the first year.
+For each participant take exp(mean(log(valid FIX))) within the year for
+positive values, then summarize those participant geometric means with an
+arithmetic mean and a between-participant SD. The final analysis used
+available observations without missing-value imputation. No new rule for
+zero values, minimum draw count or unreported individual visit dates is
+assumed. The vector-derived dosing SAP describes 96 hours for conventional
+products and up to 168 hours for extended half-life products. Do not apply
+those dosing rules to extension measurements without confirmation.
+
+```{r spk}
+fix <- subset(v$analysis_input, trial == "SPK-9001")
+fix <- fix[order(fix$year), ]
+initial <- subset(a, source_id == "F56")
+n0 <- one(unique(initial$n_cohort))
+ne <- one(unique(a$n_cohort[a$source_id == "F13"]))
+stopifnot(all(fix$year == 1:6), nrow(fix) == 6, all(fix$source == "F13"),
+  all(fix$n == c(14,14,14,13,13,11)), all(fix$mean == c(23.4,24.7,22.9,22.3,22.6,26.1)),
+  all(fix$sd == c(10.30,14.37,13.72,13.05,16.11,17.38)),
+  n0 == 15, ne == n0 - 1, all(fix$within == "geometric_mean"),
+  all(fix$unit == "percent_normal"), all(fix$mean_type == "arithmetic"),
+  all(fix$reagent == "Actin FSL" & fix$assay == "OSA"),
+  all(grepl("no_time_training", fix$restriction)))
+spk <- fix[c("record","trial","family","cohort","source","assay","reagent","unit","year",
+             "n","mean","sd","within","mean_type","restriction")]
+spk$start_week <- c(12, 52 * head(spk$year,-1) + 1)
+spk$end_week <- 52 * spk$year
+spk$window_basis <- c("F13 Fig 1B and SPK_ASH", rep("F13 p. 3518, annual split of weeks 53-156",2),
+                      rep("Derived 52-week labels, F13 Fig 1B and F19 schedule",3))
+spk$visit_schedule <- c("Initial study", rep("13 weeks +/- 2",2),
+                        rep("26-week contacts, telephone alternating with site",3))
+spk$actual_last_sample_day <- NA_integer_
+spk$lab <- "Central OSA, Actin FSL, BCS XP"
+spk$available_pct <- 100 * spk$n / ne
+spk$visit_model <- FALSE
+spk$calendar_training <- FALSE
+spk$annual_block <- TRUE
+spk$locator <- "F13 pp. 3518-3521, Fig 1B and F19 p. 1"
+spk_flow <- data.frame(event = c("Treated","Enrolled in extension","Withdrew after Y3",
+  "Lost during Y5","Withdrew during Y6","Completed Y6"),
+  n = c(n0,ne,1,1,1,tail(spk$n,1)), source = "F13 p. 3519")
+stopifnot(ne - sum(spk_flow$n[3:5]) == tail(spk$n,1))
+spk_checks <- subset(th, source_id == "F13" & threshold_operator == "gt")
+stopifnot(nrow(spk_checks) == 2, all(spk_checks$n_total == tail(spk$n,1)),
+          all(spk_checks$n_above[match(c(5,40), spk_checks$threshold_value_std)] == c(11,3)))
+spk_checks <- spk_checks[c("threshold_id","source_id","threshold_operator","threshold_value_std",
+                            "n_above","n_total")]
+spk_checks$use <- "Held out, strict greater than, percent normal"
+tab(spk[c("year","start_week","end_week","n","mean","sd","available_pct")])
+```
+
+The annual index starts at infusion. The year 1 activity window begins at
+week 12. The report explicitly spans weeks 53-156 for years 2 and 3.
+Later weekly boundaries are nominal. A contact schedule does not establish
+the date of a blood draw. One withdrawal after year 3, one loss during
+year 5 and another withdrawal during year 6 explain the completion count.
+A partial year with measurements still contributes. Do not use the number
+of completers as every year's denominator. Keep the 15-person peak and
+steady-state results, the pooled six-year value and the earlier F32
+interim estimate (year 6, n = 7) outside the annual likelihood.
+
+## 270-201 | dose and release mapping
+
+The database codes for the dose arms differ from cohort numbering in
+the early article. Link by dose and verify N before using an arm. The
+week 13-16 endpoint is the median across participants of within-window
+medians. It supports a distinct early window and threshold check.
+
+```{r doses}
+e <- subset(a, source_id == "F50")
+dose <- as.numeric(sub("BMN 270 ([^ ]+) .*", "\\1", e$dose_label))
+names(dose) <- e$cohort_id
+cid <- function(x) one(names(dose)[dose == x])
+lo <- cid(4e13)
+hi <- cid(6e13)
+link <- subset(th, source_id == "F50" & threshold_operator == "ge" & threshold_value_std == 5)
+ix <- match(e$cohort_id, link$cohort_id)
+early <- data.frame(record = e$activity_id, cohort = e$cohort_id, dose_vg_kg = unname(dose),
+  start_week = e$window_start, end_week = e$window_end, assay = e$assay_std,
+  n = e$n_analyzed, median = e$median_std, q1 = e$q1_std, q3 = e$q3_std,
+  ge5 = link$n_above[ix], count_id = link$threshold_id[ix], source = "F50",
+  role = ifelse(e$n_analyzed == 1, "singleton_context", "early_window_only"))
+stopifnot(nrow(early) == 4, !anyNA(ix), all(early$n == link$n_total[ix]),
+  all(early$n[order(dose)] == c(1,1,6,7)), all(early$ge5[order(dose)] == c(0,0,5,7)),
+  all(early$assay == "CSA"), all(early$start_week == 13 & early$end_week == 16))
+tab(early[c("cohort","dose_vg_kg","n","median","q1","q3","ge5","role")])
+```
+
+### Early evidence
+
+F37 Table 6 supplies both assays at years 1 to 5 for the 6E13 group.
+Table 23 supplies the 4E13 comparisons and alternate 6E13 windows.
+P21 supplies the year 4 pair for 4E13 and confirms the 6E13 year 5
+results. A missing 6E13 year 4 sample arose from laboratory error,
+with a reported day 1429-1484 window. One participant returned at year 5.
+Keep Table 23 versions and P20 as cross-checks when a preferred version
+exists. A carried-forward measurement does not add an independent draw.
+
+```{r early-series}
+row <- function(cohort, source, locator, assay, week, n, mean, sd, median,
+                minimum = NA_real_, maximum = NA_real_, role = "candidate",
+                definition = "year_end", rule = "not separately established") {
+  data.frame(cohort = cohort, source = source, locator = locator, assay = assay,
+    week = week, n = n, mean = mean, sd = sd, median = median,
+    minimum = minimum, maximum = maximum, role = role, definition = definition, rule = rule)
+}
+yr <- 52 * (1:5)
+hn <- c(7,7,7,6,7)
+h_rule <- c("Year-end summary differs from W49-52",
+  "Possible carry-forward overlap with Table 23", "Reported year end",
+  "Lab error, one outside window", "Confirmed by P21")
+t6 <- rbind(
+  row(hi,"F37","p.52 Table 6","CSA",yr,hn,c(64.3,36.4,32.7,24.2,11.6),
+      c(36,26.3,32.8,24.7,12.2),c(60.3,26.2,19.9,16.4,8.2),
+      c(12.5,3.9,4.1,2.7,0),c(126.6,86,100.1,71.2,35),rule = h_rule),
+  row(hi,"F37","p.52 Table 6","OSA",yr,hn,c(103.8,59,52.3,35.4,18.7),
+      c(62.4,44.7,54.2,34.2,17.5),c(88.6,45.7,29.8,23.4,15.7),
+      c(20.2,6,5.2,5.8,3),c(217.5,144.9,166.9,100.2,53.3),rule = h_rule))
+t23 <- rbind(
+  row(lo,"F37","p.89 Table 23","CSA",c(26,52,76,104,156),6,
+      c(18,21.1,20.6,12.3,9.9),c(8.7,12.3,15.4,8.2,9),
+      c(18,23.8,21.3,11.6,7.9),c(3.9,1.5,0,0,0),c(26.9,36.5,39.3,22.4,22.4),
+      c("interim","candidate","interim","locf_only","candidate"),
+      c("W23-26","W49-52","W76","W104","W156"),
+      c("Window median","Window median","Window median","Two LOCF","Visit summary")),
+  row(hi,"F37","p.89 Table 23","CSA",c(26,52,76,104,156,208),7,
+      c(71,63.6,53.9,36.4,32.7,21.3),c(41.6,36.5,31.2,26.3,32.8,23.9),
+      c(61.2,60.3,50.2,26.2,19.9,14.7),c(6.8,12.5,6.8,3.9,4.1,2.7),
+      c(121.6,126.6,106.5,86,100.1,71.2),
+      c("interim","replacement","interim","locf_only","duplicate","replacement"),
+      c("W23-26","W49-52","W76","W104","W156","W208"),
+      c("One at W28","Window median","All at W80","One LOCF","Same as Table 6",
+        "Different N from Table 6")))
+p21 <- row(lo,"P21","FVIII activity, Y4",c("CSA","OSA"),208,6,c(5.6,9.5),
+           c(5.6,7),c(4.8,7.5),rule = "No missing-data imputation reported")
+# Earlier publication uses a different below-limit substitution.
+p20 <- rbind(
+  row(hi,"P20","Results and Fig 2","CSA",yr[1:3],7,c(64,36,33),NA_real_,c(60,26,20)),
+  row(hi,"P20","Results and Fig 2","OSA",yr[1:3],7,c(104,59,52),NA_real_,c(89,46,30)),
+  row(lo,"P20","Results and Fig 2","CSA",yr[1:2],c(6,NA),c(21,15),NA_real_,c(23,13)),
+  row(lo,"P20","Results and Fig 2","OSA",yr[1:2],c(6,NA),c(31,23),NA_real_,c(32,24)))
+p20$role <- "publication_check"
+p20$rule <- "Reported group N not substituted for unverified visit N"
+supp <- rbind(t6, t23, p21, p20)
+supp$dose_vg_kg <- unname(dose[supp$cohort])
+supp$unit <- "IU_dL"
+supp$year <- supp$week / 52
+supp$record <- with(supp, paste("A8",cohort,assay,week,source,
+  ifelse(locator == "p.89 Table 23","T23","end"),sep="_"))
+supp$substitute <- with(supp, ifelse(locator == "p.52 Table 6",0,
+  ifelse(source == "P20",ifelse(assay == "CSA",1.5,.5),NA_real_)))
+supp$lloq <- with(supp, ifelse(locator == "p.52 Table 6",ifelse(assay == "CSA",3,1),NA_real_))
+supp$analysis_day_min <- supp$analysis_day_max <- NA_integer_
+supp$window_basis <- "Nominal time only"
+for (j in seq_len(nrow(supp))) {
+  r <- supp[j, ]
+  pair <- if (r$locator == "p.52 Table 6" && r$year == 4) c(1429,1484) else
+    if (r$locator == "p.89 Table 23") switch(r$definition,
+      "W23-26" = c(159,186), "W49-52" = c(341,368), "W76" = c(519,546),
+      "W104" = c(715,742)) else if (r$locator == "p.52 Table 6" && r$year == 5) c(1800,1841)
+  if (length(pair)) {
+    supp$analysis_day_min[j] <- pair[1]
+    supp$analysis_day_max[j] <- pair[2]
+    supp$window_basis[j] <- if (r$locator == "p.52 Table 6" && r$year == 4)
+      "Reported analysis window" else "2019 SAP reference, check actual exceptions"
+  }
+}
+supp$window_basis[supp$cohort == hi & supp$week %in% c(26,76)] <-
+  "SAP differs from reported timing, use rule field"
+cand <- subset(supp, role == "candidate")
+stopifnot(!anyDuplicated(supp$record), !anyDuplicated(cand[c("cohort","assay","year")]),
+  all(cand$n <= early$n[match(cand$cohort,early$cohort)]),
+  all(is.finite(cand$sd) & cand$sd > 0 & cand$median > 0),
+  all(cand$mean >= cand$minimum & cand$mean <= cand$maximum, na.rm = TRUE),
+  all(cand$sd^2 <= cand$n * cand$mean^2))
+tab(subset(supp, assay == "CSA" & role %in% c("candidate","locf_only"),
+           select = c(cohort,year,source,n,mean,sd,median,role,rule)))
+```
+
+The 2019 analysis plan describes within-window medians, a 72-hour
+exogenous FVIII exclusion, a zero substitution and retests. Its later
+six-week windows do not directly label W156 and W208. Do not substitute
+those windows for every published year-end definition. The P20 figure
+uses 1.5 and 0.5 IU/dL for below-limit CSA and OSA values respectively.
+F37 Table 6 reports zero substitution with assay limits of 3 and 1.
+The W208 minimum of 2.7 is retained as printed. Do not impose a hard
+gap in support or borrow any of these limits for the late visits.
+
+## Late measurements and participant flow
+
+F05 reports end-of-year visit summaries of available activity. The
+protocol schedules central CSA and OSA at W312 and W364 with four weeks
+of visit tolerance in either direction. Measurements occur every 26 weeks
+late in follow-up. A scheduled visit range is not a verified draw date.
+Missing measurements were not imputed. Exclude values after prophylaxis
+restart under the published rule. Earlier representative values in the
+larger cohorts form a separate sensitivity estimand.
+
+```{r late}
+late <- subset(a, source_id == "F05")
+late <- data.frame(record = late$activity_id, cohort = late$cohort_id,
+  assay = late$assay_std, week = late$time_value, n = late$n_analyzed,
+  mean = late$mean_std, median = late$median_std, sd = late$sd_std,
+  source = late$source_id, role = ifelse(late$alternate,"prior_value_sensitivity","target"),
+  locator = ifelse(late$alternate,"p.1143 section 3.4","p.1144 Fig 2"))
+# CSA denominators for the preceding visits are corroborated retrospectively
+# by F05 Fig 2. Do not infer separate OSA denominators from cohort sizes.
+prior <- data.frame(record = paste0("S24_",rep(c(hi,lo),each = 2),"_",c("CSA","OSA")),
+  cohort = rep(c(hi,lo),each = 2), assay = c("CSA","OSA"), week = rep(c(312,260),each = 2),
+  n = c(7,NA,5,NA), mean = c(9.8,17,7.6,13), median = c(5.6,12.8,7.1,14.7),
+  sd = NA_real_, source = "S24", role = "preceding_visit", locator = "Fig 3 and F05 Fig 2")
+endpoints <- rbind(late,prior)
+endpoints$year <- endpoints$week / 52
+endpoints$dose_vg_kg <- unname(dose[endpoints$cohort])
+endpoints$unit <- "IU_dL"
+endpoints$n_basis <- with(endpoints, ifelse(source == "F05",
+  ifelse(assay == "CSA", "F05 section 3.4", "Assumed common N with CSA, not independently confirmed"),
+  ifelse(assay == "CSA","F05 annual change panel, retrospective","Visit N unverified")))
+endpoints$scheduled_half_width_weeks <- with(endpoints,
+  ifelse(role == "prior_value_sensitivity", NA, ifelse(year >= 6, 4, 2)))
+endpoints$training <- FALSE
+endpoints$direct_calendar_use <- FALSE
+endpoints$score_mean <- with(endpoints, source == "F05" & role == "target" & assay == "CSA")
+endpoints$intermediate_check <- with(endpoints, source == "S24" & cohort == hi & assay == "CSA")
+endpoints$score_density <- FALSE
+flow <- data.frame(cohort = c(hi,lo), dose_vg_kg = c(6e13,4e13), year = c(7,6),
+  enrolled = early$n[match(c(hi,lo),early$cohort)], retained = c(7,5),
+  lost = c(0,1), prior_restart_excluded = c(2,1), analyzed = c(5,4),
+  basis = c("Two returns during Y7 at W338 and W361",
+            "Lost after W288 and earlier temporary prophylaxis from W238"),
+  source = "F05 sections 3.1 and 3.3, Fig 2, S24 Results")
+flow$analyzed_pct <- 100 * flow$analyzed / flow$enrolled
+flow$retained_pct <- 100 * flow$retained / flow$enrolled
+targets <- subset(endpoints, score_mean)
+stopifnot(nrow(targets) == 2, all(flow$enrolled - flow$lost == flow$retained),
+  all(flow$retained - flow$prior_restart_excluded == flow$analyzed),
+  all(targets$n == flow$analyzed[match(targets$cohort, flow$cohort)]),
+  all(is.na(late$sd)), all(late$week == 52 * flow$year[match(late$cohort,flow$cohort)]))
+target_key <- function(x) paste(x$cohort, x$assay, x$role)
+expected <- data.frame(cohort = c(hi,hi,lo,lo,hi,lo), assay = c("CSA","OSA","CSA","OSA","CSA","CSA"),
+  role = rep(c("target","prior_value_sensitivity"), c(4,2)), n = c(5,5,4,4,7,6),
+  mean = c(16.2,23.9,6.7,12.6,12.6,5.2), median = c(10.3,19.4,7.2,13.4,5.1,4.5))
+j <- match(target_key(expected),target_key(late))
+stopifnot(!anyNA(j), !anyDuplicated(target_key(late)), all(late$n[j] == expected$n),
+          all(late$mean[j] == expected$mean), all(late$median[j] == expected$median))
+tab(flow[c("cohort","year","enrolled","retained","lost","prior_restart_excluded","analyzed","analyzed_pct")])
+tab(endpoints[c("cohort","year","assay","role","n","mean","median","source")])
+```
+
+### Attrition and endpoint choice
+
+The lower-dose group had one loss after week 288 (last CSA 2.9 IU/dL).
+The temporary restart in year 5 did not persist into year 6. The analysis
+count follows the published exclusion history, not the number currently
+receiving prophylaxis. The larger-N summaries include earlier values and
+are not measurements of every participant at the final visit. The final
+OSA means and medians are explicit in Fig 2. Their denominators follow
+the reviewed assay pairing, without separate participant-level confirmation.
+
+```{r contrasts}
+sensitivity <- subset(endpoints, role == "prior_value_sensitivity")
+bridge <- subset(endpoints, role == "preceding_visit" & assay == "CSA")
+ix <- match(targets$cohort, sensitivity$cohort)
+iy <- match(targets$cohort, bridge$cohort)
+contrast <- data.frame(cohort = targets$cohort, previous_year = bridge$year[iy],
+  previous_mean = bridge$mean[iy], previous_n = bridge$n[iy], target_year = targets$year,
+  target_mean = targets$mean, target_n = targets$n, alternative_mean = sensitivity$mean[ix],
+  alternative_n = sensitivity$n[ix], delta_IU_dL = targets$mean - sensitivity$mean[ix],
+  relative_change_pct = 100 * (targets$mean / bridge$mean[iy] - 1))
+stopifnot(all(contrast$previous_year + 1 == contrast$target_year),
+          all(round(contrast$relative_change_pct) == ifelse(contrast$cohort == hi,65,-12)))
+tab(contrast)
+```
+
+The last two means refer to different analysis sets. Their contrast is
+descriptive and does not measure within-person change. Do not reconstruct
+individual outcomes by subtracting totals. The F05 most-recent categories
+cover seven and five participants. They cannot validate the visit-specific
+means for five and four participants.
+
+## Stage 09 routing and temporal validation
+
+The routing rules apply only to these two families. Replace their default
+activity selection with this overlay. Retain other families under their
+own reviews. Fit a distinct annual FIX observation model to the
+participant geometric means. At a given year, model the reported mean
+and SD jointly. Use a working dependence structure across years and
+sensitivity to unknown overlap. An instantaneous activity trajectory
+requires measurement times or an explicit within-year observation model.
+
+Use the two 270-201 cohorts as small-sample extensions. The default
+nominal year-end block uses CSA. Match OSA within dose and visit for
+assay-aware sensitivity only, without independent weighting. Medians
+share participants with the mean and SD. Incorporate them only in a
+joint summary model. Keep counts out of fitting. No endpoint-specific
+SD is recovered from the slope or by pooling doses.
+
+```{r routing}
+# One row per cohort and visit in the default observation blocks.
+obs <- function(x, kind) {
+  data.frame(record = x$record, cohort = x$cohort, source = x$source,
+    year = x$year, assay = x$assay, unit = x$unit, n = x$n, mean = x$mean, sd = x$sd,
+    median = if ("median" %in% names(x)) x$median else NA_real_,
+    observation = kind, joint_summary = "mean_sd", include_counts = FALSE,
+    strict_calendar = FALSE, stringsAsFactors = FALSE)
+}
+spk09 <- obs(spk, "annual_participant_GM")
+bmn09 <- obs(subset(cand, assay == "CSA"), "dose_specific_year_end")
+osa <- obs(subset(cand, assay == "OSA"), "matched_assay_sensitivity")
+default <- rbind(spk09, bmn09)
+default$trial <- ifelse(default$cohort %in% spk$cohort,"SPK-9001","270-201")
+default$family <- a$family_id[match(default$cohort,a$cohort_id)]
+default$cluster <- paste(default$family,default$cohort,sep = "_")
+default$strict_time_training <- FALSE
+default$paired_assay_key <- paste(default$cohort,default$year,sep = "_")
+osa$paired_assay_key <- paste(osa$cohort,osa$year,sep = "_")
+osa$csa_record <- default$record[match(osa$paired_assay_key, default$paired_assay_key)]
+stopifnot(!anyNA(osa$csa_record), all(osa$n == default$n[match(osa$csa_record,default$record)]),
+  !anyNA(default$family), !anyDuplicated(default$paired_assay_key),
+  all(is.finite(default$sd) & default$sd > 0 & default$n > 1),
+  all(!default$record %in% endpoints$record), all(!default$include_counts))
+# Point-visit likelihood code must skip the annual block until supported.
+routing <- data.frame(record = a$activity_id, trial = a$trial_name, cohort = a$cohort_id,
+  source = a$source_id, restriction = a$restrictions, prior_07 = a$activity_id %in% v$analysis_input$record,
+  prior_08 = a$activity_id %in% b$summary_inputs$record, use = "context")
+routing$use[routing$record %in% spk$record] <- "separate_annual_block"
+routing$use[routing$record %in% subset(early,n > 1)$record] <- "early_quantile_check"
+routing$use[routing$record %in% targets$record] <- "withheld_CSA_target"
+routing$use[routing$record %in% subset(late,assay == "OSA")$record] <- "withheld_OSA_check"
+routing$use[routing$record %in% sensitivity$record] <- "historical_value_sensitivity"
+routing$default_point_fit <- FALSE
+count_bank <- th[c("threshold_id","cohort_id","source_id","n_total","threshold_operator",
+                   "threshold_value_std","n_category","n_above","unit_std")]
+count_bank$use <- ifelse(count_bank$source_id == "F05", "most_recent_only",
+                  ifelse(count_bank$source_id == "F56", "dosing_context","held_out"))
+count_bank$likelihood_weight <- 0
+for (k in c(hi,lo)) {
+  g <- subset(count_bank, source_id == "F05" & cohort_id == k)
+  stopifnot(sum(g$n_category) == one(unique(g$n_total)),
+    one(unique(g$n_total)) == flow$retained[flow$cohort == k],
+    one(unique(g$n_total)) != flow$analyzed[flow$cohort == k])
+}
+# Never combine scenario variants in one likelihood.
+default$scenario <- ifelse(default$trial == "SPK-9001","annual_index","nominal_year_end")
+default$possible_locf <- default$cohort == hi & default$year == 2
+default$confirmed_locf_n <- NA_integer_
+strict_variant <- subset(default, cohort == hi & year < 5 & year != 2)
+strict_variant$scenario <- "omit_Y2_and_Y5"
+locf_variant <- subset(default, cohort == lo)
+locf_variant$scenario <- "T23_Y2_LOCF"
+y2 <- obs(subset(supp, role == "locf_only" & cohort == lo), "LOCF_sensitivity")
+y2$trial <- "270-201"
+y2$family <- a$family_id[match(y2$cohort,a$cohort_id)]
+y2$cluster <- paste(y2$family,y2$cohort,sep = "_")
+y2$strict_time_training <- FALSE
+y2$paired_assay_key <- paste(y2$cohort,y2$year,sep = "_")
+y2$scenario <- "T23_Y2_LOCF"
+y2$possible_locf <- TRUE
+y2$confirmed_locf_n <- 2L
+variants <- rbind(strict_variant,locf_variant,y2)
+stopifnot(!anyDuplicated(variants[c("scenario","cohort","year")]))
+tab(default[c("trial","cohort","year","assay","n","mean","sd","observation")])
+```
+
+### Forecast splits
+
+The nominal five-year scenario uses the five published 6E13 year-end
+summaries. A 2019 reference window extends to day 1841, beyond five
+elapsed years. The exact end of the published year 5 window is unverified.
+The conservative high-dose sensitivity excludes years 2 and 5.
+Table 23 flags one carried value in the high-dose year 2 estimate, which
+matches Table 6 numerically. Its status is flagged in the default block.
+The low-dose year 2 estimate with two carried values enters a separate
+sensitivity analysis. Neither scenario certifies calendar-time
+availability. A distinct analysis may use the observed 4E13 years 1, 3
+and 4 for a year 6 check. Exclude its year 5 bridge from training. Reserve
+the 6E13 year 6 result as an intermediate check and never update the year
+7 forecast with it. Compare point errors by dose and release. These
+results have no direct dispersion estimates for observation-level scoring.
+
+```{r splits}
+make_split <- function(training, target, cutoff, label) {
+  x <- subset(training, cohort == target$cohort & year <= cutoff)
+  stopifnot(nrow(target) == 1, nrow(x) >= w$input_manifest$minimum_visits,
+            !anyDuplicated(x$year), all(x$year < target$year), !target$record %in% x$record)
+  data.frame(split = label, cohort = x$cohort, origin_year = cutoff,
+    record = x$record, input_year = x$year, target = target$record, target_year = target$year,
+    assay = x$assay, publication_time_certified = FALSE, strict_elapsed = FALSE)
+}
+high7 <- subset(targets, cohort == hi)
+low6 <- subset(targets, cohort == lo)
+high6 <- subset(bridge, cohort == hi)
+splits <- rbind(make_split(default,high7,5,"6E13_Y5_to_Y7"),
+  make_split(default,high6,5,"6E13_Y5_to_Y6"),
+  make_split(default,low6,4,"4E13_Y4_to_Y6"),
+  make_split(strict_variant,high7,4,"6E13_omit_Y2_Y5"),
+  make_split(default,high7,4,"6E13_omit_Y5"),
+  make_split(subset(variants,scenario == "T23_Y2_LOCF"),low6,4,"4E13_with_LOCF"))
+# Annual-index comparison has a distinct endpoint definition.
+annual_split <- make_split(default,subset(spk,year == 6),5,"SPK_annual_Y5_to_Y6")
+splits <- rbind(splits,annual_split)
+stopifnot(!any(splits$record %in% endpoints$record),
+          !anyDuplicated(splits[c("split","record")]),
+          all(splits$input_year <= splits$origin_year & splits$origin_year < splits$target_year))
+splits <- splits[order(splits$split,splits$input_year), ]
+plans <- do.call(rbind,lapply(split(splits,splits$split), function(x)
+  data.frame(split = x$split[1], years = paste(x$input_year,collapse = ", "),
+    visits = nrow(x), target = x$target[1], target_year = x$target_year[1],
+    strict_calendar = FALSE)))
+tab(plans)
+```
+
+Apply split membership before fitting any calibration, hierarchy or stacking
+model. A nominal split restricts reported years, without implying that an
+early release existed at the forecast origin. Rebuild any pooled estimates
+from the permitted evidence alone. The SPK annual series is ineligible for
+standard point-visit validation. Both late 270-201 targets condition on
+observed status. Neither is an all-treated year-end mean.
+
+## Release
+
+```{r release}
+status <- c("Source documents verified in v1" = length(files),
+  "Additional targeted references" = nrow(external),
+  "Previously extracted clinical activity rows reviewed" = nrow(routing),
+  "SPK annual FIX summaries" = nrow(spk09),
+  "SPK point-visit inputs" = sum(spk$visit_model),
+  "270-201 registry dose groups" = nrow(early),
+  "270-201 selected early CSA means with SD" = nrow(bmn09),
+  "270-201 paired OSA sensitivity rows" = nrow(osa),
+  "270-201 possible LOCF overlap in default block" = sum(default$possible_locf),
+  "Separate CSA targets from the last report" = nrow(targets),
+  "Late target rows in 270-201 training" = sum(splits$record %in% endpoints$record),
+  "Eligible calendar-time splits" = sum(plans$strict_calendar))
+summary08a <- data.frame(item = names(status), value = unname(status))
+manifest <- data.frame(snapshot = id, stage04_sha256 = sha(f04), stage05a_sha256 = sha(f05a),
+  stage06a_sha256 = sha(f06a), stage07_sha256 = sha(f07), stage08_sha256 = sha(f08),
+  code_sha256 = if (is.null(input)) NA_character_ else sha(input),
+  status = "separate_annual_and_dose_specific_blocks", replaces_full_database = FALSE)
+result <- list(input_manifest = manifest, run_summary = summary08a,
+  frozen_sources = src[c("source_id","file_name","source_url","sha256")],
+  external_sources = external, original_routing = routing, threshold_routing = count_bank,
+  spk_annual = spk, spk_flow = spk_flow, spk_checks = spk_checks,
+  bmn_registry = early, bmn_early_versions = supp, bmn_endpoints = endpoints,
+  bmn_flow = flow, bmn_contrasts = contrast, stage09_blocks = default,
+  stage09_assay_sensitivity = osa, stage09_variants = variants, forecast_members = splits,
+  forecast_scenarios = plans)
+out <- path("data", "interim", "08A_longitudinal_cohort_review", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+dest <- file.path(out, "longitudinal_review.rds")
+saveRDS(result, dest, version = 3)
+stopifnot(identical(readRDS(dest),result))
+csv <- file.path(out, paste0(names(result), ".csv"))
+for (i in seq_along(result))
+  write.csv(result[[i]], csv[i], row.names = FALSE, na = "", fileEncoding = "UTF-8")
+artifacts <- c(dest,csv)
+writeLines(paste(vapply(artifacts,sha,""),basename(artifacts),sep = "  "),
+           file.path(out,"SHA256SUMS"))
+capture.output(sessionInfo(),file = path(cfg$logs,paste0("08A_session_",id,".txt")))
+if (is.null(input)) print(summary08a,row.names = FALSE) else tab(summary08a)
+```

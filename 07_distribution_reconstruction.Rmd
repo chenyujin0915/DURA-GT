@@ -1,0 +1,739 @@
+---
+title: "DURA-GT | 07 Distribution reconstruction"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+  primary_cut: 5
+  low_upper: 3
+  max_weight: 0.5
+  scenario_weights:
+    value: [0.05, 0.10, 0.20]
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE,
+                      fig.width = 9, fig.height = 5, dpi = 130, out.width = "100%")
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (is.null(input)) params <- list(snapshot_id = "v1", primary_cut = 5, low_upper = 3,
+  max_weight = .5, scenario_weights = c(.05, .10, .20))
+id <- params$snapshot_id
+primary <- params$primary_cut
+low <- params$low_upper
+cap <- params$max_weight
+weights <- sort(unique(unlist(params$scenario_weights)))
+stopifnot(length(id) == 1L, grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id),
+          low > 0, primary > 0, cap > 0, cap < 1, all(weights > 0 & weights <= cap))
+cfg <- readRDS(path("config", "project.rds"))
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+checked <- function(stage, name) {
+  dir <- path("data", "interim", stage, id)
+  f <- file.path(dir, name)
+  sums <- readLines(file.path(dir, "SHA256SUMS"))
+  expected <- substr(sums[trimws(substring(sums, 65)) == name], 1, 64)
+  if (!identical(sha(f), expected)) stop("Checksum mismatch for ", f)
+  f
+}
+f04 <- checked("04_quality_audit", "audited.rds")
+f05a <- checked("05A_source_adjudication", "adjudicated.rds")
+f06a <- checked("06A_validation_cohort_review", "cohort_review.rds")
+z <- readRDS(f04)
+u <- readRDS(f05a)
+w <- readRDS(f06a)
+info <- w$input_manifest
+stopifnot(info$snapshot == id, info$status == "reconstruction_with_temporal_restrictions",
+          info$stage04_sha256 == sha(f04), info$stage05a_sha256 == sha(f05a),
+          u$input_manifest$stage04_sha256 == sha(f04))
+cuts <- sort(unique(c(z$threshold_bounds$cut_ge, w$hope_bounds$cut, primary)))
+stopifnot(all(is.finite(cuts)), all(cuts > 0))
+tab <- function(x, digits = 3) knitr::kable(x, row.names = FALSE, format = "html",
+  digits = digits, col.names = gsub("_", " ", names(x)))
+bind <- function(x) {
+  y <- do.call(rbind, x)
+  rownames(y) <- NULL
+  y
+}
+grouped <- function(x, keys, f) {
+  stopifnot(nrow(x) > 0, !anyNA(x[keys]))
+  key <- do.call(paste, c(x[keys], sep = "\r"))
+  bind(lapply(split(seq_len(nrow(x)), key), function(i)
+    cbind(x[i[1], keys, drop = FALSE], f(x[i, , drop = FALSE]))))
+}
+```
+
+<style>
+body { max-width: 1070px; margin: 34px auto; padding: 0 4%; font: 16px/1.52 system-ui,sans-serif; color: #17344a; }
+h1 { font-size: 1.85em; } h2 { font-size: 1.3em; margin-top: 1.8em; border-top: 2px solid #10776f; padding-top: .65em; }
+a { color: #086760; } table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 90%; }
+th, td { padding: .42em .65em; border-bottom: 1px solid #d6e1e5; }
+th { background: #184458; color: white; } tr:nth-child(even) { background: #f1f7f8; }
+</style>
+
+## Analysis population
+
+Estimate the proportion at or above each threshold from summaries of the
+same visit. Hold all activity bands and equivalent counts out of fitting.
+An estimate represents the reported participant-level summary, including
+the trial's aggregation, substitution and imputation rules. No output
+from this script is a prospective or time-held-out prediction.
+
+```{r inputs}
+a <- subset(u$activity, clinical & primary_candidate & phase == "post_infusion" &
+              measure_type == "absolute")
+gate <- u$target_status
+stopifnot(!any(a$blocked | a$hold | a$alternate), !anyDuplicated(a$activity_id),
+          all(a$target_id %in% gate$target_id[gate$primary_candidate & !gate$source_choice_needed]))
+focal <- w$reconstruction
+# Replace the reviewed full-cohort assay series, keeping other assays and subgroups.
+key <- function(cohort, assay) paste(cohort, assay, sep = "|")
+replace <- key(a$cohort_id, a$assay_std) %in% key(focal$cohort_id, focal$assay)
+stopifnot(all(a$activity_id[replace] %in% focal$activity_origin),
+          all(na.omit(focal$activity_origin) %in% u$activity$activity_id[u$activity$primary_candidate]))
+co <- z$cohort
+ix <- match(focal$cohort_id, co$cohort_id)
+stopifnot(!anyNA(ix), all(co$cohort_type[ix] == "full_cohort"))
+x <- a[!replace, ]
+base <- data.frame(record = x$activity_id, trial = x$trial_name, cohort = x$cohort_id,
+  source = x$source_id, assay = x$assay_std, reagent = x$reagent_std, unit = x$unit_std,
+  visit = x$time_label, year = x$nominal_year, window = x$window_type, within = x$within_person,
+  n = x$n_analyzed, mean_type = x$mean_type, mean = x$mean_std, sd = x$sd_std,
+  median = x$median_std, q1 = x$q1_std, q3 = x$q3_std, blq = x$blq_policy,
+  substitute = x$blq_value_std, restart = x$restart_policy, restriction = x$restrictions,
+  scope = ifelse(x$role_05a == "subgroup_context", "context", "other"))
+gi <- match(focal$record, w$gen_windows$record)
+is_g <- !is.na(gi)
+reviewed_rows <- data.frame(record = focal$record, trial = focal$trial, cohort = focal$cohort_id,
+  source = focal$source_id, assay = focal$assay, reagent = "unreported", unit = focal$unit,
+  visit = focal$visit, year = focal$year, window = ifelse(is_g, "visit_window", "point"),
+  within = focal$within_person, n = focal$n, mean_type = "arithmetic", mean = focal$mean,
+  sd = focal$sd, median = focal$median, q1 = focal$q1, q3 = focal$q3,
+  blq = ifelse(is_g, "zero", "unreported"), substitute = ifelse(is_g, 0, NA_real_),
+  restart = ifelse(is_g, w$gen_windows$restart[gi], "uncontaminated"),
+  restriction = "06A_reconstruction_only", scope = "focal")
+# The earlier EMA version is fitted and scored separately.
+orig <- subset(w$gen_ema, use == "replacement_only")
+alt <- reviewed_rows[match(paste0("W", orig$week), reviewed_rows$visit), ]
+stopifnot(nrow(alt) == 1L, alt$assay == "CSA", alt$n == orig$n)
+alt$record <- orig$record
+alt$source <- unique(reviewed_rows$source[reviewed_rows$record %in% w$gen_ema$record])
+alt$scope <- "replacement_only"
+alt[c("mean", "sd", "median")] <- orig[c("mean", "sd", "median")]
+alt$q1 <- alt$q3 <- NA_real_
+records <- rbind(reviewed_rows, base, alt)
+# Preserve reviewed metadata even for assays and subgroups outside the focal series.
+au <- w$activity_review
+ai <- match(records$record, au$activity_id)
+revised <- !is.na(ai) & records$scope %in% c("other", "context")
+records$window[revised] <- au$reviewed_window[ai[revised]]
+records$within[revised] <- au$reviewed_within[ai[revised]]
+records$restart[revised] <- au$reviewed_restart[ai[revised]]
+fi <- match(records$record, focal$record)
+records$median_source <- ifelse(is.na(fi), records$source, focal$median_source[fi])
+records$original_unit <- ifelse(is.na(fi), records$unit, focal$unit_original[fi])
+oi <- match(records$record, a$activity_id)
+records$assay_lloq <- a$lloq_std[oi]
+records$reporting_cut <- NA_real_
+records$imputation <- a$imputation_rule[oi]
+records$n_zero <- a$n_zero[oi]
+records$n_blq <- a$n_blq[oi]
+wi <- match(records$record, w$gen_windows$record)
+gw <- !is.na(wi)
+records$assay_lloq[gw] <- w$gen_windows$lloq_assay[wi[gw]]
+records$reporting_cut[gw] <- w$gen_windows$reporting_cut[wi[gw]]
+records$imputation[gw] <- paste(w$gen_windows$missing_rule[wi[gw]],
+  records$imputation[gw], sep = " | ")
+records$imputation <- sub(" [|] (NA)?$", "", records$imputation)
+records$restart[records$scope == "replacement_only"] <- "Verify separately in earlier release"
+ci <- match(records$cohort, co$cohort_id)
+records$family <- co$family_id[ci]
+records$product <- co$product_id[ci]
+records$cohort_type <- co$cohort_type[ci]
+records$timing_use <- FALSE
+stopifnot(!anyNA(ci), !anyDuplicated(records$record),
+          all(records$unit %in% c("IU_dL", "percent_normal")),
+          !any(records$record %in% w$plot_decisions$target_id))
+records$eligible <- with(records, n > 1 & assay %in% c("OSA", "CSA") &
+  scope != "context" & !grepl("no_assay_model", restriction) & mean_type != "geometric")
+records$moments <- with(records, eligible & mean_type == "arithmetic" &
+  is.finite(mean) & mean > 0 & is.finite(sd) & sd > 0)
+records$quartiles <- with(records, eligible & is.finite(q1) & is.finite(q3) & is.finite(median) &
+  q1 > 0 & q1 <= median & median <= q3 & q1 < q3)
+records$mean_median <- with(records, eligible & mean_type == "arithmetic" &
+  is.finite(mean) & is.finite(median) & mean > median & median > 0)
+records$route <- with(records, ifelse(moments, "moments", ifelse(quartiles, "quartiles",
+  ifelse(mean_median, "mean_median", "unavailable"))))
+records$reason <- with(records, ifelse(route != "unavailable", "fit",
+  ifelse(n <= 1, "singleton", ifelse(scope == "context", "context_only",
+  ifelse(assay == "unknown", "unknown_assay", ifelse(mean_type == "geometric", "geometric_group_mean",
+  ifelse(is.finite(sd) & sd == 0, "zero_SD", "inadequate_summaries")))))))
+records$small_n <- records$n < 10
+fit_input <- subset(records, route != "unavailable")
+stopifnot(all(focal$record %in% fit_input$record), all(fit_input$n > 1))
+flow <- as.data.frame(table(records$scope, records$reason), responseName = "records")
+names(flow)[1:2] <- c("scope", "decision")
+tab(subset(flow, records > 0))
+```
+
+The analysis retains the original numerical units except for the HOPE-B
+series reviewed in 06A. Thresholds on percent-normal rows stay on that scale.
+The arithmetic mean of participant-specific geometric means is eligible as
+an annual or interval summary. A group geometric mean with an unspecified
+spread cannot supply arithmetic moments. Preserve singleton and zero-SD
+records in the ledger without fitting a continuous distribution.
+
+## Fitting rules
+
+The lognormal and Gamma models match the arithmetic mean and reported SD.
+For a second fit use the median and the log ratio of the two quartiles.
+A third fit matches a feasible mean and median. Use the first available
+route in that order for the main two-family comparison. Keep all alternate
+fits to measure sensitivity to the input summaries. These are plug-in
+estimates of the population distribution. The visit size governs eligibility,
+denominators and small-sample flags. Repeated visits receive no precision weights.
+
+### Low-activity component
+
+Use a mixture of a uniform component on [0, `r low`] and a lognormal
+component. This is an exploratory model choice. The components overlap.
+The fitted weight is neither an observed zero fraction nor a nonresponse
+rate. For each feasible weight up to `r cap`, solve for the lognormal
+component from the total first and second moments. Minimize mean squared
+CDF discrepancies at the reported median and available quartiles.
+A boundary weight of zero recovers the ordinary lognormal. Record competing
+solutions, including boundary fits.
+
+Where summaries lack a median, examine fixed-weight scenarios only. For
+quantile-only fits, impose the scenario weight before matching the median
+and log interquartile ratio. A sensitivity model concentrates the low
+component at a reported below-limit substitution value. This represents
+reported low values, without assigning a biological cause. A low-end
+reporting threshold alone does not identify a true zero count.
+The input ledger distinguishes assay limits, reporting cutoffs, substitutions
+and imputation rules. Unreported zero counts stay missing. A median from
+a compatible second publication retains its separate source identifier.
+
+```{r models}
+# Parameter 1 and 2 are meanlog and sdlog, or shape and scale.
+model <- function(family, route, a, b, weight = 0, component = "none",
+                  value = NA_real_, purpose = "estimate", loss = NA_real_,
+                  boundary = "", ties = 1L) {
+  data.frame(family = family, route = route, a = a, b = b, weight = weight,
+             component = component, value = value, purpose = purpose,
+             loss = loss, boundary = boundary, ties = ties)
+}
+pos <- function(m, s) {
+  v <- log1p((s / m)^2)
+  c(log(m) - v / 2, sqrt(v))
+}
+gshape <- function(fn) {
+  exp(uniroot(function(t) fn(exp(t)), c(log(.02), log(1e5)), tol = 1e-11)$root)
+}
+single <- function(r, route) {
+  if (route == "moments") {
+    ln <- pos(r$mean, r$sd)
+    k <- (r$mean / r$sd)^2
+    scale <- r$sd^2 / r$mean
+  } else {
+    if (route == "quartiles") {
+      delta <- log(r$q3 / r$q1)
+      s <- delta / (2 * qnorm(.75))
+      k <- gshape(function(k) log(qgamma(.75, k) / qgamma(.25, k)) - delta)
+    } else {
+      ratio <- r$mean / r$median
+      s <- sqrt(2 * log(ratio))
+      k <- gshape(function(k) k / qgamma(.5, k) - ratio)
+    }
+    ln <- c(log(r$median), s)
+    scale <- r$median / qgamma(.5, k)
+  }
+  rbind(model("Lognormal", route, ln[1], ln[2]), model("Gamma", route, k, scale))
+}
+# Inclusive survival at cut t. Use strict left limits for any point mass.
+survival_at <- function(p, t) {
+  base <- if (p$family == "Gamma") pgamma(t, p$a, scale = p$b, lower.tail = FALSE) else
+    plnorm(t, p$a, p$b, lower.tail = FALSE)
+  if (p$weight == 0) return(base)
+  tail_low <- if (p$component == "atom") as.numeric(p$value >= t) else
+    punif(t, 0, p$value, lower.tail = FALSE)
+  (1 - p$weight) * base + p$weight * tail_low
+}
+# Moment profiling uses no count, proportion, range, or validation outcome.
+mixture <- function(r, component = "uniform", value = low, limit = cap) {
+  atom <- component == "atom"
+  mu0 <- if (atom) value else value / 2
+  v0 <- if (atom) 0 else value^2 / 12
+  if (r$mean <= mu0) return(NULL)
+  remaining <- function(p) r$sd^2 - p * v0 - p / (1 - p) * (r$mean - mu0)^2
+  upper <- if (remaining(limit) > 0) limit else
+    uniroot(remaining, c(0, limit), tol = 1e-12)$root * (1 - 1e-7)
+  if (upper <= 0 || remaining(upper) <= 0) return(NULL)
+  pars <- function(p) pos((r$mean - p * mu0) / (1 - p), sqrt(remaining(p) / (1 - p)))
+  make <- function(p, purpose, loss = NA_real_, edge = "", ties = 1L) {
+    ab <- pars(p)
+    model("Mixture", "moments", ab[1], ab[2], p, component, value, purpose, loss, edge, ties)
+  }
+  fixed <- lapply(weights[weights <= upper], make, purpose = "fixed_weight")
+  if (is.finite(r$median) && r$median > 0) {
+    q <- c(r$q1, r$median, r$q3)
+    ok <- is.finite(q) & q > 0
+    prob <- c(.25, .50, .75)[ok]
+    q <- q[ok]
+    f0 <- if (atom) as.numeric(q >= value) else punif(q, 0, value)
+    loss <- function(p) {
+      ab <- pars(p)
+      mean((p * f0 + (1 - p) * plnorm(q, ab[1], ab[2]) - prob)^2)
+    }
+    # Search all interior troughs plus both limits.
+    grid <- seq(0, upper, length.out = 101L)
+    y <- vapply(grid, loss, 0)
+    ii <- 2:(length(grid) - 1L)
+    ii <- ii[y[ii] <= y[ii - 1] & y[ii] <= y[ii + 1]]
+    candidates <- c(0, upper, vapply(ii, function(i)
+      optimize(loss, grid[c(i - 1, i + 1)], tol = 1e-10)$minimum, 0))
+    # A minimum close to a boundary may fall inside the first or last grid cell.
+    candidates <- c(candidates, optimize(loss, head(grid, 2), tol = 1e-10)$minimum,
+                     optimize(loss, tail(grid, 2), tol = 1e-10)$minimum)
+    err <- vapply(candidates, loss, 0)
+    best <- sort(candidates[err <= min(err) + 1e-12])
+    best <- best[c(TRUE, diff(best) > 1e-6)]
+    p <- best[1]
+    edge <- if (p < 1e-6) "zero" else if (upper - p < 1e-6) "upper" else "interior"
+    role <- if (atom) "substitution" else "estimate"
+    fixed <- c(list(make(p, role, loss(p), edge, length(best))), fixed)
+    if (length(best) > 1) fixed <- c(fixed, lapply(best[-1], make, purpose = "other_minimum"))
+  }
+  if (length(fixed)) bind(fixed)
+}
+quantile_scenarios <- function(r) {
+  q <- c(r$q1, r$median, r$q3)
+  bind(lapply(weights, function(p) {
+    v <- (c(.25, .5, .75) - p * punif(q, 0, low)) / (1 - p)
+    if (min(v) <= 0 || max(v) >= 1 || any(diff(v) <= 0)) return(NULL)
+    zq <- qnorm(v)
+    s <- log(q[3] / q[1]) / (zq[3] - zq[1])
+    model("Mixture", "quartiles", log(q[2]) - s * zq[2], s, p,
+          "uniform", low, "fixed_weight")
+  }))
+}
+fit_record <- function(r) {
+  routes <- c("moments", "quartiles", "mean_median")
+  routes <- routes[as.logical(unlist(r[routes]))]
+  ans <- lapply(routes, function(method) single(r, method))
+  if (r$moments) {
+    ans <- c(ans, list(mixture(r)))
+    if (is.finite(r$substitute) && r$blq %in% c("zero", "fixed_value"))
+      ans <- c(ans, list(mixture(r, "atom", r$substitute)))
+  } else if (r$quartiles) ans <- c(ans, list(quantile_scenarios(r)))
+  fits <- bind(ans)
+  fits$record <- r$record
+  fits$preferred <- fits$purpose == "estimate" & fits$route == r$route
+  fits
+}
+fits <- bind(lapply(seq_len(nrow(fit_input)), function(i) fit_record(fit_input[i, ])))
+fits$fit_id <- seq_len(nrow(fits))
+stopifnot(all(is.finite(fits$a)), all(is.finite(fits$b) & fits$b > 0),
+          all(fits$weight >= 0 & fits$weight <= cap),
+          !anyDuplicated(subset(fits, preferred)[c("record", "family")]))
+S <- function(p, t) vapply(seq_len(nrow(p)), function(i)
+  survival_at(p[i, ], if (length(t) == 1L) t else t[i]), 0)
+# Check both moments independently after solving the retained component.
+mm <- subset(fits, route == "moments")
+r <- fit_input[match(mm$record, fit_input$record), ]
+is_gamma <- mm$family == "Gamma"
+mu <- ifelse(is_gamma, mm$a * mm$b, exp(mm$a + mm$b^2 / 2))
+vr <- ifelse(is_gamma, mm$a * mm$b^2, mu^2 * expm1(mm$b^2))
+mu0 <- with(mm, ifelse(component == "none", 0, ifelse(component == "atom", value, value / 2)))
+v0 <- with(mm, ifelse(component == "uniform", value^2 / 12, 0))
+mu_check <- (1 - mm$weight) * mu + mm$weight * mu0
+v_check <- (1 - mm$weight) * (vr + (mu - mu_check)^2) + mm$weight * (v0 + (mu0 - mu_check)^2)
+stopifnot(all(abs(mu_check - r$mean) < 1e-6), all(abs(sqrt(v_check) - r$sd) < 1e-6))
+core <- subset(fits, preferred)
+mix <- subset(core, family == "Mixture")
+fit_input$mixture <- ifelse(fit_input$record %in% mix$record, "profiled",
+  ifelse(fit_input$record %in% fits$record[fits$purpose == "fixed_weight"],
+         "scenarios_only", "insufficient_or_infeasible"))
+tab(as.data.frame.matrix(table(fit_input$scope, fit_input$mixture)) |>
+    cbind(scope = sort(unique(fit_input$scope))))
+```
+
+## Threshold reconstruction
+
+Probabilities use the inclusive survival function. Report method spread in
+percentage points. This spread is descriptive and has no confidence or
+partial-identification interpretation. Keep estimates from different
+assays, reagents, annual summaries and single visits separate.
+
+```{r predictions}
+meta <- fit_input[c("record", "trial", "family", "product", "cohort", "cohort_type", "scope",
+                    "source", "visit", "year", "window", "within", "assay", "reagent", "unit", "n")]
+predict_grid <- function(p, cuts) {
+  ans <- p[rep(seq_len(nrow(p)), each = length(cuts)), ]
+  ans$cut <- rep(cuts, times = nrow(p))
+  ans$prob <- as.vector(vapply(seq_len(nrow(p)), function(i)
+    survival_at(p[i, ], cuts), numeric(length(cuts))))
+  stopifnot(max(abs(ans$prob - S(ans, ans$cut))) < 1e-12)
+  stopifnot(all(is.finite(ans$prob) & ans$prob >= 0 & ans$prob <= 1),
+            all(diff(ans$prob)[diff(ans$fit_id) == 0] <= 1e-12))
+  ans <- ans[c("record", "fit_id", "family", "route", "component", "weight", "purpose",
+               "preferred", "cut", "prob")]
+  names(ans)[3] <- "model"
+  merge(meta, ans, by = "record", sort = FALSE)
+}
+predictions <- predict_grid(fits, cuts)
+main <- subset(predictions, preferred & scope != "replacement_only")
+stopifnot(!anyDuplicated(main[c("record", "cut", "model")]),
+          nrow(main) == sum(core$record %in% main$record) * length(cuts))
+spread <- grouped(main, c("record", "cut"), function(v) {
+  m <- setNames(v$prob, v$model)
+  data.frame(lognormal = unname(m["Lognormal"]), gamma = unname(m["Gamma"]),
+             mixture = unname(m["Mixture"]), models = nrow(v),
+             ln_gamma_pp = 100 * abs(m[["Lognormal"]] - m[["Gamma"]]),
+             range_pp = 100 * diff(range(v$prob)))
+})
+spread <- merge(meta, spread, by = "record")
+tab(subset(spread, scope == "focal" & cut == primary,
+           select = c(trial, visit, n, lognormal, gamma, mixture, range_pp)))
+```
+
+## Held-out activity categories
+
+The validation bank is constructed after fitting. Numerical counts serve
+as checks on the distribution at the same visit. Sampling variation and
+dependence with fitted summaries remain. No independent patient validation
+or longitudinal generalization follows from these comparisons.
+
+```{r validation-bank}
+bands <- w$validation_bands
+stopifnot(all(bands$fit_weight == 0))
+names(bands)[names(bands) == "lower_inclusive"] <- "lo"
+names(bands)[names(bands) == "upper_exclusive"] <- "hi"
+br <- bands[c("record", "count_source", "use", "n", "lo", "hi", "count", "count_basis")]
+# Match the three rollover partitions using only compatible stage 04 links.
+t0 <- subset(z$threshold, primary_candidate & !blocked & !hold & !alternate)
+links <- subset(z$threshold_links, compatible & activity_id %in% base$record &
+                  threshold_id %in% t0$threshold_id)
+stopifnot(!anyDuplicated(links$threshold_id))
+linked <- t0[match(links$threshold_id, t0$threshold_id), ]
+linked$record <- links$activity_id
+ri <- match(linked$record, records$record)
+stopifnot(all(linked$cohort_id == records$cohort[ri]), all(linked$n_total == records$n[ri]),
+          all(linked$source_id == records$source[ri]), all(linked$unit_std == records$unit[ri]),
+          all(linked$assay_std == records$assay[ri]))
+roll <- subset(linked, partition_type == "exclusive" & record %in% fit_input$record)
+if (nrow(roll)) {
+  # Merge the two upper rows at the printed 150 boundary before scoring.
+  stopifnot(all(roll$cohort_label == "Rollover"), all(roll$unit_std == "IU_dL"))
+  rr <- data.frame(record = roll$record, count_source = roll$source_id, use = "nested_subgroup",
+    n = roll$n_total, lo = pmax(0, roll$lower_std), hi = roll$upper_std, count = roll$n_category)
+  rr$lo[rr$lo >= 40] <- 40
+  rr$hi[rr$lo >= 40] <- Inf
+  rr <- aggregate(count ~ record + count_source + use + n + lo + hi, rr, sum)
+  rr$count_basis <- "Reported, combined at or above 40"
+  br <- rbind(br, rr)
+}
+br <- br[order(br$record, br$lo), ]
+stopifnot(all(br$n == fit_input$n[match(br$record, fit_input$record)]),
+          all(is.finite(br$count) & br$count >= 0), all(br$hi > br$lo),
+          !anyDuplicated(br[c("record", "lo")]))
+for (v in split(br, br$record)) {
+  stopifnot(v$lo[1] == 0, is.infinite(tail(v$hi, 1)),
+            all(head(v$hi, -1) == tail(v$lo, -1)), sum(v$count) == v$n[1])
+}
+# Thresholds inside a reported band remain unscored.
+observed <- bind(lapply(split(br, br$record), function(v) {
+  k <- sort(unique(c(cuts, v$lo[v$lo > 0])))
+  data.frame(record = v$record[1], use = v$use[1], count_source = v$count_source[1],
+             cut = k, op = "ge", n = v$n[1],
+             lower_n = vapply(k, function(t) sum(v$count[v$lo >= t]), 0),
+             upper_n = vapply(k, function(t) sum(v$count[v$hi > t]), 0))
+}))
+# Additional single thresholds have their own estimands and units.
+singles <- subset(linked, partition_type == "single" & record %in% fit_input$record &
+                    is.finite(n_above) & threshold_operator %in% c("ge", "gt"))
+extra <- subset(t0, partition_type == "single" & summary_set_id %in%
+  a$summary_set_id[a$activity_id %in% reviewed_rows$record] & is.finite(n_above))
+if (nrow(extra)) {
+  lx <- subset(z$threshold_links, compatible & activity_id %in% reviewed_rows$record)
+  extra$record <- lx$activity_id[match(extra$threshold_id, lx$threshold_id)]
+  extra <- subset(extra, record %in% reviewed_rows$record)
+  singles <- rbind(singles, extra)
+}
+if (nrow(singles)) {
+  k <- match(singles$record, fit_input$record)
+  stopifnot(all(singles$n_total == fit_input$n[k]), all(singles$unit_std == fit_input$unit[k]),
+            all(singles$assay_std == fit_input$assay[k]), all(singles$source_id == fit_input$source[k]))
+  observed <- rbind(observed, data.frame(record = singles$record, use = "single_threshold",
+    count_source = singles$source_id, cut = singles$threshold_value_std, op = singles$threshold_operator,
+    n = singles$n_total, lower_n = singles$n_above, upper_n = singles$n_above))
+}
+observed$exact <- observed$lower_n == observed$upper_n
+observed$lower_prob <- observed$lower_n / observed$n
+observed$upper_prob <- observed$upper_n / observed$n
+stopifnot(!anyDuplicated(observed[c("record", "cut", "op")]),
+          all(observed$lower_n >= 0 & observed$lower_n <= observed$upper_n &
+                observed$upper_n <= observed$n))
+tab(subset(observed, !exact & cut == 10 & use %in% c("main", "conditional"),
+           select = c(record, count_source, cut, lower_n, upper_n, n, lower_prob, upper_prob)))
+```
+
+### Validation at exact cutoffs
+
+Compute error as reconstructed minus reported attainment in percentage
+points. HOPE-B uses 48 evaluable measurements. Keep the two GENEr8-1
+releases at week 104 separate. The earlier version has its own held-out
+counts. Rollover estimates are nested checks. No pooled error statistic
+combines these groups with the main cohort.
+
+```{r scores}
+sc <- merge(subset(observed, exact), fits, by = "record")
+stopifnot(!any(sc$op == "gt" & sc$component == "atom" & sc$value == sc$cut))
+sc$estimate <- S(sc, sc$cut)
+sc$observed <- sc$lower_n / sc$n
+sc$error_pp <- 100 * (sc$estimate - sc$observed)
+sc$absolute_pp <- abs(sc$error_pp)
+sc <- sc[c("record", "fit_id", "use", "count_source", "op", "cut", "lower_n", "n", "family",
+           "route", "component", "purpose", "preferred", "observed", "estimate", "error_pp", "absolute_pp")]
+names(sc)[names(sc) == "family"] <- "model"
+scores <- merge(meta, sc, by = c("record", "n"), sort = FALSE)
+target_scores <- subset(scores, preferred & op == "ge" & cut == primary & unit == "IU_dL")
+accuracy <- grouped(subset(scores, preferred), c("use", "unit", "op", "cut", "model"), function(v)
+  data.frame(sets = nrow(v), mean_error_pp = mean(v$error_pp), MAE_pp = mean(v$absolute_pp),
+             RMSE_pp = sqrt(mean(v$error_pp^2))))
+wide_scores <- reshape(target_scores[c("trial", "cohort", "use", "visit", "n", "observed", "model", "estimate")],
+  timevar = "model", idvar = c("trial", "cohort", "use", "visit", "n", "observed"), direction = "wide")
+names(wide_scores) <- sub("^estimate[.]", "", names(wide_scores))
+tab(wide_scores)
+```
+
+### Entire distribution
+
+The total variation distance is half the sum of the absolute differences
+between fitted and observed band proportions. The grouped log loss uses
+the observed fraction of each band and natural logarithms. Smaller values
+indicate closer agreement. Compare scores within a single partition.
+
+```{r distribution-errors}
+cell <- merge(br, fits, by = "record")
+cell$observed <- cell$count / cell$n
+# Subtract in the nearer tail to preserve small positive band masses.
+band_mass <- function(p) {
+  interval <- function(cdf) {
+    if (cdf(p$hi, TRUE) < .5) cdf(p$hi, TRUE) - cdf(p$lo, TRUE) else
+      cdf(p$lo, FALSE) - cdf(p$hi, FALSE)
+  }
+  high <- if (p$family == "Gamma")
+    interval(function(t, left) pgamma(t, p$a, scale = p$b, lower.tail = left)) else
+    interval(function(t, left) plnorm(t, p$a, p$b, lower.tail = left))
+  if (p$weight == 0) return(high)
+  small <- if (p$component == "atom") as.numeric(p$lo <= p$value && p$value < p$hi) else
+    punif(p$hi, 0, p$value) - punif(p$lo, 0, p$value)
+  (1 - p$weight) * high + p$weight * small
+}
+cell$estimate <- vapply(seq_len(nrow(cell)), function(i) band_mass(cell[i, ]), 0)
+stopifnot(max(abs(cell$estimate - (S(cell, cell$lo) - S(cell, cell$hi)))) < 1e-10)
+stopifnot(all(cell$estimate >= -1e-12),
+          all(abs(tapply(cell$estimate, cell$fit_id, sum) - 1) < 1e-9))
+cell$error_pp <- 100 * (cell$estimate - cell$observed)
+full_scores <- grouped(cell, c("record", "use", "fit_id", "family", "route", "purpose", "preferred"),
+  function(v) data.frame(TV_pp = sum(abs(v$error_pp)) / 2, largest_band_error_pp = max(abs(v$error_pp)),
+    log_loss = -sum(v$observed * log(pmax(v$estimate, .Machine$double.xmin)))))
+names(full_scores)[names(full_scores) == "family"] <- "model"
+full_scores <- merge(meta, full_scores, by = "record")
+tab(subset(full_scores, preferred & use %in% c("main", "conditional"),
+           select = c(trial, visit, use, model, TV_pp, largest_band_error_pp, log_loss)))
+```
+
+### Percentage-only check
+
+Week 208 has printed percentages and no eligible exact category counts.
+Sum printed bands without inferring integer numerators. The rounding bound
+assumes rounding to the nearest tenth of a percentage point. Exclude this
+comparison from the count-based summaries.
+
+```{r printed-bands}
+printed <- subset(w$gen_final_bands, link_rule == "Same release, quartile fit")
+pid <- match(paste0("W", printed$week), reviewed_rows$visit)
+stopifnot(length(unique(pid)) == 1L, !anyNA(pid), all(is.na(printed$n_category)),
+  all(printed$source_id == reviewed_rows$source[pid]), all(printed$cohort_id == reviewed_rows$cohort[pid]),
+  all(printed$assay_std == reviewed_rows$assay[pid]), all(printed$n_total == reviewed_rows$n[pid]),
+  all(printed$unit_std == reviewed_rows$unit[pid]), all(printed$lower_closed[printed$lower_std > 0]),
+  abs(sum(printed$percent_raw) - 100) <= .05 * nrow(printed))
+printed_check <- subset(predictions, record == reviewed_rows$record[pid[1]] &
+                          cut %in% printed$lower_std)
+printed_check$reported_pct <- vapply(printed_check$cut, function(t)
+  sum(printed$percent_raw[printed$lower_std >= t]), 0)
+printed_check$rounding_pp <- vapply(printed_check$cut, function(t)
+  .05 * min(sum(printed$lower_std >= t), sum(printed$upper_std <= t)), 0)
+printed_check$error_pp <- 100 * printed_check$prob - printed_check$reported_pct
+tab(subset(printed_check, preferred & cut == primary,
+           select = c(trial, visit, model, route, cut, reported_pct, rounding_pp, prob, error_pp)))
+```
+
+## Sensitivity to the low component
+
+Refit after halving either the upper support limit or the weight cap.
+Keep the same moment and quantile inputs in all three fits. Examine
+sensitivity without using held-out performance to choose the specification.
+The lowest weight represents a tie in the comparison tables. The parameter
+file retains alternate minima. A change of zero under these two scenarios
+does not establish identification.
+
+```{r sensitivity}
+stress <- bind(lapply(seq_len(nrow(mix)), function(i) {
+  p <- mix[i, ]
+  r <- fit_input[match(p$record, fit_input$record), ]
+  refit <- function(limit, width) {
+    v <- mixture(r, value = width, limit = limit)
+    if (is.null(v)) return(c(NA_real_, NA_real_))
+    v <- subset(v, purpose == "estimate")
+    c(v$weight, survival_at(v, primary))
+  }
+  narrow <- refit(cap, low / 2)
+  capped <- refit(cap / 2, low)
+  data.frame(record = p$record, cut = primary, weight = p$weight, prob = survival_at(p, primary),
+             ties = p$ties, boundary = p$boundary, narrow_weight = narrow[1], narrow_prob = narrow[2],
+             capped_weight = capped[1], capped_prob = capped[2])
+}))
+stress <- merge(meta, stress, by = "record")
+stress$narrow_change_pp <- 100 * (stress$narrow_prob - stress$prob)
+stress$capped_change_pp <- 100 * (stress$capped_prob - stress$prob)
+tab(subset(stress, scope == "focal", select = c(trial, visit, weight, ties, prob,
+                                                narrow_change_pp, capped_change_pp)))
+```
+
+## Year-five validation
+
+The display compares signed errors in percentage points for evaluable
+participants under each trial's own assay and analysis population.
+The mixture uses extra quantile information. The direct same-input comparison
+uses the lognormal and Gamma fits based on identical moments.
+
+```{r year-five, fig.height=4.5}
+focus <- subset(scores, preferred & op == "ge" & use %in% c("main", "conditional") &
+                  year == 5 & unit == "IU_dL" & cut %in% c(primary, 40))
+focus <- focus[order(focus$trial, focus$cut), ]
+draw_errors <- function(x) {
+  op <- par(mar = c(4.2, 11, 2, 1.6), las = 1, family = "sans", fg = "#244358",
+            col.axis = "#244358", col.lab = "#244358")
+  on.exit(par(op))
+  labs <- with(x, paste0(trial, "   >= ", cut))
+  levels <- rev(unique(labs))
+  methods <- c("Lognormal", "Gamma", "Mixture")
+  ink <- c("#155989", "#BD531A", "#00766B")
+  j <- match(x$model, methods)
+  y <- match(labs, levels) + (2 - j) * .2
+  lim <- ceiling(max(abs(x$error_pp)) / 2) * 2 + 2
+  plot(NA, xlim = c(-lim, lim), ylim = c(.45, length(levels) + .85), xaxs = "i",
+       xlab = "Reconstructed minus observed attainment (percentage points)",
+       ylab = "", axes = FALSE)
+  axis(1, col = NA, col.ticks = NA)
+  axis(2, at = seq_along(levels), labels = levels, tick = FALSE, cex.axis = .92)
+  abline(h = seq_along(levels), col = "#E6ECEE")
+  segments(0, .45, 0, length(levels) + .39, col = "#718088", lty = 2)
+  segments(0, y, x$error_pp, y, col = ink[j], lwd = 2)
+  points(x$error_pp, y, pch = c(16, 17, 15)[j], col = ink[j], cex = 1.1)
+  legend("top", methods, col = ink, pch = c(16, 17, 15), horiz = TRUE, bty = "n",
+         text.col = "#244358", cex = .93)
+}
+if (nrow(focus)) draw_errors(focus)
+tab(focus[c("trial", "assay", "cut", "lower_n", "n", "model", "observed", "estimate", "error_pp")])
+```
+## Method sensitivity across visits
+
+Summarize absolute gaps between the two single-family reconstructions.
+The comparison uses the same pair of input statistics for both models.
+Each row counts once, so repeated assays and visits within a study are
+dependent. These gaps describe sensitivity to family assumptions, not
+observed errors. The percent-normal scale stays separate.
+
+```{r gap-summary}
+gap_summary <- grouped(spread, c("unit", "cut"), function(v) {
+  q <- quantile(v$ln_gamma_pp, c(.25, .5, .75), names = FALSE)
+  data.frame(records = nrow(v), families = length(unique(v$family)),
+    q1_pp = q[1], median_pp = q[2], q3_pp = q[3], max_pp = max(v$ln_gamma_pp))
+})
+tab(subset(gap_summary, cut %in% c(3, primary, 10, 40)))
+```
+
+## Release for partial identification
+
+For stage 08 use the summary inputs with the recorded population,
+unit and assay. Exclude replacement rows from the default analysis.
+Keep validation counts and logical count bounds outside any corresponding
+fit. An inexact cutoff has a range of compatible counts, never an
+interpolated observation. All estimates are cross-sectional. Retain 06A
+as the authority for historical training eligibility.
+
+```{r release}
+analysis_input <- subset(fit_input, scope != "replacement_only")
+primary_input <- subset(analysis_input, unit == "IU_dL")
+primary_gaps <- subset(spread, unit == "IU_dL" & cut == primary)
+main_mix <- subset(mix, record %in% analysis_input$record)
+stopifnot(nrow(primary_gaps) == nrow(primary_input),
+          nrow(analysis_input) * 2L == sum(core$family != "Mixture" &
+                                             core$record %in% analysis_input$record),
+          !any(observed$record %in% subset(w$gen_ema, use == "replacement_only")$record &
+                 observed$use != "replacement_only"),
+          all(br$record %in% fits$record), !any(analysis_input$timing_use),
+          all(analysis_input$record %in% main$record),
+          all(abs(scores$error_pp) <= 100), all(full_scores$TV_pp <= 100 + 1e-9))
+summary_values <- c(
+  "Stage 05A absolute records" = nrow(a),
+  "Stage 06A reviewed series rows" = nrow(focal),
+  "Nonreplacement records screened" = sum(records$scope != "replacement_only"),
+  "Records without a continuous fit" = sum(records$route == "unavailable"),
+  "Nonreplacement records reconstructed" = nrow(analysis_input),
+  "Study families represented" = length(unique(analysis_input$family)),
+  "Products represented" = length(unique(analysis_input$product)),
+  "IU/dL records" = nrow(primary_input),
+  "Percent-normal records" = sum(analysis_input$unit == "percent_normal"),
+  "Mean and SD route" = sum(analysis_input$route == "moments"),
+  "Quartile route" = sum(analysis_input$route == "quartiles"),
+  "Mean and median route" = sum(analysis_input$route == "mean_median"),
+  "Profiled mixture fits" = nrow(main_mix),
+  "Profiled mixtures with tied solutions" = sum(main_mix$ties > 1),
+  "Fixed mixture scenarios only" = sum(analysis_input$mixture == "scenarios_only"),
+  "No feasible or supported mixture" = sum(analysis_input$mixture == "insufficient_or_infeasible"),
+  "Replacement records reported separately" = sum(fit_input$scope == "replacement_only"),
+  "Main count partitions" = length(unique(br$record[br$use == "main"])),
+  "Conditional count partitions" = length(unique(br$record[br$use == "conditional"])),
+  "Nested subgroup partitions" = length(unique(br$record[br$use == "nested_subgroup"])),
+  "Replacement partitions" = length(unique(br$record[br$use == "replacement_only"])),
+  "Percentage-only checks by visit" = length(unique(printed_check$record)),
+  "Primary cut checks across all roles in IU/dL" = length(unique(target_scores$record)))
+summary07 <- data.frame(item = names(summary_values), value = unname(summary_values))
+manifest <- data.frame(snapshot = id, stage04_sha256 = sha(f04), stage05a_sha256 = sha(f05a),
+  stage06_sha256 = info$stage06_sha256, stage06a_sha256 = sha(f06a),
+  code_sha256 = if (is.null(input)) NA_character_ else sha(input),
+  primary_cut = primary, low_upper = low, max_weight = cap,
+  scenario_weights = paste(weights, collapse = "|"), status = "cross_sectional_reconstruction")
+names(fits)[names(fits) == "family"] <- "model"
+names(cell)[names(cell) == "family"] <- "model"
+result <- list(input_manifest = manifest, run_summary = summary07, record_ledger = records,
+  analysis_input = analysis_input, fit_input = fit_input, parameters = fits,
+  probabilities = predictions, primary_models = main, method_spread = spread,
+  gap_summary = gap_summary, mixture_sensitivity = stress, validation_bands = br,
+  validation_targets = observed, threshold_scores = scores, accuracy_by_role = accuracy,
+  primary_cut_comparison = wide_scores, band_scores = cell, partition_scores = full_scores,
+  percentage_check = printed_check, year5_comparison = focus)
+out <- path("data", "interim", "07_distribution_reconstruction", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+dest <- file.path(out, "distribution_reconstruction.rds")
+saveRDS(result, dest, version = 3)
+stopifnot(identical(readRDS(dest), result))
+csv <- file.path(out, paste0(names(result), ".csv"))
+for (i in seq_along(result))
+  write.csv(result[[i]], csv[i], row.names = FALSE, na = "", fileEncoding = "UTF-8")
+artifacts <- c(dest, csv)
+writeLines(paste(vapply(artifacts, sha, ""), basename(artifacts), sep = "  "),
+           file.path(out, "SHA256SUMS"))
+capture.output(sessionInfo(), file = path(cfg$logs, paste0("07_session_", id, ".txt")))
+if (is.null(input)) print(summary07, row.names = FALSE) else tab(summary07)
+```

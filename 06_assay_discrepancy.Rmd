@@ -1,0 +1,448 @@
+---
+title: "DURA-GT | 06 Assay and reagent differences"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+  cutoff_year: 3
+  min_n: 10
+  rho:
+    value: [0, 0.5, 0.9]
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE, fig.width = 9,
+                      fig.height = 5.5, dpi = 135, out.width = "100%")
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+if (is.null(input)) params <- list(snapshot_id = "v1", cutoff_year = 3,
+                                   min_n = 10, rho = c(0, 0.5, 0.9))
+id <- params$snapshot_id
+cutoff <- params$cutoff_year
+rho <- unique(unlist(params$rho))
+stopifnot(length(id) == 1L, grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id),
+          cutoff > 0, params$min_n >= 2, length(rho) > 0, all(abs(rho) <= 1))
+cfg <- readRDS(path("config", "project.rds"))
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+checked <- function(stage, name) {
+  dir <- path("data", "interim", stage, id)
+  f <- file.path(dir, name)
+  sums <- readLines(file.path(dir, "SHA256SUMS"))
+  expected <- substr(sums[trimws(substring(sums, 65)) == name], 1, 64)
+  if (!identical(sha(f), expected)) stop("Checksum mismatch for ", f)
+  f
+}
+file05a <- checked("05A_source_adjudication", "adjudicated.rds")
+file04 <- checked("04_quality_audit", "audited.rds")
+u <- readRDS(file05a)
+z <- readRDS(file04)
+info <- u$input_manifest
+stopifnot(info$snapshot == id, info$status == "source_adjudicated_for_assay_review",
+          info$stage04_sha256 == sha(file04), cutoff %in% z$time_screen$cutoff_year)
+a <- u$activity
+groups <- u$assay_groups
+gate <- u$target_status
+ii <- match(a$target_id, gate$target_id)
+stopifnot(!anyNA(ii), !anyDuplicated(gate$target_id), !anyDuplicated(a$activity_id),
+          !anyDuplicated(groups$pair_id), all(a$primary_candidate == gate$primary_candidate[ii]))
+tab <- function(x) knitr::kable(x, row.names = FALSE, format = "html", digits = 3,
+                                col.names = gsub("_", " ", names(x)))
+by_keys <- function(x, keys, fun) {
+  if (!nrow(x)) return(data.frame())
+  stopifnot(!anyNA(x[keys]))
+  key <- do.call(paste, c(x[keys], sep = "\r"))
+  ans <- lapply(split(seq_len(nrow(x)), key), function(i)
+    cbind(x[i[1], keys, drop = FALSE], fun(x[i, , drop = FALSE])))
+  ans <- do.call(rbind, ans)
+  rownames(ans) <- NULL
+  ans
+}
+nd <- function(x) length(unique(x))
+```
+
+<style>
+body { max-width: 1100px; margin: 36px auto; padding: 0 4%; font: 16px/1.5 system-ui,sans-serif; color: #16334a; }
+h1 { font-size: 1.85em; } h2 { font-size: 1.35em; border-top: 2px solid #11776f; padding-top: .65em; }
+a { color: #086761; } table { display: block; overflow-x: auto; border-collapse: collapse; font-size: 90%; }
+th, td { padding: .42em .65em; border-bottom: 1px solid #d6e1e5; }
+th { background: #184458; color: white; } tr:nth-child(even) { background: #f1f7f8; }
+</style>
+
+## Comparison sets
+
+Each comparison uses the same trial, cohort, source, time window, analysis
+population, unit and summary type. The numerator is the one-stage assay
+(OSA) and the reference is the chromogenic assay (CSA). With two OSA
+reagents, also compare SynthASil with Actin FSL. All ratios use reported
+group summaries. Multiple comparisons share the same visit and participants.
+
+```{r selection}
+groups$use06 <- ifelse(groups$complete_05a, "clinical",
+  ifelse(groups$role_05a == "replacement_visit", "replacement_only", "excluded"))
+selected <- subset(groups, use06 != "excluded")
+m <- subset(a, pair_basis == "group_only" & pair_id %in% selected$pair_id)
+stopifnot(all(selected$pass04 & selected$osa_csa & !selected$any_held),
+          all(m$clinical & !m$blocked & !m$hold & m$phase == "post_infusion"),
+          all(m$measure_type == "absolute" & m$assay_std %in% c("OSA", "CSA")),
+          all(m$mean_std > 0 & is.finite(m$mean_std) & m$n_analyzed > 0),
+          !any(gate$source_choice_needed[match(m$target_id, gate$target_id)]),
+          !any(grepl("mean|n_analyzed|assay|reagent|unit", m$conflict_fields)))
+m$set <- selected$use06[match(m$pair_id, selected$pair_id)]
+m$profile <- u$sources$profile[match(m$source_id, u$sources$source_id)]
+m$profile[is.na(m$profile)] <- "study"
+stopifnot(all(ifelse(m$set == "clinical", m$primary_candidate & !m$alternate,
+                     m$alternate & !m$primary_candidate & m$role_05a == "replacement_visit")),
+          setequal(m$target_id[m$role_05a == "primary_visit"], u$primary_visits$target_id))
+m$method <- ifelse(m$assay_std == "OSA" & m$reagent_std != "unreported",
+                   m$reagent_std, m$assay_std)
+m$window <- ifelse(m$window_type %in% c("point", "visit_window"), "visit", m$window_type)
+m$timing_ok <- with(m, is.finite(audit_end_year) & audit_end_year <= cutoff &
+                     !time_conflict & !grepl("no_time_training", restrictions))
+shared <- c("trial_name", "study_id", "family_id", "product_id", "product_name", "factor_type",
+            "cohort_id", "cohort_type", "cohort_label", "source_id", "analysis_population",
+            "unit_std", "nominal_year", "window_type", "window", "within_person", "mean_type",
+            "audit_start_year", "audit_end_year", "restart_policy", "denominator_basis",
+            "set", "profile", "role_05a", "pair_id")
+make_contrasts <- function(x) {
+  meta <- selected[match(x$pair_id[1], selected$pair_id), ]
+  ids <- strsplit(meta$members, " | ", fixed = TRUE)[[1]]
+  stopifnot(setequal(ids, x$activity_id), nrow(x) == meta$records,
+            nrow(unique(x[shared])) == 1L, sum(x$assay_std == "CSA") == 1L,
+            !anyDuplicated(x$method), meta$same_n == (nd(x$n_analyzed) == 1L))
+  osa <- which(x$assay_std == "OSA")
+  num <- osa
+  den <- rep(which(x$assay_std == "CSA"), length(osa))
+  if (length(osa) > 1L) {
+    stopifnot(setequal(x$method[osa], c("SynthASil", "Actin FSL")))
+    num <- c(num, match("SynthASil", x$method))
+    den <- c(den, match("Actin FSL", x$method))
+  }
+  l <- x[num, ]
+  r <- x[den, ]
+  data.frame(l[shared], contrast = paste(l$method, r$method, sep = " / "),
+    numerator_id = l$activity_id, reference_id = r$activity_id,
+    numerator_evidence = l$evidence_id, reference_evidence = r$evidence_id,
+    numerator_restrictions = l$restrictions, reference_restrictions = r$restrictions,
+    numerator_label = l$time_label, reference_label = r$time_label,
+    n_num = l$n_analyzed, n_ref = r$n_analyzed, same_n = l$n_analyzed == r$n_analyzed,
+    same_n_group = meta$same_n, num = l$mean_std, ref = r$mean_std,
+    sd_num = l$sd_std, sd_ref = r$sd_std, ratio = l$mean_std / r$mean_std,
+    log_ratio = log(l$mean_std / r$mean_std), difference = l$mean_std - r$mean_std,
+    at_blq_value = (is.finite(l$blq_value_std) & l$mean_std == l$blq_value_std) |
+                   (is.finite(r$blq_value_std) & r$mean_std == r$blq_value_std),
+    timing_ok = l$timing_ok & r$timing_ok, row.names = NULL)
+}
+all_rows <- do.call(rbind, lapply(split(m, m$pair_id), make_contrasts))
+rownames(all_rows) <- NULL
+clinical <- subset(all_rows, set == "clinical")
+vis <- subset(clinical, window == "visit" & mean_type == "arithmetic")
+other <- subset(clinical, window != "visit" | mean_type != "arithmetic")
+stopifnot(!anyDuplicated(all_rows[c("pair_id", "contrast")]),
+          nrow(clinical) == sum(choose(groups$records[groups$complete_05a], 2)),
+          nrow(vis) + nrow(other) == nrow(clinical),
+          all(vis$role_05a %in% c("outside_review", "primary_visit")))
+coverage <- by_keys(subset(m, set == "clinical"), c("factor_type", "trial_name"), function(x)
+  data.frame(groups = nd(x$pair_id), visits = nd(x$pair_id[x$window == "visit"]),
+             annual = nd(x$pair_id[x$window == "annual"]), interval = nd(x$pair_id[x$window == "interval"]),
+             unequal_n = sum(!selected$same_n[selected$pair_id %in% x$pair_id])))
+tab(coverage)
+```
+
+## Visit-level differences
+
+Summaries give equal weight to each reported comparison within a stratum.
+The interquartile range describes variation across records. Repeated visits
+and nested subgroups preclude interpreting these counts as independent trials.
+Absolute differences retain their original unit. A positive difference
+indicates a higher numerator.
+
+```{r summaries}
+describe <- function(x) data.frame(
+  groups = nd(x$pair_id), higher = sum(x$ratio > 1), equal_n = sum(x$same_n),
+  median = median(x$ratio), q25 = unname(quantile(x$ratio, .25)),
+  q75 = unname(quantile(x$ratio, .75)), minimum = min(x$ratio), maximum = max(x$ratio))
+keys <- c("factor_type", "contrast")
+trial_keys <- c("factor_type", "trial_name", "contrast", "unit_std")
+trial_summary <- by_keys(vis, trial_keys, function(x)
+  cbind(describe(x), median_difference = median(x$difference)))
+product_summary <- by_keys(vis, c(keys, "product_name"), describe)
+cohort_summary <- by_keys(vis, c(trial_keys, "cohort_id"), describe)
+visit_summary <- by_keys(vis, keys, describe)
+other_summary <- by_keys(other, c(trial_keys, "window", "mean_type", "within_person"), describe)
+tab(trial_summary)
+```
+
+### Annual and interval summaries
+
+These estimates retain the original within-person aggregation and group mean
+type. The BENEGENE-2 geometric interval is separate from the EMA visits.
+
+```{r intervals}
+tab(other_summary)
+```
+
+## Robustness of the visit comparisons
+
+The equal-N analysis requires equal denominators for the two methods.
+The stricter group rule requires equal denominators for every assay at
+the visit. These are descriptive restrictions. Neither establishes
+individual pairing. The family-balanced estimate takes the median of
+the cohort medians within each family, then the median across families.
+
+```{r sensitivity}
+screens <- with(vis, list(all_visits = rep(TRUE, nrow(vis)), equal_n = same_n,
+  all_assays_equal_n = same_n_group, no_singletons = pmin(n_num, n_ref) >= 2,
+  equal_n_no_singletons = same_n & n_num >= 2, larger_equal_n = same_n & n_num >= params$min_n,
+  no_subgroups = cohort_type != "subgroup", exclude_blq_means = !at_blq_value,
+  strict = same_n_group & n_num >= 2 & cohort_type != "subgroup" & !at_blq_value,
+  by_cutoff_window_only = timing_ok))
+summarize_screen <- function(keep, label) {
+  s <- vis[keep, ]
+  if (!nrow(s)) return(NULL)
+  data.frame(screen = label, by_keys(s, keys, function(x) {
+    cm <- by_keys(x, c("family_id", "cohort_id"), function(v) data.frame(r = median(v$ratio)))
+    fm <- tapply(cm$r, cm$family_id, median)
+    cbind(describe(x), families = length(fm), family_balanced = median(fm))
+  }))
+}
+sensitivity <- do.call(rbind, Map(summarize_screen, screens, names(screens)))
+loo <- do.call(rbind, lapply(unique(vis$family_id), function(f) {
+  affected <- unique(vis$factor_type[vis$family_id == f])
+  summarize_screen(vis$family_id != f & vis$factor_type %in% affected, paste0("omit_", f))
+}))
+display <- subset(sensitivity, screen %in% c("all_visits", "equal_n_no_singletons", "strict"),
+                  select = c(screen, factor_type, contrast, groups, higher, median, family_balanced))
+tab(display)
+```
+
+The strict screen requires equal denominators across all assays and at least
+two participants per method. It excludes nested subgroups and summaries
+equal to a reported substitution value below the quantification limit.
+The larger equal-N screen requires at least `r params$min_n` per method.
+The time screen checks only whether the window ended by year `r cutoff`.
+It does not authorize time-based model fitting. Reapply source availability,
+cohort overlap and product exclusions inside every future training split.
+
+### Replacement sources
+
+Each row below uses one complete source profile from 05A. Source-specific
+follow-up differs. Visits shared by the review index are also reported
+separately for comparison, retaining the original week and month labels.
+No alternate record enters the main estimates.
+
+```{r replacement}
+versions <- subset(all_rows, role_05a %in% c("primary_visit", "replacement_visit"))
+v <- u$source_profiles
+versions$native_visit <- v$visit[match(versions$numerator_id, v$target_id)]
+versions$review_visit <- v$review_visit[match(versions$numerator_id, v$target_id)]
+stopifnot(!anyNA(versions$native_visit), !anyNA(versions$review_visit),
+          all(versions$native_visit == v$visit[match(versions$reference_id, v$target_id)]),
+          all(versions$profile == v$profile[match(versions$reference_id, v$target_id)]))
+common <- Reduce(intersect, split(versions$review_visit, versions$profile))
+source_summary <- function(x, label) {
+  data.frame(scope = label, by_keys(x, c("profile", "contrast"), function(y) {
+    ordered <- y$native_visit[order(y$nominal_year)]
+    cbind(data.frame(visits = paste(ordered, collapse = ", ")), describe(y))
+  }))
+}
+source_sensitivity <- rbind(source_summary(versions, "available"),
+  source_summary(subset(versions, review_visit %in% common), "aligned_for_review"))
+tab(subset(source_sensitivity, scope == "available",
+           select = c(profile, visits, contrast, higher, median, minimum, maximum)))
+```
+
+## Uncertainty in aggregate comparisons
+
+For arithmetic means with equal N above one and reported SDs, the
+delta-method variance of the log ratio is a^2 + b^2 - 2 rho a b.
+Here a and b are the marginal standard errors divided by their corresponding
+means. The parameter rho describes correlation between the two estimated
+means. Each value below is a scenario, not an estimate. No patient-level
+covariance, pooled precision weight or hypothesis test is inferred.
+
+```{r uncertainty}
+unc <- subset(vis, same_n & n_num > 1 & is.finite(sd_num) & is.finite(sd_ref))
+stopifnot(all(unc$sd_num >= 0 & unc$sd_ref >= 0))
+se_grid <- do.call(rbind, lapply(rho, function(r) {
+  left <- with(unc, sd_num / (sqrt(n_num) * num))
+  right <- with(unc, sd_ref / (sqrt(n_ref) * ref))
+  se <- sqrt(pmax(0, left^2 + right^2 - 2 * r * left * right))
+  data.frame(unc[c("pair_id", "contrast", "trial_name", "numerator_id", "reference_id", "ratio")],
+             rho = r, se_log_ratio = se,
+             lower_95 = exp(unc$log_ratio - qnorm(.975) * se),
+             upper_95 = exp(unc$log_ratio + qnorm(.975) * se))
+}))
+unc_summary <- by_keys(se_grid, c("contrast", "rho"), function(x)
+  data.frame(comparisons = nrow(x), median_se_log_ratio = median(x$se_log_ratio)))
+tab(unc_summary)
+```
+
+## Threshold evidence
+
+Screen actual reports for two assay methods in the same trial. Separately,
+compare the two reported group means with each numerical cutoff on the
+original scale. The second screen measures agreement of group means only.
+Never replace a participant fraction with a group-mean indicator or assume
+unit equivalence between percent normal and IU/dL.
+
+```{r threshold}
+th <- subset(z$threshold, primary_candidate & !blocked & !alternate)
+stopifnot(all(th$target_id %in% gate$target_id[gate$primary_candidate]))
+threshold_support <- by_keys(th, c("study_id", "trial_name"), function(y)
+  data.frame(rows = nrow(y), osa = sum(y$assay_std == "OSA"), csa = sum(y$assay_std == "CSA"),
+             both = all(c("OSA", "CSA") %in% y$assay_std)))
+cuts <- sort(unique(z$threshold_bounds$cut_ge))
+mean_screen <- do.call(rbind, lapply(cuts, function(k) {
+  data.frame(vis[c("pair_id", "trial_name", "contrast", "unit_std", "num", "ref", "same_n")],
+             cut = k, numerator_ge = vis$num >= k, reference_ge = vis$ref >= k,
+             discordant = (vis$num >= k) != (vis$ref >= k))
+}))
+mean_summary <- by_keys(mean_screen, c("unit_std", "contrast", "cut"), function(x)
+  data.frame(comparisons = nrow(x), different_sides = sum(x$discordant)))
+tab(threshold_support)
+```
+
+Trials reporting both OSA and CSA threshold records under the current
+selection rules: `r sum(threshold_support$both)`. Distribution reconstruction
+and partial identification are separate downstream analyses.
+
+## Same-specimen evidence
+
+The table preserves the reported direction and statistic. A mean of
+specimen ratios, a geometric ratio and a regression slope answer distinct
+questions. Trial plasma, pools and reference materials remain separate.
+Repeat sample results are not independent participants.
+
+```{r calibration}
+cal <- subset(a, !clinical & !blocked & disposition == "calibration_only")
+stopifnot(all(cal$pair_basis == "same_specimens"), all(is.finite(cal$pair_estimate)),
+          !any(cal$activity_id %in% m$activity_id), !anyDuplicated(cal$activity_id))
+calibration <- cal[c("activity_id", "source_id", "evidence_id", "study_id", "family_id", "product_id",
+                     "trial_name", "product_name", "panel_factor", "panel_material", "specimen_type",
+                     "pair_statistic", "pair_direction", "pair_estimate", "pair_unit", "n_analyzed",
+                     "n_paired", "sd", "interval_type",
+                     "interval_level_pct", "lower_bound", "upper_bound", "notes")]
+ix <- match(calibration$evidence_id, z$provenance$evidence_id)
+stopifnot(!anyNA(ix), all(z$provenance$target_id[ix] == calibration$activity_id))
+calibration$location <- z$provenance$table_figure[ix]
+calibration$reported <- z$provenance$raw_statistic[ix]
+calibration$log_ratio <- NA_real_
+is_ratio <- calibration$pair_statistic %in% c("mean_of_ratios", "geometric_mean_ratio")
+stopifnot(all(calibration$pair_estimate[is_ratio] > 0))
+calibration$log_ratio[is_ratio] <- log(calibration$pair_estimate[is_ratio])
+tab(calibration[c("panel_material", "pair_statistic", "pair_direction", "pair_estimate")])
+```
+
+## Visit profiles
+
+Each dot represents a ratio of group arithmetic means. The dashed line
+marks equality. The left panel uses a logarithmic ratio axis. The right
+panel shows the selected FIX source in native visit order.
+
+```{r plot, fig.alt="Visit-level FVIII ratios by trial and FIX ratios by reagent and visit."}
+plot_visits <- function(x, profiles) {
+  old <- par(no.readonly = TRUE)
+  on.exit(par(old))
+  par(mfrow = c(1, 2), las = 1, bty = "n", mgp = c(2.3, .7, 0), tcl = -.25,
+      col.axis = "#42596B", col.lab = "#233D50", col.main = "#16334A", cex.main = 1.05)
+  par(mar = c(6, 6.6, 3, 1))
+  f <- subset(x, factor_type == "FVIII" & contrast == "OSA / CSA")
+  trials <- sort(unique(f$trial_name))
+  plot(NA, xlim = range(c(.85, f$ratio)) * c(.96, 1.08), log = "x",
+       ylim = c(.5, length(trials) + .5), axes = FALSE, xlab = "OSA / CSA", ylab = "",
+       main = "FVIII by trial")
+  axis(1, at = c(1, 1.5, 2, 3, 4, 5))
+  axis(2, at = seq_along(trials), labels = trials, tick = FALSE, cex.axis = .9)
+  abline(v = 1, lty = 2, col = "#78909F")
+  colors <- c("#00796F", "#BD6119", "#6551A0")
+  for (i in seq_along(trials)) {
+    y <- f[f$trial_name == trials[i], ]
+    type <- ifelse(!y$same_n, 3, ifelse(y$n_num == 1, 2, 1))
+    offset <- if (nrow(y) > 1) seq(-.21, .21, length.out = nrow(y)) else 0
+    points(y$ratio, i + offset, pch = c(16, 17, 1)[type], col = colors[type], cex = .95)
+  }
+  legend("bottomleft", inset = c(-.27, -.29), xpd = NA, bty = "n", cex = .77, horiz = TRUE,
+         legend = c("Equal N > 1", "N = 1", "Unequal N"), col = colors, pch = c(16, 17, 1))
+  par(mar = c(6, 3.5, 3, 1))
+  f <- subset(profiles, role_05a == "primary_visit")
+  visits <- unique(f$native_visit[order(f$nominal_year)])
+  contrasts <- sort(unique(f$contrast))
+  plot(NA, xlim = range(seq_along(visits)), ylim = range(c(1, f$ratio)) * c(.91, 1.08),
+       xaxt = "n", xlab = "", ylab = "", main = paste("FIX in", unique(f$trial_name)))
+  axis(1, at = seq_along(visits), labels = visits)
+  abline(h = 1, lty = 2, col = "#78909F")
+  for (i in seq_along(contrasts)) {
+    y <- f[f$contrast == contrasts[i], ]
+    y <- y[order(y$nominal_year), ]
+    lines(match(y$native_visit, visits), y$ratio, type = "o", pch = 14 + i,
+          col = colors[i], lwd = 1.8)
+  }
+  legend("bottomleft", inset = c(0, -.30), xpd = NA, bty = "n", cex = .79,
+         legend = contrasts, col = colors, lwd = 1.8, pch = 14 + seq_along(contrasts))
+}
+if (!is.null(input)) plot_visits(vis, versions)
+```
+
+## Release checks
+
+Use the visit and interval tables for descriptive work. The source replacement
+table, same-specimen estimates and uncertainty scenarios are separate
+analyses. Retain the original 05A data for subsequent distribution fitting.
+
+```{r release}
+summary_values <- c(
+  "Complete clinical groups" = nd(clinical$pair_id),
+  "Clinical group members" = sum(m$set == "clinical"),
+  "Clinical study families" = nd(clinical$family_id),
+  "Clinical products" = nd(clinical$product_id),
+  "Groups with unequal denominators" = nd(clinical$pair_id[!clinical$same_n_group]),
+  "Visit groups" = nd(vis$pair_id),
+  "Annual or interval groups" = nd(other$pair_id),
+  "Visit contrasts" = nrow(vis),
+  "Annual or interval contrasts" = nrow(other),
+  "FVIII OSA versus CSA visits" = sum(vis$factor_type == "FVIII" & vis$contrast == "OSA / CSA"),
+  "FVIII OSA higher" = sum(vis$factor_type == "FVIII" & vis$contrast == "OSA / CSA" & vis$ratio > 1),
+  "FIX visits with multiple OSA reagents" = nd(vis$pair_id[vis$contrast == "SynthASil / Actin FSL"]),
+  "Visit contrasts with SD and equal N above one" = nrow(unc),
+  "Replacement groups analyzed separately" = sum(groups$use06 == "replacement_only"),
+  "Same-specimen estimates" = nrow(calibration),
+  "Trials with both OSA and CSA threshold records" = sum(threshold_support$both))
+summary06 <- data.frame(item = names(summary_values), value = unname(summary_values))
+stopifnot(sum(coverage$groups) == sum(groups$complete_05a),
+          !any(clinical$pair_id %in% groups$pair_id[groups$use06 != "clinical"]),
+          !any(clinical$numerator_id %in% calibration$activity_id),
+          nrow(se_grid) == nrow(unc) * length(rho), all(is.finite(se_grid$se_log_ratio)),
+          all(abs(exp(clinical$log_ratio) - clinical$ratio) < 1e-10),
+          nrow(mean_screen) == nrow(vis) * length(cuts))
+inputs <- data.frame(snapshot = id, stage05a_sha256 = sha(file05a), stage04_sha256 = sha(file04),
+  code_sha256 = if (is.null(input)) NA_character_ else sha(input), cutoff_year = cutoff,
+  min_n = params$min_n, rho = paste(rho, collapse = ", "), status = "descriptive_assay_comparisons")
+result <- list(run_summary = summary06, input_manifest = inputs, group_audit = groups,
+  coverage = coverage, visit_contrasts = vis, other_contrasts = other,
+  visit_summary = visit_summary, trial_summary = trial_summary, product_summary = product_summary,
+  cohort_summary = cohort_summary, other_summary = other_summary,
+  sensitivity = sensitivity, leave_family_out = loo, source_profiles = versions,
+  source_sensitivity = source_sensitivity, se_scenarios = se_grid, uncertainty_summary = unc_summary,
+  calibration = calibration, threshold_support = threshold_support,
+  mean_screen = mean_screen, mean_summary = mean_summary)
+out <- path("data", "interim", "06_assay_discrepancy", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+dest <- file.path(out, "assay_discrepancy.rds")
+saveRDS(result, dest, version = 3)
+stopifnot(identical(readRDS(dest), result))
+csv <- file.path(out, paste0(names(result), ".csv"))
+for (i in seq_along(result)) {
+  write.csv(result[[i]], csv[i], row.names = FALSE, na = "", fileEncoding = "UTF-8")
+}
+artifacts <- c(dest, csv)
+writeLines(paste(vapply(artifacts, sha, ""), basename(artifacts), sep = "  "),
+           file.path(out, "SHA256SUMS"))
+capture.output(sessionInfo(), file = path(cfg$logs, paste0("06_session_", id, ".txt")))
+if (is.null(input)) print(summary06, row.names = FALSE) else tab(summary06)
+```

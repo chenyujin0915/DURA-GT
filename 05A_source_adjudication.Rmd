@@ -1,0 +1,434 @@
+---
+title: "DURA-GT | 05A BENEGENE-2 source adjudication"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  snapshot_id: "v1"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE)
+input <- knitr::current_input(dir = TRUE)
+folder <- if (is.null(input)) getwd() else dirname(normalizePath(input))
+root <- if (tolower(basename(folder)) == "rmd") dirname(folder) else folder
+path <- function(...) file.path(root, ...)
+id <- if (is.null(input)) "v1" else params$snapshot_id
+stopifnot(length(id) == 1L, grepl("^[A-Za-z0-9][A-Za-z0-9_-]*$", id))
+cfg <- readRDS(path("config", "project.rds"))
+sha <- function(f) digest::digest(file = f, algo = "sha256")
+checked <- function(stage, name) {
+  dir <- path("data", "interim", stage, id)
+  f <- file.path(dir, name)
+  sums <- readLines(file.path(dir, "SHA256SUMS"))
+  expected <- substr(sums[trimws(substring(sums, 65)) == name], 1, 64)
+  if (!identical(sha(f), expected)) stop("Checksum mismatch for ", f)
+  f
+}
+file04 <- checked("04_quality_audit", "audited.rds")
+file05 <- checked("05_descriptive", "descriptive.rds")
+z <- readRDS(file04)
+d <- readRDS(file05)
+stopifnot(z$input_manifest$snapshot == id, d$input_manifest$snapshot == id,
+          z$input_manifest$status == "descriptive_release_with_restrictions",
+          d$input_manifest$input_sha256 == sha(file04))
+nct <- "NCT03861273"
+study <- subset(z$trial, nct_id == nct & eligibility == "eligible")
+stopifnot(nrow(study) == 1L, study$protocol_id == "C0371002")
+a <- z$activity
+g <- z$target_status
+ii <- which(a$study_id == study$study_id)
+x <- a[ii, ]
+idx <- match(x$target_id, g$target_id)
+stopifnot(nrow(x) > 0, !anyDuplicated(a$target_id), !anyDuplicated(g$target_id),
+          !anyNA(idx), all(x$disposition == g$disposition[idx]),
+          all(x$clinical & x$phase == "post_infusion" & x$unit_std == "percent_normal"))
+absolute <- function(a) with(a, clinical & primary_candidate &
+                              phase == "post_infusion" & measure_type == "absolute")
+stopifnot(setequal(a$activity_id[absolute(a)], d$activity_index$activity_id))
+tab <- function(x) knitr::kable(x, row.names = FALSE, format = "html", digits = 3,
+                                col.names = gsub("_", " ", names(x)))
+```
+
+<style>
+body { max-width: 1050px; margin: 34px auto; padding: 0 4%; font: 16px/1.55 system-ui,sans-serif; color: #19354b; }
+h1 { font-size: 1.85em; } h2 { font-size: 1.35em; border-top: 2px solid #128078; padding-top: .7em; }
+a { color: #116760; } table { border-collapse: collapse; width: 100%; font-size: 90%; }
+th, td { padding: .4em .65em; border-bottom: 1px solid #d6e1e5; }
+th { background: #184458; color: white; } tr:nth-child(even) { background: #f1f7f8; }
+</style>
+
+## Decision and scope
+
+For C0371002, use EMA Table 5 for the full-cohort arithmetic mean of absolute
+FIX activity at each reported visit. This table covers three assays through
+month 36 under one imputation policy and gives the SD, median and range.
+Select the entire series without ranking individual values or sample sizes.
+Replace the whole profile for each source sensitivity analysis. Never fill
+a gap with another version or pool these versions as independent cohorts.
+
+```{r evidence}
+# The manual reference cells below apply to these exact document versions.
+hashes <- c(
+  EMA = "4be02214294db58a868fda5a1fdde4e6a393f66b4a61d0be74bd09c774c7199e",
+  FDA = "e937c3c4ac80accad2156ac304670dc4be37203982335720382a90e78133a333",
+  CT  = "faad6bc9157bae2807c8e89b1789f113939502eac497c21bd861fdb44ec2c4a4")
+src <- z$sources[match(hashes, z$sources$sha256), ]
+files <- setNames(path(cfg$frozen, id, src$frozen_path), names(hashes))
+if (anyNA(src$source_id) || !setequal(src$source_id, x$source_id) ||
+    !all(vapply(files, sha, "") == hashes)) stop("Source version changed. Review the source tables.")
+sources <- data.frame(profile = names(hashes), source_id = src$source_id,
+  location = c("EMA/323453/2024, Table 5, p. 54", "STN 125786, Table 6, PDF p. 30",
+               "ClinicalTrials.gov, outcomes 4 and 5"),
+  imputation = c("By baseline severity (0.9% or 1.9%)", "Fixed 1.9%", "Fixed 1.9%"),
+  visit_role = c("Primary", "Replacement", "Replacement"), sha256 = src$sha256)
+x$profile <- sources$profile[match(x$source_id, sources$source_id)]
+p <- z$provenance[match(x$evidence_id, z$provenance$evidence_id), ]
+stopifnot(all(p$target_id == x$target_id), all(p$source_id == x$source_id),
+          all(p$pdf_page[x$profile == "EMA"] == 54), all(p$pdf_page[x$profile == "FDA"] == 30))
+x$method <- ifelse(x$assay_std == "CSA", "CSA",
+                   ifelse(x$reagent_std == "Actin FSL", "Actin", x$reagent_std))
+x$visit <- ifelse(x$window_type == "point",
+                  paste0(toupper(substr(x$time_unit, 1, 1)), x$time_value), "W12_M15")
+point <- with(x, cohort_type == "full_cohort" & window_type == "point" &
+                measure_type == "absolute" & mean_type == "arithmetic")
+change <- with(x, measure_type == "change_from_baseline" & mean_type == "least_squares")
+geo <- with(x, cohort_type == "full_cohort" & window_type == "interval" &
+              measure_type == "absolute" & mean_type == "geometric")
+subgroup <- x$cohort_type == "subgroup"
+stopifnot(all(point + change + geo + subgroup == 1L),
+          all(x$profile[change] == "EMA"), all(x$profile[geo] == "CT"),
+          all(x$profile[subgroup] == "FDA"), all(x$assay_std[x$method != "CSA"] == "OSA"),
+          all(x$visit[point & x$profile != "CT"] == x$time_label[point & x$profile != "CT"]))
+tab(sources[1:5])
+```
+
+CT denotes the frozen registry results. Following withdrawal, dropout or
+resumption of prophylaxis, EMA specifies 0.9% for severe and 1.9% for
+moderately severe disease. The parenthetical rule and the preceding text
+on page 54 clarify the generic 1.9% wording in the footnote.
+FDA and CT specify 1.9%. The FDA footnote reports imputation for six
+participants across visits, with one at M6, five at M15 and three at M24.
+These counts overlap and do not identify assay-specific observed sample sizes.
+
+## Verification against frozen evidence
+
+The PDF reference values below come from the two regulatory tables and the
+FDA corticosteroid paragraph. The registry check reads the result classes
+and their denominators directly. A disagreement stops the release.
+
+```{r reference}
+# EMA columns after maximum refer to the separate MMRM change estimates.
+ema <- read.table(header = TRUE, text = "
+visit method n_analyzed mean sd median minimum maximum ls se lower_bound upper_bound
+W12 SynthASil 44 27.79 15.226 26.45 3.2 68.6 26.63 2.671 21.39 31.87
+M6  SynthASil 39 27.64 21.373 23.20 0.9 99.7 26.25 2.679 21.00 31.51
+M15 SynthASil 39 26.17 25.100 22.50 0.9 119.0 24.70 2.678 19.44 29.95
+M24 SynthASil 39 26.47 25.092 22.90 0.9 123.4 24.66 2.688 19.38 29.93
+M36 SynthASil 13 23.83 19.165 21.80 0.9 74.8 25.47 3.021 19.54 31.40
+W12 Actin 44 13.58 8.047 13.58 1.7 35.1 12.53 1.806 8.99 16.08
+M6  Actin 41 13.08 11.170 10.10 0.6 55.0 11.93 1.808 8.38 15.47
+M15 Actin 39 13.96 15.403 10.20 0.9 69.8 12.57 1.810 9.02 16.12
+M24 Actin 38 15.70 16.392 12.85 0.9 87.3 13.81 1.818 10.24 17.37
+M36 Actin 13 14.57 12.473 12.50 0.9 47.6 16.88 2.049 12.86 20.90
+W12 CSA 44 13.91 9.302 12.05 1.4 36.3 12.78 1.561 9.71 15.84
+M6  CSA 40 14.81 12.988 10.30 0.9 57.7 13.04 1.569 9.96 16.12
+M15 CSA 38 15.19 16.647 10.00 0.9 74.2 13.60 1.571 10.52 16.69
+M24 CSA 39 14.61 16.648 9.60 0.9 80.3 13.07 1.582 9.96 16.17
+M36 CSA 13 11.62 10.549 10.10 0.9 40.8 10.45 1.958 6.61 14.29")
+fda <- read.table(header = TRUE, text = "
+visit method n_analyzed mean sd median minimum maximum
+W12 SynthASil 44 28 15.2 26 3 69
+W12 Actin 43 14 8.1 13 2 35
+W12 CSA 44 14 9.3 12 1 36
+M6 SynthASil 39 28 21.3 23 2 100
+M6 Actin 41 13 11.1 10 1 55
+M6 CSA 40 15 13.0 10 1 58
+M15 SynthASil 35 27 25.7 23 2 119
+M15 Actin 34 13 12.8 10 2 62
+M15 CSA 35 16 17.0 10 2 74
+M24 SynthASil 22 25 22.6 23 2 95
+M24 Actin 22 13 11.9 9 1 47
+M24 CSA 22 15 18.8 10 1 80")
+steroids <- data.frame(cohort_label = rep(c("With corticosteroids", "Without corticosteroids"), each = 3),
+  method = rep(c("Actin", "CSA", "SynthASil"), 2), n_analyzed = rep(c(28, 17), each = 3),
+  mean = c(10.7, 11.5, 22.2, 15.8, 16.7, 16.8), sd = c(8, 9.2, 14.8, 9.7, 11.6, 11.6))
+
+reg <- jsonlite::read_json(files[["CT"]])
+stopifnot(reg$protocolSection$identificationModule$nctId == nct)
+outcomes <- reg$resultsSection$outcomeMeasuresModule$outcomeMeasures
+registry <- function(i) {
+  o <- outcomes[[i]]
+  stopifnot(o$paramType == if (i == 4L) "GEOMETRIC_MEAN" else "MEAN",
+            o$unitOfMeasure == "Percentage of Normal", o$dispersionType == "Standard Deviation",
+            grepl("imputed as 1.9%", o$populationDescription, fixed = TRUE))
+  do.call(rbind, lapply(seq_along(o$classes), function(k) {
+    cl <- o$classes[[k]]
+    m <- cl$categories[[1]]$measurements[[1]]
+    den <- if (i == 4L) o$denoms else cl$denoms
+    counts <- den[[1]]$counts
+    hit <- which(vapply(counts, function(q) q$groupId == m$groupId, logical(1)))
+    stopifnot(length(hit) == 1L, den[[1]]$units == "Participants")
+    data.frame(json_path = sprintf(paste0("resultsSection.outcomeMeasuresModule.outcomeMeasures[%d]",
+      ".classes[%d].categories[0].measurements[0]"), i - 1L, k - 1L),
+      time_label = paste(cl$title, o$timeFrame, sep = " / "),
+      visit = if (i == 4L) "W12_M15" else sub(":.*", "", sub("Week ", "W", cl$title)),
+      method = if (grepl("Actin", cl$title)) "Actin" else if (grepl("Synth", cl$title)) "SynthASil" else "CSA",
+      n_analyzed = as.numeric(counts[[hit]]$value), mean = as.numeric(m$value), sd = as.numeric(m$spread))
+  }))
+}
+x$json_path <- p$json_path
+verify <- function(rows, ref, key = c("visit", "method")) {
+  code <- function(y) do.call(paste, c(y[key], sep = "|"))
+  have <- x[rows, names(ref), drop = FALSE]
+  stopifnot(!anyDuplicated(code(have)), !anyDuplicated(code(ref)), setequal(code(have), code(ref)))
+  wanted <- ref[match(code(have), code(ref)), ]
+  for (nm in names(ref)) {
+    bad <- is.na(have[[nm]]) | have[[nm]] != wanted[[nm]]
+    if (any(bad)) stop("Check ", nm, " for ", paste(x$target_id[rows][bad], collapse = ", "))
+  }
+  data.frame(target_id = x$target_id[rows], fields_checked = paste(names(ref), collapse = " | "),
+             verified = TRUE)
+}
+lsref <- transform(ema, mean = ls)[c("visit", "method", "n_analyzed", "mean", "se", "lower_bound", "upper_bound")]
+checks <- rbind(verify(point & x$profile == "EMA", ema[names(fda)]),
+                verify(change, lsref), verify(point & x$profile == "FDA", fda),
+                verify(subgroup, steroids, c("cohort_label", "method")),
+                verify(geo, registry(4L), "json_path"),
+                verify(point & x$profile == "CT", registry(5L), "json_path"))
+stopifnot(!anyDuplicated(checks$target_id), setequal(checks$target_id, x$target_id),
+          all(x$mean_std[point] == x$mean[point]), all(x$sd_std[point] == x$sd[point]),
+          all(x$hold[subgroup] == (x$method[subgroup] == "SynthASil")))
+verified <- as.data.frame.matrix(table(x$profile, x$mean_type))
+tab(data.frame(profile = rownames(verified), verified))
+```
+
+## Overlap review
+
+The comparison index links W24 with M6 and W65 with M15 for review only.
+It never changes the native visit, elapsed time or observation window.
+Compatibility requires equal denominators and overlapping rounding intervals
+for both means and SDs. This screen does not establish identical participants,
+visit windows or data cuts.
+
+```{r overlap}
+profiles <- x[point, c("target_id", "source_id", "profile", "visit", "method", "pair_id",
+                       "nominal_year", "n_analyzed", "mean", "sd", "median", "minimum", "maximum")]
+profiles$review_visit <- profiles$visit
+aliases <- c(W24 = "M6", W65 = "M15")
+k <- profiles$visit %in% names(aliases)
+profiles$review_visit[k] <- aliases[profiles$visit[k]]
+profiles$mean_half <- ifelse(profiles$profile == "FDA", 0.5, 0.005)
+profiles$sd_half <- ifelse(profiles$profile == "FDA", 0.05, 0.0005)
+stopifnot(all(nzchar(profiles$pair_id)), !anyNA(profiles$pair_id),
+          !anyDuplicated(profiles[c("profile", "review_visit", "method")]),
+          all(table(profiles$pair_id, profiles$method) == 1L),
+          all(table(profiles$profile, profiles$method) > 0L),
+          !anyDuplicated(unique(profiles[c("profile", "visit", "pair_id")])$pair_id),
+          length(unique(profiles$pair_id)) == nrow(unique(profiles[c("profile", "visit")])))
+compare <- function(pair) {
+  q <- merge(profiles[profiles$profile == pair[1], ], profiles[profiles$profile == pair[2], ],
+             by = c("review_visit", "method"), suffixes = c("_a", "_b"))
+  q$native_label_match <- q$visit_a == q$visit_b
+  q$n_difference <- q$n_analyzed_a - q$n_analyzed_b
+  q$mean_difference <- q$mean_a - q$mean_b
+  q$sd_difference <- q$sd_a - q$sd_b
+  q$compatible <- with(q, n_difference == 0 &
+    abs(mean_difference) <= mean_half_a + mean_half_b + 1e-10 &
+    abs(sd_difference) <= sd_half_a + sd_half_b + 1e-10)
+  q
+}
+crosscheck <- do.call(rbind, combn(sources$profile, 2, compare, simplify = FALSE))
+by_pair <- aggregate(cbind(cells = rep(1L, nrow(crosscheck)), same_n = as.integer(n_difference == 0),
+                           compatible = as.integer(compatible)) ~ profile_a + profile_b, crosscheck, sum)
+tab(by_pair)
+```
+
+## Source decisions
+
+The primary series includes the full-cohort visit means. The registry
+geometric mean over W12 to M15 is a separate estimand. Keep adjusted changes
+and steroid subgroups separate from the primary series. The FDA narrative
+and the direction of the two SynthASil subgroup means disagree. Both
+subgroup values retain their original holds.
+
+```{r decisions}
+use <- point & x$profile == "EMA"
+alt <- point & !use
+stopifnot(!any(x$blocked[point] | x$hold[point] | x$field_conflict[point]),
+          all(x$disposition[point] %in% c("candidate", "alternate", "source_selection")),
+          all(x$restrictions[point] %in% c("", "no_joint_weight", "separate_version",
+                                          "no_joint_weight | separate_version")),
+          length(unique(x$cohort_id[point])) == 1L,
+          all(x$cohort_id[point] %in% z$cohort$cohort_id[z$cohort$disposition == "candidate"]))
+role <- rep("subgroup_context", nrow(x))
+role[use] <- "primary_visit"
+role[alt] <- "replacement_visit"
+role[change] <- "adjusted_change"
+role[geo] <- "geometric_interval"
+role[x$blocked] <- "hold"
+before <- g[idx, ]
+j <- idx[point]
+g$source_choice_needed[j] <- FALSE
+g$alternate[j] <- alt[point]
+g$primary_candidate[j] <- use[point]
+g$decision[j] <- g$disposition[j] <- ifelse(use[point], "candidate", "alternate")
+g$restrictions[j] <- ifelse(use[point], "", "separate_version")
+for (nm in c("primary_candidate", "disposition", "alternate", "decision", "restrictions")) {
+  a[[nm]][ii[point]] <- g[[nm]][j]
+}
+# Retain the incoming coding in the ledger. Only the derived copy is updated.
+a$role_05a <- "outside_review"
+a$role_05a[ii] <- role
+ct <- ii[x$profile == "CT"]
+a$post_restart[ct] <- a$restart_policy[ct] <- "imputed"
+a$denominator_basis[ct] <- "other"
+a$imputation_rule[c(ct, ii[point & x$profile == "FDA"])] <-
+  "1.9% after withdrawal, dropout or FIX prophylaxis resumption. N analyzed may include imputations."
+pdf_visit <- ii[point & x$profile %in% c("EMA", "FDA")]
+a$shl_hours[pdf_visit] <- 7 * 24
+a$ehl_hours[pdf_visit] <- 14 * 24
+a$exogenous_rule[pdf_visit] <- "Exclude FIX samples within 7 days (SHL) or 14 days (EHL)."
+ledger <- x[c("target_id", "evidence_id", "cohort_id", "source_id", "profile", "visit", "method",
+              "pair_id", "measure_type", "mean_type", "n_analyzed", "mean", "sd", "hold")]
+ledger$locator <- ifelse(x$profile == "CT", p$json_path, paste("PDF", p$pdf_page, p$table_figure))
+ledger$fields_checked <- checks$fields_checked[match(x$target_id, checks$target_id)]
+ledger$review_role <- role
+ledger$source_choice_04 <- before$source_choice_needed
+ledger$source_choice_05a <- g$source_choice_needed[idx]
+for (nm in c("disposition", "primary_candidate", "restrictions", "decision", "post_restart",
+             "denominator_basis", "imputation_rule", "exogenous_rule")) {
+  ledger[[paste0(nm, "_04")]] <- x[[nm]]
+  ledger[[paste0(nm, "_05a")]] <- a[[nm]][ii]
+}
+ledger$reason <- c(primary_visit = "Complete three-assay EMA profile under one policy",
+  replacement_visit = "Overlapping cohort. Replace the entire primary profile in a separate analysis",
+  adjusted_change = "MMRM change from baseline",
+  geometric_interval = "Geometric interval summary across visits",
+  subgroup_context = "Nested steroid subgroup",
+  hold = "SynthASil subgroup direction conflicts with the FDA narrative")[role]
+stopifnot(!any(g$source_choice_needed[idx]), !any(g$primary_candidate &
+            (g$alternate | g$blocked | g$hold | g$source_choice_needed)),
+          identical(g$hold, z$target_status$hold), identical(g$blocked, z$target_status$blocked),
+          identical(a[-ii, names(z$activity)], z$activity[-ii, ]),
+          identical(g[-j, ], z$target_status[-j, ]))
+tab(aggregate(list(records = ledger$target_id), ledger[c("profile", "review_role")], length))
+```
+
+## Handoff to assay analysis
+
+Use one comparison per visit. Group means with equal denominators do not
+establish patient-level pairing. Keep assay-specific denominators when they
+differ. A restricted analysis can use visits with equal denominators.
+The registry interval and the adjusted changes must never add independent
+weight to a model of the same visits.
+
+```{r groups}
+groups <- d$assay_groups
+eligible <- absolute(a)
+members <- strsplit(groups$members, " | ", fixed = TRUE)
+group_all <- function(ok) vapply(members, function(ids) all(ids %in% a$activity_id[ok]), logical(1))
+stopifnot(all(lengths(members) == groups$records),
+          all(groups$all_candidate == group_all(absolute(z$activity))),
+          all(unlist(members) %in% a$activity_id))
+groups$complete_05 <- groups$pass04 & groups$all_candidate
+groups$all_candidate <- group_all(eligible)
+groups$all_arithmetic <- group_all(eligible & a$mean_type == "arithmetic" & is.finite(a$mean_std))
+groups$any_alternate <- !group_all(!a$alternate)
+groups$complete_05a <- groups$pass04 & groups$all_candidate
+groups$role_05a <- "outside_review"
+for (pid in unique(x$pair_id)) {
+  rr <- unique(role[x$pair_id == pid])
+  k <- which(groups$pair_id == pid)
+  stopifnot(length(k) == 1L, length(rr) == 1L || "hold" %in% rr,
+            setequal(members[[k]], x$activity_id[x$pair_id == pid]))
+  groups$role_05a[k] <- if ("hold" %in% rr) "hold" else rr
+}
+primary <- subset(a, role_05a == "primary_visit")
+visits <- subset(groups, role_05a == "primary_visit")
+stopifnot(all(visits$complete_05a & visits$all_arithmetic & visits$osa_csa & visits$multiple_osa),
+          all(visits$records == 3L), !any(visits$paired_n_reported), !any(primary$alternate),
+          setequal(primary$target_id, profiles$target_id[profiles$profile == "EMA"]),
+          !any(groups$complete_05a & groups$role_05a %in% c("replacement_visit", "hold", "adjusted_change")))
+visit_table <- reshape(subset(profiles, profile == "EMA",
+  select = c(visit, nominal_year, pair_id, method, n_analyzed, mean)),
+  idvar = c("visit", "nominal_year", "pair_id"), timevar = "method", direction = "wide")
+visit_table <- visit_table[order(visit_table$nominal_year), ]
+visit_table$same_n <- visits$same_n[match(visit_table$pair_id, visits$pair_id)]
+stopifnot(all(visit_table$same_n == apply(visit_table[grep("^n_analyzed", names(visit_table))],
+                                         1, function(v) length(unique(v)) == 1L)))
+tab(visit_table[setdiff(names(visit_table), c("pair_id", "nominal_year"))])
+```
+
+## Release checks
+
+The broad counts follow the stage 05 definition, which includes interval
+summaries. For BENEGENE-2 use `primary_visits` for the fixed-visit analysis
+and one source at a time from `source_profiles` for replacement analyses.
+Use `assay_groups` to track the complete project-wide groups. The source
+choice gives no permission to use future information for historical forecasts.
+A registry update date is not a visit-level data cutoff.
+
+FDA Table 6 also reports W4 on PDF page 29. The frozen extraction has no W4
+record for this cohort. The separate review queue preserves those cells
+outside the analysis. EMA page 55 interval estimates do not supply extra
+fixed visits.
+
+```{r release}
+restrictions <- z$restrictions
+keep <- !restrictions$target_id %in% x$target_id[point] |
+        !restrictions$code %in% c("source_profile", "alternate_release")
+additional <- g[idx[alt], c("target_table", "target_id", "source_id", "evidence_id")]
+additional$code <- "alternate_release"
+additional$action <- "separate_version"
+restrictions <- rbind(restrictions[keep, ], additional)
+stopifnot(!any(restrictions$target_id %in% primary$target_id),
+          setequal(subset(restrictions, target_id %in% x$target_id[point])$target_id, x$target_id[alt]))
+queue <- data.frame(source_id = sources$source_id[sources$profile == "FDA"],
+  locator = "Table 6, PDF p. 29", visit = "W4", method = c("SynthASil", "Actin", "CSA"),
+  n_analyzed = c(42, 42, 43), mean = c(19, 9, 9), sd = c(7.5, 4.4, 4.5),
+  median = c(18, 9, 8), minimum = c(4, 1, 2), maximum = c(32, 22, 22),
+  unit = "percent_normal", status = "Outside frozen extraction. Recheck before use.")
+summary_values <- c(
+  "BENEGENE-2 activity rows verified" = nrow(checks),
+  "Pending nonalternate rows before review" = sum(before$source_choice_needed & !before$alternate),
+  "Pending source choices after review" = sum(g$source_choice_needed[idx]),
+  "Primary visit rows" = nrow(primary),
+  "Replacement visit rows" = sum(alt),
+  "Newly included primary rows" = sum(use & !before$primary_candidate),
+  "Previously eligible rows moved to replacement" = sum(alt & before$primary_candidate),
+  "Registry rows with clarified imputation" = length(ct),
+  "Held subgroup rows carried forward" = sum(x$hold),
+  "Primary three-assay visits" = nrow(visits),
+  "Primary visits with unequal denominators" = sum(!visits$same_n),
+  "Project absolute records before review" = nrow(d$activity_index),
+  "Project absolute records after review" = sum(eligible),
+  "Project complete groups before review" = sum(groups$complete_05),
+  "Project complete groups after review" = sum(groups$complete_05a))
+summary05a <- data.frame(item = names(summary_values), value = unname(summary_values))
+inputs <- data.frame(snapshot = id, nct = nct, study_id = study$study_id,
+  stage04_sha256 = sha(file04), stage05_sha256 = sha(file05),
+  code_sha256 = if (is.null(input)) NA_character_ else sha(input),
+  status = "source_adjudicated_for_assay_review")
+result <- list(run_summary = summary05a, input_manifest = inputs, sources = sources,
+  decisions = ledger, source_profiles = profiles, crosscheck = crosscheck, comparison_summary = by_pair,
+  primary_visits = primary, visit_summary = visit_table, review_queue = queue,
+  activity = a, target_status = g, restrictions = restrictions, assay_groups = groups)
+out <- path("data", "interim", "05A_source_adjudication", id)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+dest <- file.path(out, "adjudicated.rds")
+saveRDS(result, dest, version = 3)
+stopifnot(identical(readRDS(dest), result))
+csv <- file.path(out, paste0(names(result), ".csv"))
+for (i in seq_along(result)) {
+  write.csv(result[[i]], csv[i], row.names = FALSE, na = "", fileEncoding = "UTF-8")
+}
+artifacts <- c(dest, csv)
+writeLines(paste(vapply(artifacts, sha, ""), basename(artifacts), sep = "  "),
+           file.path(out, "SHA256SUMS"))
+capture.output(sessionInfo(), file = path(cfg$logs, paste0("05A_session_", id, ".txt")))
+if (is.null(input)) print(summary05a, row.names = FALSE) else tab(summary05a)
+```
