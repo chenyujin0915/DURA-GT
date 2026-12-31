@@ -1,0 +1,661 @@
+---
+title: "DURA-GT | Identification limits for long-term activity forecasts"
+subtitle: "Stage 17A | Population means under delayed decline and abrupt change"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  workers: 3
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+if (!exists("params")) params <- list(snapshot="v1",workers=2L)
+id <- params$snapshot
+root <- normalizePath(if (basename(getwd())=="Rmd") ".." else ".")
+path <- function(...)file.path(root,...)
+stage <- function(x)path("data","interim",x,id)
+out <- stage("17A_long_term_identification")
+dir.create(file.path(out,"cache"),showWarnings=FALSE,recursive=TRUE)
+sha <- function(x)digest::digest(file=x,algo="sha256")
+checked <- function(folder,name) {
+  f <- file.path(stage(folder),name)
+  stopifnot(paste(sha(f),name,sep="  ")%in%readLines(file.path(dirname(f),"SHA256SUMS")))
+  f
+}
+f13 <- checked("13_simulation_design","simulation_design.rds")
+f16 <- checked("16_simulation_prediction","prediction_simulation.rds")
+f17 <- checked("17_simulation_robustness","robustness.rds")
+z17 <- readRDS(f17)
+ref <- z17$tables$input_hashes
+files <- path("R",paste0(c("09_aggregate_likelihood_","10_trajectory_","13_simulation_",
+                           "16_prediction_","16A_stacking_"),id,".R"))
+tracked <- c(files,f13,f16)
+hash <- unname(vapply(tracked,sha,""))
+stopifnot(all(hash==ref$sha256[match(basename(tracked),ref$file)]))
+for (f in files) source(f,local=TRUE)
+plan <- readRDS(f13)
+old <- readRDS(f16)
+times <- old$times
+fields <- old$fields
+g <- plan$config
+late <- subset(plan$scenarios,stage==17 & stress=="late_drop")
+s <- subset(plan$scenarios,id==late$control)
+stopifnot(nrow(s)==1,nrow(late)==1,s$law=="Lognormal",s$factor_type=="FIX",
+          s$stream==late$stream,s$assay=="fixed",s$missing=="complete",s$cohorts==3,
+          s$assays==2,s$overlap==1,s$trajectory=="M2",s$origin==3)
+bank <- old$banks[[paste(s$tier,s$n,sep="_")]]
+B <- s$target
+cfg <- list(origins=c(2,3,4,5),years=z17$panel[[s$id]]$years,change=s$origin,
+            rate=g$late_rate,jump=.5,caps=c(.10,.25,.50),alpha=.05,
+            calibration=99999L,seed=170031L,order=designA$bayes)
+stopifnot(all(cfg$origins%in%times),B==late$target)
+```
+
+
+```{r data, include=FALSE}
+random17 <- function(s) {
+  n <- s$n
+  t <- g$visit[[s$schedule]]
+  B <- s$target
+  N <- n*length(t)
+  first <- seed13(plan,s$id,1)
+  z <- with_seed13(first,{
+    seed <- first
+    vapply(seq_len(B),function(i) {
+      assign(".Random.seed",seed,envir=.GlobalEnv)
+      seed <<- parallel::nextRNGSubStream(seed)
+      c(rnorm(3*N),runif(N),rnorm(3*N),runif(N),rnorm(3*N),runif(N))
+    },numeric(12*N))
+  })
+  block <- function(j,ar=TRUE) {
+    x <- matrix(aperm(array(z[j*N+seq_len(N),],c(n,length(t),B)),c(1,3,2)),n*B)
+    if (ar) for (k in seq_along(t)[-1]) {
+      r <- s$rho^(t[k]-t[k-1])
+      x[,k] <- r*x[,k-1]+sqrt(1-r^2)*x[,k]
+    }
+    x
+  }
+  lapply(0:2,function(j)list(bio=block(4*j),a=block(4*j+1),b=block(4*j+2),u=block(4*j+3,FALSE)))
+}
+summ17 <- function(x,n) {
+  a <- lapply(x,function(y) {
+    z <- matrix(y,n)
+    cbind(colMeans(z,na.rm=TRUE),matrixStats::colSds(z,na.rm=TRUE),
+          matrixStats::colQuantiles(z,probs=c(.25,.5,.75),na.rm=TRUE))
+  })
+  y <- array(do.call(cbind,a),c(nrow(x[[1]])/n,ncol(x[[1]]),5,length(x)))
+  aperm(y,c(1,2,4,3))
+}
+# Recreate the Stage 13 control. A common positive factor scales all five summaries.
+source17A <- function(s) {
+  t <- g$visit[[s$schedule]]
+  z <- random17(s)
+  x <- lapply(1:3,function(j) {
+    law <- law13(s,g,rep(curve13(s,g,t,j),each=s$n*B))
+    y <- lapply(1:2,function(m) {
+      u <- sqrt(1-s$noise^2)*z[[j]]$bio+s$noise*z[[j]][[m+1]]
+      raw <- matrix(quant13(pnorm(c(u)),law),ncol=length(t))
+      raw*assay13(s,g,j,m,t)$scale
+    })
+    summ17(y,s$n)
+  })
+  list(t=t,x=x)
+}
+base <- source17A(s)
+shift17A <- function(t,world) {
+  gap <- pmax(t-cfg$change,0)
+  switch(world,plateau=rep(1,length(t)),delayed=exp(-cfg$rate*gap),
+         step=ifelse(gap>0,cfg$jump,1),stop("Unknown world"))
+}
+train17A <- function(base,o,world) {
+  j <- which(base$t<=o)
+  tt <- base$t[j]
+  list(t=tt,x=lapply(base$x,function(x)
+    sweep(x[,j,,,drop=FALSE],2,shift17A(tt,world),"*")))
+}
+worlds <- c("plateau","delayed","step")
+truth17A <- function(h,w)curve13(s,g,h)*shift17A(h,w)
+stopifnot(max(abs(truth17A(base$t,"delayed")-curve13(late,g,base$t)))<1e-10)
+# Check both historical streams against individual calls to the original generator.
+for (i in c(1L,B)) for (w in worlds[1:2]) {
+  a <- simulate13(plan,if(w=="plateau")s$id else late$id,i)$summary
+  v <- as.matrix(a[fields])
+  u <- do.call(rbind,lapply(base$x,function(x)matrix(x[i,,,],ncol=length(fields))))
+  stopifnot(max(abs(v-sweep(u,1,shift17A(a$year,w),"*")))<1e-8)
+}
+```
+
+
+```{r refit, include=FALSE}
+# Only the horizon list changes. All post-cutoff observations stay outside fitting.
+fit17A <- function(b,years) {
+  o <- max(b$t)
+  localPlan <- list(tables=list(windows=data.frame(origin=o,year=years)))
+  f <- forecast16
+  environment(f) <- list2env(list(plan=localPlan),parent=environment(forecast16))
+  a <- f(b,list(origin=o,horizon=years[1],factor_type=s$factor_type),bank,cfg$order)
+  ev <- evidenceA(b$x[[1]],b$t,bank,s$factor_type,cfg$order)
+  w <- confirmRule(a$logp,a$pred[[1]]$m,ev,b$t)[c("regularized","equal","static")]
+  stopifnot(all(vapply(w,function(u)min(u)>=0 && max(abs(rowSums(u)-1))<1e-9,TRUE)))
+  setNames(lapply(a$pred,function(p)lapply(w,function(weight) {
+    x <- mix16(p,weight)
+    cbind(mu=x$m,v=x$v)
+  })),years)
+}
+jobs <- expand.grid(origin=cfg$origins,world=worlds,stringsAsFactors=FALSE)
+jobs$key <- with(jobs,paste(origin,ifelse(origin<=cfg$change,"plateau",world),sep="_"))
+keys <- unique(jobs$key)
+run17A <- function(key) {
+  j <- jobs[match(key,jobs$key),]
+  b <- train17A(base,j$origin,j$world)
+  years <- cfg$years[cfg$years>j$origin]
+  stopifnot(max(b$t)==j$origin,length(years)>0)
+  code <- digest::digest(list(hash,cfg,b,deparse(fit17A)))
+  file <- file.path(out,"cache",paste0(key,"_",code,".rds"))
+  if(file.exists(file)) return(readRDS(file))
+  x <- fit17A(b,years)
+  saveRDS(x,file)
+  x
+}
+fits <- if (.Platform$OS.type=="windows" || params$workers==1) lapply(keys,run17A) else
+  parallel::mclapply(keys,run17A,mc.cores=params$workers,mc.set.seed=FALSE)
+names(fits) <- keys
+stopifnot(!any(vapply(fits,inherits,TRUE,"try-error")))
+for (j in seq_len(nrow(jobs))) {
+  r <- jobs[j,]
+  a <- train17A(base,r$origin,r$world)
+  fake <- base
+  fake$x <- lapply(base$x,function(x) {
+    x[,base$t>r$origin,,] <- NA_real_
+    x
+  })
+  stopifnot(identical(a,train17A(fake,r$origin,r$world)))
+  if (r$origin<=cfg$change) stopifnot(identical(a,train17A(base,r$origin,"plateau")))
+}
+get17A <- function(o,w,h)fits[[jobs$key[jobs$origin==o & jobs$world==w]]][[as.character(h)]]
+methodsA <- names(get17A(s$origin,"plateau",s$horizon))
+replay <- bind13(lapply(c(s$id,late$id),function(id) {
+  z <- z17$panel[[id]]
+  bind13(lapply(seq_along(z$years),function(k) {
+    h <- z$years[k]
+    w <- if(id==s$id)"plateau" else "delayed"
+    a <- get17A(s$origin,w,h)
+    bind13(lapply(methodsA,function(m) {
+      err <- abs(a[[m]]-z$pred[[k]][[m]][,c("mu","v")])
+      data.frame(id,year=h,method=m,max_error=max(err),
+                 truth_error=max(abs(z$truth[[k]]$population-truth17A(h,w))))
+    }))
+  }))
+}))
+stopifnot(max(replay$max_error)<1e-7,max(replay$truth_error)<1e-9)
+```
+
+
+```{r bounds, include=FALSE}
+# Rate is a bound on minus the log slope. Retention is the smallest allowed multiplier.
+bounds17A <- function(lower,upper,lag,rate,retention=1) {
+  stopifnot(all(is.finite(c(lower,upper,lag,rate,retention))),all(lower>0),
+            all(upper>=lower),all(lag>0),all(rate>=0),all(retention>0 & retention<=1))
+  cbind(lo=lower*retention*exp(-rate*lag),hi=upper+0*lag+0*rate+0*retention)
+}
+risk17A <- function(lo,hi,alpha=.05) {
+  stopifnot(all(hi>=lo),alpha>0,alpha<.5)
+  d <- hi-lo
+  data.frame(lo,hi,span=d,minimax=(lo+hi)/2,radius=d/2,squared_floor=(d/2)^2,
+    pair_width_floor=(1-2*alpha)*d,continuum_width_floor=(1-alpha)*d)
+}
+expand17A <- function(p,lag,rate=0,retention=1,alpha=.05) {
+  stopifnot(all(is.finite(p)),all(p[,"v"]>0),alpha>0,alpha<1)
+  r <- qnorm(1-alpha/2)*sqrt(p[,"v"])
+  bounds17A(exp(p[,"mu"]-r),exp(p[,"mu"]+r),lag,rate,retention)
+}
+score17A <- function(z,y,alpha=.05) {
+  lo <- z[,1]
+  hi <- z[,2]
+  stopifnot(all(is.finite(c(z,y))),all(lo<=hi),all(y>0))
+  width <- hi-lo
+  cbind(cover=100*(lo<=y & y<=hi),width=width,below=100*(y<lo),above=100*(y>hi),
+        interval=width+2/alpha*(pmax(lo-y,0)+pmax(y-hi,0)))
+}
+mc17A <- function(x)sd(x)/sqrt(length(x))
+avg17A <- function(x) {
+  se <- apply(x,2,mc17A)
+  data.frame(as.list(colMeans(x)),as.list(setNames(se,paste0(names(se),"_se"))),row.names=NULL)
+}
+windows <- subset(expand.grid(origin=cfg$origins,year=cfg$years),origin<year)
+classes <- data.frame(rule=c("slow","moderate","fast","fast_step"),
+                      rate=c(cfg$caps,max(cfg$caps)),retention=c(1,1,1,cfg$jump))
+# Separate a constrained absolute slope from a decrement relative to a baseline curve.
+bounds <- bind13(lapply(seq_len(nrow(windows)),function(i) {
+  a <- windows[i,]
+  x <- truth17A(a$origin,"plateau")
+  z <- bounds17A(x,x,a$year-a$origin,classes$rate,classes$retention)
+  data.frame(origin=a$origin,year=a$year,classes,anchor=x,risk17A(z[,1],z[,2],cfg$alpha))
+}))
+pair <- bind13(lapply(cfg$years,function(h) {
+  high <- truth17A(h,"plateau")
+  low <- truth17A(h,"delayed")
+  data.frame(year=h,risk17A(low,high,cfg$alpha))
+}))
+stopifnot(max(abs(pair$radius-z17$tables$twins$worst_error_floor))<1e-9)
+# The future mean threshold is separate from an individual probability.
+cuts <- bind13(lapply(g$cuts,function(cut) {
+  f <- function(x)plnorm(cut,log(x)-log1p(s$cv^2)/2,sqrt(log1p(s$cv^2)),lower.tail=FALSE)
+  data.frame(year=pair$year,cut,mean_status=ifelse(pair$lo>=cut,"all above or equal",
+    ifelse(pair$hi<cut,"all below","undetermined")),p_min=f(pair$lo),p_max=f(pair$hi))
+}))
+# Endpoint attainment, nesting and intermediate path checks on the absolute-rate class.
+for (i in seq_len(nrow(bounds))) {
+  r <- bounds[i,]
+  t <- seq(0,1,length.out=101)
+  path_values <- r$anchor*r$retention^t*exp(-r$rate*t*(r$year-r$origin))
+  stopifnot(max(abs(range(path_values)-c(r$lo,r$hi)))<1e-9,
+            max(abs(r$minimax-c(r$lo,r$hi)))<=r$radius+1e-9,all(diff(path_values)<=0))
+}
+stopifnot(all(vapply(split(bounds$lo,interaction(bounds$origin,bounds$year,drop=TRUE)),
+                     function(a)all(diff(a)<=0),TRUE)))
+```
+
+
+```{r score, include=FALSE}
+# All tests compare population means on the reference scale.
+predictions <- list()
+paired <- list()
+for (i in seq_len(nrow(windows))) for (w in worlds) for (m in methodsA) {
+  o <- windows$origin[i]
+  h <- windows$year[i]
+  p <- get17A(o,w,h)[[m]]
+  y <- truth17A(h,w)
+  z <- expand17A(p,h-o,alpha=cfg$alpha)
+  e <- exp(p[,1])-y
+  key <- data.frame(origin=o,year=h,world=w,method=m)
+  predictions[[length(predictions)+1]] <- data.frame(key,truth=y,median_avg=mean(exp(p[,1])),
+    rmse=sqrt(mean(e^2)),rmse_se=mc17A(e^2)/(2*sqrt(mean(e^2))),
+    avg17A(cbind(bias=e,score17A(z,y,cfg$alpha))))
+  if (o>cfg$change) {
+    before <- get17A(cfg$change,w,h)[[m]]
+    a <- exp(before[,1])-y
+    z0 <- expand17A(before,h-cfg$change,alpha=cfg$alpha)
+    r <- sqrt(mean(e^2))
+    b <- sqrt(mean(a^2))
+    paired[[length(paired)+1]] <- data.frame(key,delta_rmse=r-b,
+      delta_rmse_se=mc17A(e^2/(2*r)-a^2/(2*b)),
+      avg17A(score17A(z,y,cfg$alpha)-score17A(z0,y,cfg$alpha)))
+  }
+}
+predictions <- bind13(predictions)
+paired <- bind13(paired)
+# Relative structural stress sets use only the pre-break fits.
+guards <- data.frame(rule=c("model","half_rate","full_rate","step_only","combined"),
+                     rate=cfg$rate*c(0,.5,1,0,1),retention=c(1,1,1,cfg$jump,cfg$jump))
+sweep_grid <- expand.grid(year=cfg$years,method=methodsA,rule=guards$rule,stringsAsFactors=FALSE)
+intervals <- list()
+regions <- list()
+for (i in seq_len(nrow(sweep_grid))) {
+  j <- sweep_grid[i,]
+  h <- j$year
+  lag <- h-cfg$change
+  k <- guards[match(j$rule,guards$rule),]
+  p <- get17A(cfg$change,"plateau",h)[[j$method]]
+  z <- expand17A(p,lag,k$rate,k$retention,cfg$alpha)
+  raw <- expand17A(p,lag,alpha=cfg$alpha)
+  top <- truth17A(h,"plateau")
+  bot <- truth17A(h,"delayed")
+  both <- 100*(z[,1]<=bot & z[,2]>=top)
+  declared <- top*k$retention*exp(-lag*k$rate)
+  inside <- 100*(z[,1]<=declared & z[,2]>=top)
+  regions[[i]] <- data.frame(j,lower=declared,upper=top,span=top-declared,
+    extra_width=mean(raw[,1]-z[,1]),width=mean(z[,2]-z[,1]),
+    pair_cover=mean(both),pair_se=mc17A(both),own_set_cover=mean(inside),
+    own_set_se=mc17A(inside))
+  ys <- c(plateau=top,delayed=bot,step=truth17A(h,"step"),
+          combined=cfg$jump*bot,faster=top*exp(-1.5*cfg$rate*lag))
+  intervals[[i]] <- bind13(lapply(names(ys),function(nm) {
+    y <- unname(ys[nm])
+    x <- score17A(z,y,cfg$alpha)
+    delta <- x-score17A(raw,y,cfg$alpha)
+    data.frame(j,world=nm,truth=y,avg17A(x),gain=mean(delta[,1]),gain_se=mc17A(delta[,1]),
+               score_change=mean(delta[,5]),score_change_se=mc17A(delta[,5]))
+  }))
+}
+intervals <- bind13(intervals)
+regions <- bind13(regions)
+# Bounds implied by the original twins alone do not assume a continuous set.
+for (h in cfg$years) for (m in methodsA) {
+  r <- pair[pair$year==h,]
+  p <- exp(get17A(cfg$change,"plateau",h)[[m]][,1])
+  stopifnot(min(pmax(abs(p-r$lo),abs(p-r$hi)))>=r$radius-1e-10)
+}
+stopifnot(all(intervals$gain>=0),all(regions$extra_width>=0),
+          all(abs(regions$own_set_cover[regions$rule=="full_rate"]-
+                  regions$pair_cover[regions$rule=="full_rate"])<1e-8))
+```
+
+
+```{r anchor, include=FALSE}
+# Use a separate simulation stream for the pivot of the reported sample mean.
+# The rank guarantee averages over both calibration and evaluation samples.
+pivot17A <- function(n,cv,N,alpha,seed) {
+  sdlog <- sqrt(log1p(cv^2))
+  ranks <- c(floor((N+1)*alpha/2),ceiling((N+1)*(1-alpha/2)))
+  stopifnot(ranks[1]>0,ranks[2]<=N)
+  sim <- with_seed13(seed,colMeans(matrix(rlnorm(n*N,-sdlog^2/2,sdlog),n)))
+  values <- sort(sim,partial=ranks)[ranks]
+  data.frame(n,cv,N,seed,rank_lo=ranks[1],rank_hi=ranks[2],qlo=values[1],qhi=values[2],
+             rank_coverage=100*diff(ranks)/(N+1))
+}
+pivot <- pivot17A(s$n,s$cv,cfg$calibration,cfg$alpha,cfg$seed)
+anchored <- list()
+for (o in cfg$origins) for (w in worlds) {
+  b <- train17A(base,o,w)
+  x <- b$x[[1]][,length(b$t),1,1]
+  a <- truth17A(o,w)
+  l <- x/pivot$qhi
+  u <- x/pivot$qlo
+  mask <- l<=a & u>=a
+  for (h in cfg$years[cfg$years>o]) for (k in seq_len(nrow(classes))) {
+    r <- classes[k,]
+    y <- truth17A(h,w)
+    z <- bounds17A(l,u,h-o,r$rate,r$retention)
+    exact <- bounds17A(a,a,h-o,r$rate,r$retention)
+    allin <- z[,1]<=exact[1] & z[,2]>=exact[2]
+    stopifnot(identical(as.logical(allin),as.logical(mask)))
+    anchored[[length(anchored)+1]] <- data.frame(origin=o,year=h,world=w,r,
+      true_lower=exact[1],true_upper=exact[2],target_inside=y>=exact[1] && y<=exact[2],
+      set_cover=100*mean(allin),set_se=100*mc17A(allin),
+      avg17A(score17A(z,y,cfg$alpha)))
+  }
+}
+anchored <- bind13(anchored)
+```
+
+
+```{r decision, include=FALSE}
+# A paired decision check. Candidate rate limits stay fixed across all horizons.
+decision <- bind13(lapply(cfg$years,function(h) {
+  lag <- h-cfg$change
+  top <- truth17A(h,"plateau")
+  bot <- truth17A(h,"delayed")
+  outside <- top*exp(-1.5*cfg$rate*lag)
+  bind13(lapply(methodsA,function(m) {
+    p <- exp(get17A(cfg$change,"plateau",h)[[m]][,1])
+    bind13(lapply(c(0,cfg$rate/2,cfg$rate),function(r) {
+      mid <- p*(1+exp(-r*lag))/2
+      losses <- function(x)pmax(abs(x-top),abs(x-bot))
+      diff <- losses(mid)-losses(p)
+      rms <- function(y)sqrt(mean((mid-y)^2))
+      data.frame(year=h,method=m,rate_cap=r,mean_action=mean(mid),plateau_rmse=rms(top),
+        delayed_rmse=rms(bot),outside_rmse=rms(outside),max_rmse=max(rms(top),rms(bot)),
+        paired_worst_mae=mean(losses(mid)),change=mean(diff),change_se=mc17A(diff))
+    }))
+  }))
+}))
+# Joint containment of the two reference trajectories at every horizon.
+joint <- bind13(lapply(methodsA,function(m) {
+  bind13(lapply(seq_len(nrow(guards)),function(k) {
+    r <- guards[k,]
+    ok <- vapply(cfg$years,function(h) {
+      p <- get17A(cfg$change,"plateau",h)[[m]]
+      z <- expand17A(p,h-cfg$change,r$rate,r$retention,cfg$alpha)
+      z[,1]<=truth17A(h,"delayed") & z[,2]>=truth17A(h,"plateau")
+    },logical(B))
+    both <- 100*(rowSums(ok)==ncol(ok))
+    data.frame(method=m,r,all_horizons=mean(both),mcse=mc17A(both))
+  }))
+}))
+# Verify the endpoint probabilities using the independent Stage 13 truth table.
+twin <- plan$tables$twin_truth
+v <- subset(cuts,cut==5)
+for (tr in c("M2","Delayed")) {
+  a <- subset(twin,trajectory==tr)
+  refp <- if (tr=="M2")v$p_max else v$p_min
+  stopifnot(max(abs(refp-a$ge5[match(v$year,a$year)]))<1e-10)
+}
+stopifnot(all(decision$paired_worst_mae>=pair$radius[match(decision$year,pair$year)]-1e-9))
+```
+
+
+```{r export, include=FALSE}
+run <- c("Paired replicate indices"=B,"Patients per cohort"=s$n,
+  "Training cutoffs"=length(cfg$origins),"Origin and horizon pairs"=nrow(windows),
+  "Generating trajectories refitted"=length(worlds),"Unique fitted histories"=length(keys)*B,
+  "Historical series spot checks"=4,"Stage 17 forecast rows checked"=nrow(replay),
+  "Largest absolute log moment difference"=max(replay$max_error),
+  "Training isolation tests"=nrow(jobs),"Rule and trajectory score rows"=nrow(intervals),
+  "Calibration samples"=cfg$calibration,"Real validation outcomes used"=0)
+tables <- list(run_summary=data.frame(item=names(run),value=unname(run)),
+  input_hashes=data.frame(file=basename(c(tracked,f17)),sha256=c(hash,sha(f17))),
+  fits=jobs,replay=replay,twins=pair,absolute_bounds=bounds,thresholds=cuts,
+  origin_scores=predictions,paired_changes=paired,relative_rules=guards,
+  relative_sets=regions,stress_scores=intervals,simultaneous=joint,
+  decision=decision,anchor_pivot=pivot,anchor_sets=anchored)
+helper <- path("R",paste0("17A_identification_",id,".R"))
+dump(c("bounds17A","risk17A","expand17A","score17A","mc17A","avg17A"),
+     file=helper,envir=environment(),control=c("keepInteger","keepNA","showAttributes","digits17"))
+env <- new.env(parent=as.environment("package:stats"))
+sys.source(helper,envir=env)
+db <- file.path(out,"identification.rds")
+saveRDS(list(version=id,config=cfg,control=s,delayed=late,tables=tables,
+             fits=fits,anchors=base$x[[1]][,match(cfg$origins,base$t),1,1]),db)
+stored <- readRDS(db)
+stopifnot(identical(stored$tables,tables),identical(stored$fits,fits))
+for (i in seq_len(nrow(intervals))) {
+  a <- intervals[i,]
+  r <- guards[match(a$rule,guards$rule),]
+  p <- get17A(cfg$change,"plateau",a$year)[[a$method]]
+  u <- env$expand17A(p,a$year-cfg$change,r$rate,r$retention,cfg$alpha)
+  z <- env$avg17A(env$score17A(u,a$truth,cfg$alpha))
+  stopifnot(max(abs(unlist(z)-unlist(a[names(z)])))<1e-8)
+}
+csv <- file.path(out,paste0(names(tables),".csv"))
+for (i in seq_along(csv))write.csv(tables[[i]],csv[i],row.names=FALSE)
+info <- file.path(out,"session.txt")
+writeLines(c(paste("Helper SHA256",sha(helper)),capture.output(sessionInfo())),info)
+paths <- c(csv,db,info)
+writeLines(paste(vapply(paths,sha,""),basename(paths),sep="  "),file.path(out,"SHA256SUMS"))
+tab <- function(x,digits=3)knitr::kable(x,format="html",digits=digits,row.names=FALSE)
+```
+
+## What three years of data identify
+
+The same three-year history supports year 7 population means of 4.18 and 19.10 IU/dL in the Stage 17 pair. A common point forecast incurs at least 7.46 IU/dL of absolute error in one of those two worlds. A model interval describes uncertainty under the fitted model. A structural envelope answers how far the forecast could move under explicitly allowed changes in the trajectory.
+
+
+```{r plot, fig.width=10,fig.height=4.05,dpi=140}
+paletteA <- c("#116d67","#be5429","#415884")
+ink <- "#213f52"
+par(mfrow=c(1,2),mar=c(4.1,4.3,2.6,1),las=1,bty="l",col.axis=ink,
+    col.main=ink,col.lab=ink,fg="#8298a4",cex.axis=.88,cex.main=1)
+tt <- seq(1,max(cfg$years),length.out=361)
+a <- truth17A(tt,"plateau")
+b <- truth17A(tt,"delayed")
+plot(tt,a,type="n",ylim=c(0,max(a)+1),xlab="Year",ylab="",xaxt="n",
+     main="A shared history, different futures")
+axis(1,at=c(1,3,cfg$years))
+abline(h=seq(0,30,10),col="#e9eef0")
+polygon(c(tt,rev(tt)),c(a,rev(b)),col="#dcefea",border=NA)
+abline(v=cfg$change,lty=2,col=ink)
+lines(tt,a,lwd=2.5,col=paletteA[1])
+ix <- tt>=cfg$change
+lines(tt[ix],b[ix],lwd=2.5,col=paletteA[2])
+lines(tt[ix],a[ix]*cfg$jump,type="l",lty=2,lwd=2,col=paletteA[3])
+segments(cfg$change,a[which(ix)[1]],cfg$change,a[which(ix)[1]]*cfg$jump,
+         lwd=2,col=paletteA[3],lty=2)
+mtext("Mean FIX activity (IU/dL)",side=2,line=2.7,las=0,col=ink)
+legend("bottomleft",c("Plateau","Delayed","Step"),col=paletteA,lty=c(1,1,2),
+       text.col=ink,lwd=2,cex=.78,bg="white",box.col="white")
+v <- subset(predictions,year==7 & method=="regularized")
+plot(range(cfg$origins),c(0,16),type="n",xlab="Last training year",ylab="",
+     main="Year 7 error after refitting",xaxt="n")
+axis(1,at=cfg$origins)
+abline(h=seq(0,15,5),col="#e9eef0")
+for (i in seq_along(worlds)) {
+  z <- subset(v,world==worlds[i])
+  lines(z$origin,z$rmse,type="b",pch=c(16,17,15)[i],col=paletteA[i],lwd=2)
+}
+mtext("RMSE (IU/dL)",side=2,line=2.7,las=0,col=ink)
+legend("topright",c("Plateau","Delayed","Step"),col=paletteA,pch=c(16,17,15),
+       text.col=ink,cex=.8,bty="n")
+```
+
+
+The shaded region spans gradual departures from the plateau. The step reduces the plateau trajectory by half immediately after year 3. The right panel shows regularized stacking. Later cutoffs include more observations and shorten the forecast horizon.
+
+This study reuses 1,000 paired FIX simulation indices. Each index generates three cohorts of 55 patients with two assays. We refit the Stage 16 finite-grid Bayesian model for the distinct training histories and use the Stage 16A weight rules without retuning. Every cohort shares the change mechanism. The step size, rate limits and sensitivity rules are experimental choices. All outcomes here are simulated population arithmetic means on the A1 reference scale. No empirical validation data enter these calculations.
+
+## 1. A sharp set for the future mean
+
+Let a be the true positive mean at cutoff t and d the positive time from t to the forecast year. Suppose the mean is nonincreasing with instantaneous log decline between zero and R, except for one possible downward jump retaining a fraction between J and 1. Assume an absolutely continuous log mean between jumps. Integration gives
+
+**a J exp(&minus;R d) &le; future mean &le; a.**
+
+Both endpoints are attainable. For any u between 0 and 1, choose constant rate uR and a jump retaining J raised to u. These choices fill the interval continuously. With J equal to 1 the model permits no jump. Without an upper rate bound, monotonicity alone yields a lower limit of zero. Without monotonicity or a growth bound the upper limit need not be finite.
+
+The table uses the simulated year 3 mean as a known anchor to isolate structural uncertainty. The three annual log-rate limits 0.10, 0.25 and 0.50 allow annual losses up to 9.5%, 22.1% and 39.3%. The last row for each year permits an additional one-time loss up to 50%. These are pointwise sets. Joint paths must respect the rate limit and the single jump budget across all years.
+
+```{r absolute}
+tab(subset(bounds,origin==3,select=c(year,rule,rate,retention,anchor,lo,hi,span,radius)))
+```
+
+### A different restriction relative to a reference curve
+
+For a specified continuation b(h), apply the restrictions to the ratio between the future mean and b(h), starting at one. The sharp limits at h then become b(h) J exp(&minus;R d) and b(h). Here R bounds the **additional** log decline. For the Stage 17 twin experiment, b(h) is the true simulated plateau continuation, J is 1 and R is 0.38. The first table above instead constrains the entire future decline.
+
+## 2. Error and interval-width bounds
+
+Let L and U be any two feasible future means with the same distribution of training observations, and D = U &minus; L. For a common prediction p, the triangle inequality gives |p &minus; L| + |p &minus; U| &ge; D. At least one error reaches D/2. Equality for the largest error holds at the midpoint. Averaging the two squared errors gives the squared distance from the midpoint plus D&sup2;/4. These identities also bound the maximum expected absolute or squared loss when training histories have identical laws. The midpoint attains the minimax bound when the endpoints are known.
+
+An interval with marginal coverage of at least 1 &minus; &alpha; in both endpoint worlds covers both together with probability at least 1 &minus; 2&alpha; by the union bound. Its expected width is at least (1 &minus; 2&alpha;)D. If every value between L and U is admissible under the same training law and receives at least 1 &minus; &alpha; coverage, integrating those inclusion probabilities gives the stronger expected width bound (1 &minus; &alpha;)D. Width alone does not imply coverage.
+
+```{r floors}
+tab(pair)
+```
+
+The radius is in IU/dL, and squared_floor is in squared units. These are two-world bounds, independent of sampling noise. A specific pair gives a lower bound for any larger class containing the pair. No year 3 bound is carried forward as binding after the histories diverge.
+
+### Threshold implications
+
+The status column describes the population mean. Individual threshold probabilities require an additional distributional assumption. With the Stage 13 lognormal law and fixed CV of 0.65, scaling the mean shifts the log location monotonically. Evaluating both endpoints therefore gives the probability range below. These ranges do not follow from the means alone.
+
+```{r threshold}
+tab(transform(cuts,p_min=100*p_min,p_max=100*p_max),2)
+```
+
+Both probability columns are percentages. The 5 IU/dL results reproduce the earlier Stage 13 simulation truths.
+
+## 3. What an earlier or later cutoff changes
+
+Regularized stacking uses leave-future-out training scores. The two other rules are equal weights and the Stage 16A fixed blend of 25% equal weights with 75% square-root evidence weights. Forecasts use predictive medians and central 95% intervals from the log-moment approximation. The table shows repeated-sampling coverage of each population mean, in percent. Width and RMSE use IU/dL.
+
+```{r later}
+tab(subset(predictions,method=="regularized" & year==7,
+           select=c(origin,world,truth,median_avg,rmse,rmse_se,cover,cover_se,width)))
+tab(subset(paired,method=="regularized" & world=="delayed",
+           select=c(origin,year,delta_rmse,delta_rmse_se,cover,cover_se,width)))
+```
+
+The second table subtracts the year 3 fit within replicate. The cover column gives differences in percentage points. After the decline begins, the RMSE decreases. Intervals still miss a substantial fraction of delayed outcomes. Before the change, more data about the plateau sometimes narrow the interval around the wrong future.
+
+## 4. How much protection does a structural envelope buy?
+
+Start with the model interval [l, u] at each horizon. The union over allowed relative multipliers is [l J exp(&minus;R d), u]. If the interval covers the reference continuation, this envelope covers the entire declared pointwise set. With positive factors, the converse holds for containment of the full set. This inheritance explains the large coverage gains when the allowed decline matches the generating mechanism. The envelope assigns no probabilities to the alternative paths.
+
+
+```{r plot2, fig.width=10,fig.height=3.5,dpi=140}
+par(mfrow=c(1,3),mar=c(4.2,3.7,2.8,.8),las=1,bty="l",col.axis=ink,
+    col.main=ink,col.lab=ink,fg="#8298a4",cex.axis=.92,cex.main=1)
+for (h in cfg$years) {
+  v <- subset(regions,method=="regularized" & year==h &
+                rule%in%c("model","half_rate","full_rate"))
+  plot(v$width,v$pair_cover,type="n",ylim=c(-2,110),xlim=c(8,32),main=paste("Year",h),
+       ylab="",xlab="Mean width (IU/dL)")
+  abline(h=95,lty=2,col="#637886")
+  lines(v$width,v$pair_cover,col="#98b6b7",lwd=2)
+  points(v$width,v$pair_cover,pch=c(16,17,15),cex=1.3,col=paletteA)
+  text(v$width,v$pair_cover,labels=sprintf("%.1f%%",v$pair_cover),
+       pos=c(3,4,2),col=ink,cex=.87,offset=.7)
+  if(h==cfg$years[1])mtext("Both means covered (%)",2,line=2.4,las=0,col=ink)
+}
+```
+
+
+Circles use the original model. Triangles allow 0.19 extra annual log decline. Squares allow 0.38. Each percentage counts paired replicates whose interval contains both Stage 17 means at that year. The dashed line marks 95%. All three panels use regularized stacking and training through year 3.
+
+```{r protection}
+tab(subset(regions,method=="regularized",select=c(year,rule,width,extra_width,pair_cover,pair_se,own_set_cover)))
+tab(subset(joint,method=="regularized"))
+```
+
+Pair_cover uses the same two truths for all rules. Own_set_cover tests each rule against its own declared set. All_horizons requires both truths at years 5, 7 and 10 within the same replicate. MCSE describes simulation noise, conditional on the design. A zero estimated MCSE at a boundary does not establish certainty.
+
+### Test outside the stated assumption
+
+The full-rate rule matches a known simulation parameter. The faster test increases the additional annual log decline to 0.57. Combined applies a permanent 50% drop and the 0.38 decline together. These extra targets reuse the identical early histories. Interval scores use a 95% central-interval loss with penalty 40 per unit missed. Lower scores are preferable. The score here compares sensitivity intervals at a common penalty.
+
+```{r outside}
+tab(subset(intervals,method=="regularized" & rule=="full_rate",
+           select=c(year,world,truth,cover,cover_se,width,interval,score_change)))
+```
+
+A matching stress envelope is a sensitivity calculation. Decline limits must come from a defensible assumption for each application. An unanticipated faster decline falls outside this protection.
+
+## 5. A decision rule for competing futures
+
+Replace the unknown reference continuation by the model median and take the midpoint of the resulting relative range. This is a plug-in decision rule for worst-case error. Its sampling performance depends on the estimate of the reference trajectory. The baseline row uses rate zero. Max_rmse is the larger of the two scenario RMSEs. Paired_worst_mae averages the larger absolute error within replicate. Change compares the latter loss with the unmodified median.
+
+```{r decisionresults}
+tab(subset(decision,method=="regularized",select=c(year,rate_cap,plateau_rmse,delayed_rmse,
+    max_rmse,paired_worst_mae,change,change_se)))
+```
+
+The midpoint reduces worst-case error in this pair while sacrificing accuracy when the plateau continues. It is a sensitivity analysis for a different loss function. The Stage 18 primary prediction rule is unchanged.
+
+## 6. Sampling uncertainty in the last observed mean
+
+As a separate benchmark, assume independent lognormal patient measurements at the cutoff with known CV of 0.65. The sample mean divided by the population mean has a scale-free distribution. We simulate 99,999 independent unit-mean samples of size 55 using a separate seed. Exchangeability gives the rank coverage below, averaged over calibration and evaluation. The conditional Monte Carlo errors below hold the calibration sample fixed.
+
+```{r scale}
+tab(pivot,5)
+```
+
+Dividing the observed mean by the upper and lower pivot quantiles gives an anchor interval [A, B]. Its absolute-rate envelope is [A J exp(&minus;R d), B]. Coverage of the entire assumed set is equivalent to covering the true anchor. The same event suffices at every horizon for a fixed cutoff. Target_inside checks the simulated endpoint against the declared set at that year, without testing the full intervening path. A misspecified rate limit invalidates a guarantee for the actual target even when set coverage is near 95%.
+
+```{r anchorcheck}
+tab(subset(anchored,origin==3 & world=="delayed",
+           select=c(year,rule,true_lower,true_upper,target_inside,set_cover,set_se,cover,width)))
+```
+
+## Reproduction and scope
+
+Use the project root or Rmd directory. Inputs are the matching Stage 13, 16 and 17 databases, their checksum manifests, and the Stage 09, 10, 13, 16 and 16A R helpers. Required R packages include digest, matrixStats, knitr and rmarkdown. The default uses two workers on Unix and serial execution on Windows. The notebook regenerates the Stage 13 control, compares both original worlds at the first and last replicate, masks future measurements in every training design, and checks Stage 17 log moments and truths. Cached fits are optional.
+
+```{r auditview}
+tab(tables$run_summary,7)
+```
+
+The result archive contains the numerical tables, paired forecast log moments, reference-assay anchors, checksums and a standalone scoring helper. Replicates reuse the original paired streams. Results assess specified mechanisms for this simulated FIX design. No additional independent clinical validation or continuous Stan fitting is claimed.
+
+```{r example,eval=FALSE}
+id <- "v1"
+source(file.path("R",paste0("17A_identification_",id,".R")))
+db <- readRDS(file.path("data","interim","17A_long_term_identification",id,"identification.rds"))
+db$tables$twins
+db$tables$simultaneous
+p <- db$fits[["3_plateau"]][["7"]]$regularized
+head(expand17A(p,lag=4,rate=db$config$rate))
+```

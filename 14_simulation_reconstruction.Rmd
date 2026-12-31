@@ -1,0 +1,992 @@
+---
+title: "DURA-GT | Reconstructing activity distributions"
+subtitle: "Stage 14 | Paired Monte Carlo experiments"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+    self_contained: true
+params:
+  snapshot: "v1"
+  seed: 140812
+  bank_size: 4000
+  calibration: 6000
+  workers: 4
+  level: 0.95
+  primary: 5
+  cap: 0.50
+  reuse: true
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+A trial report often gives a mean, standard deviation and quartiles while omitting the number
+of participants above a threshold. How well do these summaries recover the probability
+of activity at or above 5 IU/dL? The observed fraction in the same sample supplies a
+separate check. No threshold count enters a fit.
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+input <- knitr::current_input(dir=TRUE)
+if (!length(input) || !nzchar(input)) {
+  active <- tryCatch(rstudioapi::getSourceEditorContext()$path,error=function(e) NULL)
+  candidates <- c(active,file.path(c(".","Rmd","../Rmd"),"14_simulation_reconstruction.Rmd"))
+  input <- candidates[file.exists(candidates) & grepl("^14_simulation.*[.]Rmd$",basename(candidates))][1]
+  if (is.na(input) && interactive()) input <- file.choose()
+  params <- rmarkdown::yaml_front_matter(input)$params
+}
+input <- normalizePath(input,mustWork=TRUE)
+root <- dirname(input)
+while (!dir.exists(file.path(root,"data","interim","13_simulation_design"))) {
+  if (root==dirname(root)) stop("Save the notebook in the project Rmd folder.")
+  root <- dirname(root)
+}
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+stopifnot(id=="v1")
+sha <- function(f) digest::digest(file=f,algo="sha256")
+stage <- function(k) path("data","interim",k,id)
+out <- stage("14_simulation_reconstruction")
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+tab <- function(x)knitr::kable(x,format="html",digits=5,row.names=FALSE)
+verified <- function(key,name) {
+  d <- stage(key)
+  sums <- readLines(file.path(d,"SHA256SUMS"))
+  f <- file.path(d,name)
+  stopifnot(identical(sha(f),substr(sums[trimws(substring(sums,65))==name],1,64)))
+  f
+}
+prior_dir <- "13_simulation_design"
+manifest <- verified(prior_dir,"manifest.csv")
+design_file <- verified(prior_dir,"simulation_design.rds")
+plan <- readRDS(design_file)
+meta <- read.csv(manifest)
+helpers <- path("R",paste0(c("09_aggregate_likelihood","13_simulation"),"_",id,".R"))
+stopifnot(all(vapply(helpers,sha,"")==meta$sha256[match(basename(helpers),meta$file)]))
+for (f in helpers) source(f,local=TRUE)
+sc <- subset(plan$scenarios,stage==14)
+sc$truth <- ifelse(sc$low>0,paste0("Mix",round(100*sc$low)),sc$law)
+g <- plan$config
+cuts <- g$cuts
+primary <- params$primary
+fields <- c("mean","sd","q1","median","q3")
+views <- list(Moments=fields[1:2],Quartiles=fields[3:5],Joint=fields)
+stopifnot(all(sc$schedule=="single" & sc$cohorts==1 & sc$assays==1 & sc$missing=="complete" &
+              sc$assay=="reference" & sc$report=="raw" & sc$origin==1),
+          all(sc$target>=2000),params$level==.95,params$cap>0,params$cap<=.5,
+          params$bank_size>=2000,params$calibration>=2000,primary%in%cuts,
+          !anyDuplicated(sc$id),length(unique(sc$stream))==nrow(sc))
+cache <- file.path(out,"cache")
+dir.create(cache,showWarnings=FALSE)
+parallel14 <- function(keys,fun) {
+  cores <- if (.Platform$OS.type=="windows") 1L else as.integer(params$workers)
+  ans <- parallel::mclapply(keys,fun,mc.cores=cores,mc.preschedule=FALSE,mc.set.seed=FALSE)
+  bad <- which(vapply(ans,function(z)is.null(z)||inherits(z,"try-error"),TRUE))
+  if (length(bad)) stop("Task ",keys[bad[1]],": ",ans[[bad[1]]])
+  ans
+}
+stamp <- list(sha(design_file),unname(vapply(helpers,sha,"")),R.version.string,R.version$platform)
+cache14 <- function(label,key,run) {
+  tag <- digest::digest(list(stamp,key,body(run)),algo="sha256")
+  f <- file.path(cache,paste0(label,"_",tag,".rds"))
+  if (params$reuse && file.exists(f)) {
+    obj <- readRDS(f)
+    stopifnot(identical(obj$tag,tag),identical(digest::digest(obj$value),obj$check))
+    return(obj$value)
+  }
+  value <- run()
+  tmp <- tempfile(tmpdir=cache)
+  saveRDS(list(tag=tag,value=value,check=digest::digest(value)),tmp,compress=FALSE)
+  if (!file.rename(tmp,f)) stop("Cache write failed.")
+  value
+}
+stamp14 <- function(...) lapply(list(...),function(fn)list(formals(fn),body(fn)))
+stopifnot(params$workers>=1,all(sc$start_mean*.6>=g$low_cap))
+RNGkind("Mersenne-Twister","Inversion","Rejection")
+```
+
+
+```{r data}
+# Vectorized single-visit equivalent of the Stage 13 production stream.
+draw14 <- function(s) {
+  n <- s$n
+  B <- s$target
+  first <- seed13(plan,s$id,1L,"production")
+  innovations <- with_seed13(first,{
+    u <- first
+    vapply(seq_len(B),function(k) {
+      assign(".Random.seed",u,envir=.GlobalEnv)
+      u <<- parallel::nextRNGSubStream(u)
+      rnorm(2*n)
+    },numeric(2*n))
+  })
+  i <- seq_len(n)
+  z <- sqrt(1-s$noise^2)*innovations[i,]+s$noise*innovations[i+n,]
+  d <- law13(s,g,s$start_mean)
+  Y <- t(matrix(quant13(pnorm(c(z)),d),n))
+  mu <- rowMeans(Y)
+  Q <- matrixStats::rowQuantiles(Y,probs=c(.25,.5,.75),type=7)
+  S <- cbind(mu,sqrt(rowSums((Y-mu)^2)/(n-1)),Q)
+  colnames(S) <- fields
+  K <- vapply(cuts,function(t)rowSums(Y>=t),numeric(B))
+  colnames(K) <- paste0("ge",cuts)
+  truth <- truth13(s,g,1L,1L,1)
+  prob <- unname(unlist(truth[colnames(K)]))
+  probes <- unique(c(1L,2L,B))
+  errors <- vapply(probes,function(j) {
+    ref <- simulate13(plan,s$id,j,"production")
+    stopifnot(all(ref$summary[colnames(K)]==K[j,]),
+              identical(c(Y[j,]),ref$ipd$value))
+    max(abs(unlist(ref$summary[fields])-S[j,]))
+  },0)
+  stopifnot(max(errors)<1e-9,all(is.finite(S)),all(S>0),all(K>=0 & K<=n))
+  list(S=S,K=K,p=prob,checks=errors)
+}
+fetch14 <- function(i) {
+  s <- sc[i,]
+  cache14(paste0("data_",s$id),list(s,stamp14(draw14)),function()draw14(s))
+}
+data14 <- parallel14(seq_len(nrow(sc)),fetch14)
+stopifnot(sum(vapply(data14,function(z)nrow(z$S),0))==sum(sc$target))
+```
+
+
+```{r banks}
+sizes <- sort(unique(sc$n))
+laws <- c("Lognormal","Gamma")
+bank_keys <- expand.grid(n=sizes,law=laws,stringsAsFactors=FALSE)
+shape_grid <- sort(unique(c(exp(seq(log(.12),log(2.5),length.out=61)),unique(sc$cv),
+                            sqrt(log1p(unique(sc$cv)^2)))))
+make_bank14 <- function(i) {
+  r <- bank_keys[i,]
+  seed <- params$seed+1000L+i
+  cache14(paste0("grid_",i),list(r,shape_grid,fields,params$bank_size,seed),function()
+    ag_grid(r$n,fields,shape_grid,params$bank_size,seed,r$law))
+}
+banks <- parallel14(seq_len(nrow(bank_keys)),make_bank14)
+bank14 <- function(n,law) banks[[which(bank_keys$n==n & bank_keys$law==law)]]
+```
+
+
+```{r profile}
+# Stage 09 Gaussian synthetic likelihood on log summaries. Preserve the log determinant.
+slice14 <- function(bank,columns) lapply(bank,function(b) {
+  b$center <- b$center[columns]
+  b$cov <- b$cov[columns,columns,drop=FALSE]
+  b
+})
+prob14 <- function(log_mean,shape,law,cut) {
+  if (law=="Lognormal") pnorm((log_mean-log(cut))/shape-shape/2) else
+    pgamma(cut*exp(-log_mean),shape=1/shape^2,scale=shape^2,lower.tail=FALSE)
+}
+fit14 <- function(S,bank,diagonal=FALSE,verify=FALSE) {
+  valid <- rowSums(S<=0 | !is.finite(S))==0
+  Y <- log(S[valid,,drop=FALSE])
+  stopifnot(nrow(Y)>0,identical(colnames(Y),names(bank[[1]]$center)))
+  shapes <- vapply(bank,function(b)b$shape,0)
+  law <- bank[[1]]$family
+  J <- length(bank)
+  mid <- lk <- matrix(0,nrow(Y),J)
+  precision <- numeric(J)
+  for (j in seq_len(J)) {
+    b <- bank[[j]]
+    V <- if (diagonal) diag(diag(b$cov)) else b$cov
+    ones <- solve(V,rep(1,ncol(Y)))
+    precision[j] <- sum(ones)
+    mid[,j] <- drop(sweep(Y,2,b$center,"-")%*%ones)/precision[j]
+    lk[,j] <- ag_logpdf(Y-mid[,j],b$center,V)
+  }
+  idx <- max.col(lk,ties.method="first")
+  at <- cbind(seq_len(nrow(Y)),idx)
+  best <- lk[at]
+  estimate <- mid[at]
+  if (verify) {
+    select <- seq_len(min(12,nrow(Y)))
+    ref <- ag_profile(Y[select,,drop=FALSE],bank,independent=diagonal)
+    stopifnot(max(abs(estimate[select]-ref$estimate))<1e-8,
+              all(shapes[idx[select]]==ref$shape))
+  }
+  # Project the profile LR region onto the threshold probability at each admissible shape.
+  region <- qchisq(params$level,1)+2*(lk-best)
+  candidates <- which(region>=0,arr.ind=TRUE)
+  j <- candidates[,2]
+  half <- sqrt(region[candidates]/precision[j])
+  est <- vapply(cuts,function(t)prob14(estimate,shapes[idx],law,t),numeric(length(idx)))
+  # Only the primary endpoint receives an LR envelope.
+  lower <- prob14(mid[candidates]-half,shapes[j],law,primary)
+  upper <- prob14(mid[candidates]+half,shapes[j],law,primary)
+  state <- matrix(Inf,nrow(Y),J)
+  state[candidates] <- lower
+  lo <- matrixStats::rowMins(state)
+  state[candidates] <- -upper
+  hi <- -matrixStats::rowMins(state)
+  ans <- matrix(NA_real_,nrow(S),length(cuts)+4L)
+  ans[valid,] <- cbind(est,lo,hi,idx%in%c(1,J),shapes[idx])
+  colnames(ans) <- c(paste0("ge",cuts),"lo","hi","edge","shape")
+  stopifnot(all(lo<=est[,match(primary,cuts)]+1e-10),all(hi>=est[,match(primary,cuts)]-1e-10))
+  ans
+}
+round14 <- function(S) list(raw=S,decimal=round(S,1),integer=round(S))
+profiles14 <- function(i) {
+  s <- sc[i,]
+  key <- list(s,params$bank_size,params$seed,shape_grid,params$level,cuts,primary,
+              stamp14(draw14,make_bank14,fit14,bank14,prob14,slice14,round14))
+  cache14(paste0("profile_",s$id),key,function() {
+    reports <- do.call(rbind,unname(round14(data14[[i]]$S)))
+    ans <- list()
+    for (law in laws) for (nm in names(views)) {
+      cols <- views[[nm]]
+      b <- slice14(bank14(s$n,law),cols)
+      for (diag in if (nm=="Joint") c(FALSE,TRUE) else FALSE) {
+        label <- paste(law,if (diag) "Diagonal" else nm,sep="_")
+        ans[[label]] <- fit14(reports[,cols,drop=FALSE],b,diag,verify=i<=length(sizes))
+      }
+    }
+    ans
+  })
+}
+```
+
+
+```{r runprofiles}
+profiles <- parallel14(seq_len(nrow(sc)),profiles14)
+```
+
+
+```{r moments}
+# Stage 07 moment profile. Locate all grid troughs, then refine in parallel by ternary search.
+mixture14 <- function(S,cap=params$cap,low=g$low_cap) {
+  m <- S[,"mean"]
+  v <- S[,"sd"]^2
+  med <- S[,"median"]
+  q <- S[,c("q1","median","q3")]
+  ok <- m>low/2 & v>0 & med>0
+  u <- low^2/12
+  r <- v+u+(m-low/2)^2
+  upper <- pmin(cap,2*v/(r+sqrt(pmax(0,r^2-4*v*u)))*(1-1e-7))
+  upper[!ok] <- 0
+  pars <- function(p,i) {
+    high <- (m[i]-p*low/2)/(1-p)
+    s2 <- (v[i]-p*u-p/(1-p)*(m[i]-low/2)^2)/(1-p)
+    l <- log1p(pmax(1e-16,s2)/pmax(1e-16,high^2))
+    list(mu=log(pmax(1e-15,high))-l/2,sig=sqrt(l))
+  }
+  i <- seq_along(m)
+  objective <- function(p,ix) {
+    a <- pars(p,ix)
+    err <- numeric(length(ix))
+    for (j in 1:3) {
+      x <- q[ix,j]
+      res <- p*pmin(x/low,1)+(1-p)*plnorm(x,a$mu,a$sig)-j/4
+      err <- err+ifelse(x>0,res^2,0)
+    }
+    err
+  }
+  steps <- 100L
+  loss <- vapply(0:steps,function(j)objective(upper*j/steps,i),numeric(length(m)))
+  inner <- loss[,2:steps]
+  trough <- which(inner<=loss[,1:(steps-1)] & inner<loss[,3:(steps+1)],arr.ind=TRUE)
+  ix <- c(i,i,trough[,1])
+  left <- c(rep(0,length(i)),rep(steps-1,length(i)),trough[,2]-1)*upper[ix]/steps
+  right <- c(rep(1,length(i)),rep(steps,length(i)),trough[,2]+1)*upper[ix]/steps
+  for (z in seq_len(27L)) {
+    a <- left+(right-left)/3
+    b <- right-(right-left)/3
+    choose <- objective(a,ix)<=objective(b,ix)
+    right[choose] <- b[choose]
+    left[!choose] <- a[!choose]
+  }
+  p <- c(0*upper,upper,(left+right)/2)
+  row <- c(i,i,ix)
+  obj <- objective(p,row)
+  ord <- order(row,obj,p,method="radix")
+  best <- ord[!duplicated(row[ord])]
+  w <- p[best]
+  w[w<1e-6] <- 0
+  fit <- pars(w,i)
+  pred <- vapply(cuts,function(t)(1-w)*plnorm(t,fit$mu,fit$sig,lower.tail=FALSE)+
+                     w*pmax(0,1-t/low),numeric(length(w)))
+  pred[!ok,] <- NA_real_
+  attr(pred,"weight") <- ifelse(ok,w,NA_real_)
+  pred
+}
+# Invert the Gamma quartile ratio by dense monotone interpolation.
+gamma14 <- function() {
+  a <- seq(log(.02),log(1e5),length.out=30001)
+  k <- exp(a)
+  list(ratio=log(qgamma(.75,k)/qgamma(.25,k)),logshape=a)
+}
+lookup <- gamma14()
+direct14 <- function(S) {
+  cv <- S[,"sd"]/S[,"mean"]
+  delta <- log(S[,"q3"]/S[,"q1"])
+  k <- exp(approx(lookup$ratio,lookup$logshape,xout=delta)$y)
+  sig <- delta/(2*qnorm(.75))
+  q <- S[,"median"]
+  ln <- sqrt(log1p(cv^2))
+  evalcut <- function(t) {
+    cbind(LNmom=plnorm(t,log(S[,"mean"])-ln^2/2,ln,lower.tail=FALSE),
+          Gmom=pgamma(t,1/cv^2,scale=S[,"mean"]*cv^2,lower.tail=FALSE),
+          LNquart=plnorm(t,log(q),sig,lower.tail=FALSE),
+          Gquart=pgamma(t,k,scale=q/qgamma(.5,k),lower.tail=FALSE))
+  }
+  ok <- S[,"mean"]>0 & S[,"sd"]>0
+  good <- S[,"q1"]>0 & S[,"q3"]>S[,"q1"] & q>0
+  ans <- lapply(cuts,function(t) {
+    b <- suppressWarnings(evalcut(t))
+    b[!ok,1:2] <- NA_real_
+    b[!good,3:4] <- NA_real_
+    b[!is.finite(b)] <- NA_real_
+    b
+  })
+  out <- lapply(1:4,function(j)do.call(cbind,lapply(ans,function(y)y[,j])))
+  names(out) <- colnames(ans[[1]])
+  out$MixProfile <- mixture14(S)
+  out
+}
+baseline14 <- function(i) {
+  s <- sc[i,]
+  key <- list(s,params$cap,cuts,g$low_cap,stamp14(direct14,mixture14,draw14,round14,gamma14))
+  cache14(paste0("stage07_",s$id),key,function()
+    direct14(do.call(rbind,unname(round14(data14[[i]]$S)))))
+}
+```
+
+
+```{r runbase}
+baseline <- parallel14(seq_len(nrow(sc)),baseline14)
+```
+
+
+```{r control}
+se14 <- function(x) if (length(x)>1) sd(x)/sqrt(length(x)) else NA_real_
+control14 <- function(i) {
+  s <- sc[i,]
+  key <- list(s,params$calibration,params$seed,primary,fields,stamp14(draw14,se14))
+  cache14(paste0("oracle_",s$id),key,function() {
+    d <- law13(s,g,s$start_mean)
+    param <- ag_dist(d$high,s$cv,s$law,s$low,g$low_cap)
+    train <- ag_sample(param,params$calibration,s$n,fields,primary,params$seed+i)
+    a <- data14[[i]]
+    test <- list(S=log(a$S),K=a$K[,match(primary,cuts)])
+    # Reuse the exact Stage 09 mean-median comparison as an independent implementation check.
+    pilot_cols <- c("mean","median","sd")
+    control <- ag_pilot(list(S=train$S[,pilot_cols]),list(S=test$S[,pilot_cols]),param,s$n,primary)
+    cases <- list(MeanMedian=c("mean","median"),AllFive=fields)
+    bind13(lapply(names(cases),function(nm) {
+      cols <- cases[[nm]]
+      z <- train$S[,cols]
+      y <- sweep(test$S[,cols],2,colMeans(z),"-")
+      V <- cov(z)
+      paired <- ag_interval(y,V)
+      diagonal <- ag_interval(y,diag(diag(V)))
+      d <- as.numeric(paired$cover)-diagonal$cover
+      if (nm=="MeanMedian") stopifnot(abs(mean(d)-control$gain_coverage)<1e-10)
+      data.frame(id=s$id,summary=nm,full=mean(paired$cover),diagonal=mean(diagonal$cover),
+                 gain=mean(d),mcse=se14(d),se_full=se14(paired$cover),se_diag=se14(diagonal$cover),
+                 full_scale=paired$se/paired$empirical,diag_scale=diagonal$se/diagonal$empirical,
+                 log_width_full=2*qnorm(.975)*paired$se,log_width_diag=2*qnorm(.975)*diagonal$se)
+    }))
+  })
+}
+oracle <- bind13(parallel14(seq_len(nrow(sc)),control14))
+```
+
+
+```{r bounds}
+# Conservative bounds for counts on a nonnegative finite sample.
+screen14 <- function(S,n,t,half) {
+  r <- S[,"mean"]
+  a <- pmax(0,r-half)
+  b <- r+half
+  v <- (n-1)/n*(S[,"sd"]+half)^2
+  L <- ceiling(ifelse(a>t,n*(a-t)^2/(v+(a-t)^2),0)-1e-9)
+  U <- floor(pmin(n,n*b/t,ifelse(b<t,n*v/(v+(t-b)^2),n))+1e-9)
+  rankL <- rankU <- 0*r
+  rankU[] <- n
+  for (j in 1:3) {
+    h <- 1+(n-1)*j/4
+    q <- S[,j+2]
+    rankL <- pmax(rankL,ifelse(q-half>t,n-ceiling(h)+1,0))
+    rankU <- pmin(rankU,ifelse(q+half<t,n-floor(h),n))
+  }
+  cbind(momentL=L,momentU=U,rankL,rankU,lower=pmax(L,rankL),upper=pmin(U,rankU))
+}
+# Exact sum and sum of squares under the closed type-7 rank relaxation.
+# Consecutive blocks have nonoverlapping interiors, so the two extrema are explicit.
+refine14 <- function(S,n,t,pre,ranks=TRUE) {
+  lo <- if (ranks) pre[,"lower"] else pre[,"momentL"]
+  hi <- if (ranks) pre[,"upper"] else pre[,"momentU"]
+  h <- if (ranks) 1+(n-1)*(1:3)/4 else numeric()
+  ends <- sort(unique(c(0,floor(h),ceiling(h)-1,n)))
+  # An integer quantile rank fixes that single observation.
+  bars <- cbind(0,S[,3:5,drop=FALSE],n*S[,1])
+  cnt <- as.integer(hi-lo+1)
+  stopifnot(all(cnt>=1))
+  i <- rep(seq_len(nrow(S)),cnt)
+  k <- lo[i]+sequence(cnt)-1
+  mu <- S[i,1]
+  total <- n*mu
+  target <- (n-1)*S[i,2]^2+n*mu^2
+  used <- base <- 0*mu
+  cells <- list()
+  for (j in seq_len(length(ends)-1)) {
+    start <- ends[j]
+    end <- ends[j+1]
+    low <- bars[i,1+sum(ceiling(h)<=start+1)]
+    high <- if (!length(h) || !any(floor(h)>=end)) total else bars[i,1+which(floor(h)>=end)[1]]
+    left <- pmin(end-start,pmax(0,n-k-start))
+    for (side in 1:2) {
+      count <- if (side==1) left else end-start-left
+      a <- if (side==1) low else pmax(low,t)
+      b <- if (side==1) pmin(high,t) else high
+      stopifnot(all(count==0 | b>=a-1e-9))
+      width <- pmax(0,b-a)
+      cells[[length(cells)+1]] <- list(count=count,a=a,width=width)
+      used <- used+count*a
+      base <- base+count*a^2
+    }
+  }
+  excess <- total-used
+  tol <- 1e-9*pmax(1,target)
+  possible <- excess>= -1e-9*pmax(1,total)
+  # Equal filling of the lowest block minimizes the second moment.
+  left <- pmax(excess,0)
+  min2 <- base
+  for (b in cells) {
+    fill <- pmin(left,b$count*b$width)
+    min2 <- min2+fill*(2*b$a+fill/pmax(1,b$count))
+    left <- pmax(0,left-fill)
+  }
+  possible <- possible & left<=1e-9*pmax(1,total) & min2<=target+tol
+  # Filling the largest individual ranks first maximizes the second moment.
+  left <- pmax(excess,0)
+  max2 <- base
+  for (b in rev(cells)) {
+    fill <- pmin(left,b$count*b$width)
+    part <- fill-floor(fill/pmax(1e-100,b$width))*b$width
+    max2 <- max2+fill*(2*b$a+b$width)-part*(b$width-part)
+    left <- pmax(0,left-fill)
+  }
+  keep <- possible & max2>=target-tol
+  rows <- i[keep]
+  values <- k[keep]
+  stopifnot(identical(unique(rows),seq_len(nrow(S))))
+  cbind(lower=values[!duplicated(rows)],upper=values[!duplicated(rows,fromLast=TRUE)])
+}
+bounds14 <- function(i) {
+  s <- sc[i,]
+  key <- list(s,cuts,primary,params$level,stamp14(screen14,refine14,draw14,round14))
+  cache14(paste0("bounds_",s$id),key,function() {
+    data <- data14[[i]]
+    n <- s$n
+    alpha <- 1-params$level
+    lower <- c(0,qbeta(alpha/2,1:n,n:1))
+    upper <- c(qbeta(1-alpha/2,1:n,n:1),1)
+    stopifnot(all(diff(lower)>=0),all(diff(upper)>=0))
+    reports <- round14(data$S)
+    result <- list()
+    for (j in seq_along(cuts)) for (mode in names(reports)) {
+      S <- reports[[mode]]
+      t <- cuts[j]
+      B <- screen14(S,n,t,switch(mode,raw=0,decimal=.05,integer=.5))
+      boxes <- list(MomentScreen=B[,1:2],Ranks=B[,3:4],Intersection=B[,5:6])
+      if (mode=="raw") {
+        boxes$Joint <- refine14(S,n,t,B)
+        if (t==primary) boxes$Moments <- refine14(S,n,t,B,FALSE)
+      }
+      for (method in names(boxes)) {
+        z <- boxes[[method]]
+        included <- data$K[,j]>=z[,1] & data$K[,j]<=z[,2]
+        stopifnot(all(included))
+        w <- 100*(z[,2]-z[,1])/n
+        left <- lower[1+z[,1]]
+        right <- upper[1+z[,2]]
+        hit <- left<=data$p[j] & right>=data$p[j]
+        actual <- 1+data$K[,j]
+        stopifnot(all(left<=lower[actual] & right>=upper[actual]))
+        result[[length(result)+1]] <- data.frame(id=s$id,cut=t,rounding=mode,method,
+          replicates=length(w),misses=sum(!included),width_pp=mean(w),mcse=se14(w),
+          population_cover=mean(hit),population_se=se14(hit),population_width=100*mean(right-left),
+          identified=mean(w==0),under10=mean(w<=10))
+      }
+    }
+    bind13(result)
+  })
+}
+```
+
+
+```{r runbounds}
+bounds <- bind13(parallel14(seq_len(nrow(sc)),bounds14))
+```
+
+
+```{r projection}
+# Stage 09 empirical ellipsoid projection. Count empty sets as misses.
+project14 <- function(i) {
+  s <- sc[i,]
+  a <- data14[[i]]
+  key <- list(s,params$seed,params$bank_size,shape_grid,primary,stamp14(draw14,prob14,make_bank14))
+  cache14(paste0("project_",s$id),key,function() {
+    Y <- log(a$S)
+    truth <- a$p[match(primary,cuts)]
+    envelopes <- lapply(laws,function(law) {
+      bank <- bank14(s$n,law)
+      intervals <- ag_project(Y,bank,intervals=TRUE)
+      low <- rep(Inf,nrow(Y))
+      high <- -low
+      if (!is.null(intervals) && nrow(intervals)>0) {
+        x <- intervals
+        x$lower <- prob14(x$lower,x$shape,law,primary)
+        x$upper <- prob14(x$upper,x$shape,law,primary)
+        index <- split(seq_len(nrow(x)),x$row)
+        rows <- as.integer(names(index))
+        low[rows] <- vapply(index,function(h)min(x$lower[h]),0)
+        high[rows] <- vapply(index,function(h)max(x$upper[h]),0)
+      }
+      cbind(low,high)
+    })
+    names(envelopes) <- laws
+    envelopes$Union <- cbind(pmin(envelopes[[1]][,1],envelopes[[2]][,1]),
+                             pmax(envelopes[[1]][,2],envelopes[[2]][,2]))
+    bind13(lapply(names(envelopes),function(k) {
+      u <- envelopes[[k]]
+      inside <- u[,1]<=truth & u[,2]>=truth
+      ok <- u[,1]<=u[,2]
+      data.frame(id=s$id,method=k,coverage=mean(inside),mcse=se14(inside),empty=sum(!ok),
+        width=if (any(ok)) 100*mean(u[ok,2]-u[ok,1]) else NA_real_,valid=sum(ok))
+    }))
+  })
+}
+projection <- bind13(parallel14(seq_len(nrow(sc)),project14))
+```
+
+
+```{r eval}
+attach14 <- function(z) {
+  meta <- sc[match(z$id,sc$id),c("truth","start_mean","n","cv")]
+  data.frame(z,meta,row.names=NULL)
+}
+methods14 <- function(i) c(baseline[[i]],profiles[[i]])
+evaluate14 <- function(i) {
+  s <- sc[i,]
+  a <- data14[[i]]
+  fit <- methods14(i)
+  k <- match(primary,cuts)
+  B <- s$target
+  result <- list()
+  comparison <- list()
+  for (r in 1:3) {
+    use <- (r-1L)*B+seq_len(B)
+    rounding <- c("raw","decimal","integer")[r]
+    perf <- lapply(names(fit),function(nm) {
+      f <- fit[[nm]]
+      est <- f[use,seq_along(cuts),drop=FALSE]
+      err <- 100*sweep(est,2,a$p,"-")
+      sq <- err^2
+      valid <- colSums(is.finite(err))
+      stopifnot(all(valid>1),all(est[is.finite(est)]>=0 & est[is.finite(est)]<=1))
+      mean_sq <- colMeans(sq,na.rm=TRUE)
+      rmse <- sqrt(mean_sq)
+      se <- function(x)matrixStats::colSds(x,na.rm=TRUE)/sqrt(valid)
+      w <- data.frame(id=s$id,method=nm,rounding,cut=cuts,truth_prob=a$p,attempted=B,valid,
+          bias=colMeans(err,na.rm=TRUE),bias_se=se(err),mae=colMeans(abs(err),na.rm=TRUE),
+          mse=mean_sq,mse_se=se(sq),rmse,rmse_se=se(sq)/pmax(1e-12,2*rmse),
+          held_rmse=sqrt(colMeans((100*(est-a$K/s$n))^2,na.rm=TRUE)),
+          cover=NA_real_,cover_se=NA_real_,width=NA_real_,edge=NA_real_,interval_score=NA_real_,
+          row.names=NULL)
+      if (ncol(f)>length(cuts)) {
+        ok <- is.finite(est[,k])
+        lower <- f[use[ok],"lo"]
+        upper <- f[use[ok],"hi"]
+        truth <- a$p[k]
+        covered <- lower<=truth & upper>=truth
+        w$cover[k] <- mean(covered)
+        w$cover_se[k] <- se14(covered)
+        w$width[k] <- 100*mean(upper-lower)
+        w$edge[k] <- mean(f[use[ok],"edge"])
+        w$interval_score[k] <- 100*mean(upper-lower+2/(1-params$level)*
+                           (pmax(0,lower-truth)+pmax(0,truth-upper)))
+      }
+      w
+    })
+    result[[r]] <- bind13(perf)
+    pairs <- list()
+    for (law in laws) for (alt in c("Moments","Quartiles","Diagonal"))
+      pairs[[paste(law,alt,sep="_")]] <- paste(law,c("Joint",alt),sep="_")
+    pairs$Mix_vs_LN <- c("MixProfile","LNmom")
+    pairs$Mix_vs_Gamma <- c("MixProfile","Gmom")
+    pairs$LN_vs_Gamma <- c("Lognormal_Joint","Gamma_Joint")
+    paired <- lapply(names(pairs),function(key) {
+      nm <- pairs[[key]]
+      z <- lapply(nm,function(m)fit[[m]][use,,drop=FALSE])
+      ok <- is.finite(z[[1]][,k]+z[[2]][,k])
+      sq <- lapply(z,function(b)(100*(b[ok,k]-a$p[k]))^2)
+      rm <- sqrt(vapply(sq,mean,0))
+      diff <- sq[[1]]-sq[[2]]
+      cc <- if (all(vapply(z,ncol,0)>length(cuts))) {
+        vals <- lapply(z,function(b)as.numeric(b[ok,"lo"]<=a$p[k] & b[ok,"hi"]>=a$p[k]))
+        vals[[1]]-vals[[2]]
+      } else NA_real_
+      data.frame(id=s$id,rounding,contrast=key,valid=sum(ok),first=rm[1],second=rm[2],
+        rmse_change=rm[1]-rm[2],change_se=se14(sq[[1]]/pmax(2*rm[1],1e-12)-sq[[2]]/pmax(2*rm[2],1e-12)),
+        mse_change=mean(diff),mse_se=se14(diff),coverage_change=mean(cc),coverage_se=se14(cc))
+    })
+    comparison[[r]] <- bind13(paired)
+  }
+  list(performance=bind13(result),paired=bind13(comparison))
+}
+evaluated <- parallel14(seq_len(nrow(sc)),evaluate14)
+perf <- attach14(bind13(lapply(evaluated,"[[","performance")))
+paired <- attach14(bind13(lapply(evaluated,"[[","paired")))
+partial <- attach14(bounds)
+control <- attach14(oracle)
+primary_raw <- subset(perf,rounding=="raw" & cut==primary)
+stopifnot(nrow(perf)==nrow(sc)*length(methods14(1))*3*length(cuts),
+          all(primary_raw$valid<=primary_raw$attempted),
+          all(primary_raw$valid[grepl("_",primary_raw$method)]==primary_raw$attempted[grepl("_",primary_raw$method)]))
+```
+
+
+```{r summary}
+projection <- attach14(projection)
+projection$empty_pct <- 100*projection$empty/(projection$valid+projection$empty)
+primary_views <- subset(perf,cut==primary)
+focus <- c("Lognormal_Joint","Gamma_Joint","MixProfile")
+point <- subset(primary_raw,method%in%focus)
+matched <- subset(primary_raw,startsWith(method,truth))
+by_shape <- aggregate(rmse~method+truth,primary_raw,mean)
+shape_table <- reshape(by_shape,idvar="method",timevar="truth",direction="wide")
+overall <- aggregate(cbind(bias,mae,rmse,held_rmse)~method,primary_raw,mean)
+overall <- overall[order(overall$rmse),]
+shape_table <- merge(overall[c("method","rmse")],shape_table,sort=FALSE)
+by_cut <- aggregate(cbind(bias,rmse,held_rmse)~cut+method,subset(perf,rounding=="raw"),mean)
+intervals <- aggregate(cbind(cover,width,interval_score,edge)~truth+method,primary_raw,mean)
+calibrated <- aggregate(cbind(coverage,empty_pct,width)~truth+method,projection,
+                        mean,na.action=na.pass,na.rm=TRUE)
+precision <- function(se) sqrt(sum(se^2))/length(se)
+controls <- bind13(lapply(split(control,control$summary),function(d)
+  data.frame(view=d$summary[1],full_pct=100*mean(d$full),diagonal_pct=100*mean(d$diagonal),
+             gain_pp=100*mean(d$gain),mcse_pp=100*precision(d$mcse),improved=sum(d$gain>0))))
+compare <- function(x) bind13(lapply(split(x,x$contrast),function(z)
+  data.frame(contrast=z$contrast[1],scenarios=nrow(z),first=mean(z$first),second=mean(z$second),
+    change=mean(z$rmse_change),mcse=precision(z$change_se),lower=sum(z$rmse_change<0),
+    change_pct=100*mean(z$rmse_change)/mean(z$second),
+    coverage_gain_pp=100*mean(z$coverage_change),gain_mcse=100*precision(z$coverage_se),
+    higher=sum(z$coverage_change>0))))
+comparisons <- compare(subset(paired,rounding=="raw"))
+correct <- compare(subset(paired,rounding=="raw" & startsWith(contrast,truth)))
+spans <- aggregate(cbind(width_pp,identified,population_cover,population_width)~rounding+method,
+                   subset(partial,cut==primary),mean)
+factor_table <- bind13(lapply(c("n","cv","truth","start_mean"),function(v) {
+  z <- aggregate(point$rmse,list(value=point[[v]],method=point$method),mean)
+  data.frame(factor=v,value=as.character(z$value),method=z$method,rmse=z$x)
+}))
+stress <- subset(point,method!="MixProfile" & !startsWith(method,truth))
+extremes <- stress[c(which.min(stress$bias),which.max(stress$bias)),]
+examples <- subset(point,id%in%extremes$id,
+  select=c(id,truth,n,cv,start_mean,method,truth_prob,bias,bias_se,rmse))
+failed <- subset(primary_views,valid<attempted,select=c(id,method,rounding,attempted,valid))
+round_summary <- merge(aggregate(rmse~method+rounding,primary_views,mean),
+                       aggregate(cbind(attempted,valid)~method+rounding,primary_views,sum))
+round_summary$unavailable <- round_summary$attempted-round_summary$valid
+# Evaluate changes on common replicates to separate rounding from selection.
+matched_round <- bind13(lapply(seq_len(nrow(sc)),function(i) {
+  k <- match(primary,cuts)
+  bind13(lapply(focus,function(m) {
+    estimates <- matrix(methods14(i)[[m]][,k],ncol=3)
+    ok <- complete.cases(estimates)
+    err <- 100*(estimates[ok,]-data14[[i]]$p[k])
+    rm <- sqrt(colMeans(err^2))
+    data.frame(id=sc$id[i],method=m,valid=sum(ok),raw=rm[1],decimal=rm[2],integer=rm[3])
+  }))
+}))
+round_common <- aggregate(cbind(raw,decimal,integer)~method,matched_round,mean)
+checks <- data.frame(id=sc$id,probes=vapply(data14,function(x)length(x$checks),0),
+                     max_difference=vapply(data14,function(x)max(x$checks),0))
+run_summary <- data.frame(item=c("Scenarios","Production datasets","Patient measurements",
+  "Stage 13 replay checks","Reconstruction methods","Primary raw method attempts",
+  "Unavailable raw estimates","Joint sample bounds checked across thresholds",
+  "Sample bounds missed across all methods and views","Real late outcomes used"),
+  value=c(nrow(sc),sum(sc$target),sum(sc$n*sc$target),sum(checks$probes),
+  length(unique(perf$method)),sum(primary_raw$attempted),sum(primary_raw$attempted-primary_raw$valid),
+  sum(partial$replicates[partial$method=="Joint"]),sum(partial$misses),0))
+stopifnot(all(is.finite(projection$coverage)),all(partial$misses==0),
+          all(projection$valid+projection$empty==sc$target[match(projection$id,sc$id)]))
+show14 <- function(x,digits=2) knitr::kable(x,format="html",digits=digits,row.names=FALSE)
+```
+
+
+## Main findings
+
+The generating distribution determines which reconstruction has the smallest error.
+Joint covariance brings coverage closer to 95% in every correctly specified single-family
+scenario. The two-family envelope still misses many mixtures. Sample bounds quantify
+what the summary statistics alone establish.
+
+```{r counts}
+show14(run_summary,0)
+```
+
+Each of the 96 settings contributes 2,000 independent production samples. Each sample
+contributes three paired reporting views. The primary comparisons use full precision.
+Tables average scenario-specific RMSE with equal weight. Bias, errors and widths use
+percentage points. Probability and coverage fields use fractions unless marked pct.
+An unavailable estimate contributes to the failure count and drops out of its error
+calculation. Direct comparisons use common valid draws.
+
+## 1. Which family reconstructs best?
+
+The mixture estimator matches the simulated low component, uniform on 0 to 3 IU/dL,
+and estimates its weight. The generator keeps the overall mean fixed. The remaining
+component follows a lognormal distribution. Mix10 and Mix25 refer to component
+weights, independent of how many active-component observations fall below the threshold.
+
+
+```{r fig1, fig.width=8.8, fig.height=4.8, dpi=145, fig.alt="Error by generating distribution and reconstruction method"}
+palette14 <- c("#126D67","#BD4A29","#54469A")
+groups <- c("Lognormal","Gamma","Mix10","Mix25")
+panel_labels <- c("Lognormal","Gamma","10% low","25% low")
+family_names <- c("Lognormal joint","Gamma joint","Mixture profile")
+par(mar=c(4,7.5,2.6,1.2),mgp=c(2.35,.6,0),tcl=-.2,fg="#435964",col.axis="#243C46")
+plot(0,type="n",xlim=c(0,max(by_shape$rmse[by_shape$method%in%focus])*1.14),
+     ylim=c(.45,4.65),axes=FALSE,xlab="Mean scenario RMSE (percentage points)",ylab="")
+axis(1)
+axis(2,at=4:1,labels=panel_labels,las=1,tick=FALSE)
+abline(h=1:4,col="#E1E9E8")
+for (i in 1:3) {
+  a <- subset(by_shape,method==focus[i])
+  y <- 5-match(a$truth,groups)+(2-i)*.22
+  points(a$rmse,y,pch=c(16,17,15)[i],col=palette14[i],cex=1.2)
+  text(a$rmse,y,sprintf("%.2f",a$rmse),pos=4,col=palette14[i],cex=.85)
+}
+legend("top",legend=family_names,pch=c(16,17,15),col=palette14,bty="n",horiz=TRUE,cex=.92)
+```
+
+
+LNmom and Gmom match moments directly. LNquart and Gquart use the median and
+quartile ratio. MixProfile matches the two moments and minimizes the squared CDF
+discrepancy at positive quartiles with a weight capped at 50%. The other eight
+methods use the Stage 09 Gaussian likelihood for log summaries, with a simulated
+mean vector and covariance for each sample size and shape. Diagonal keeps the five
+marginal variances. Joint uses the full matrix.
+
+```{r accuracy}
+show14(shape_table)
+show14(subset(by_cut,method%in%focus))
+```
+
+The smallest overall error depends on the relative frequency of the four
+generating distributions and the threshold. The held RMSE compares each fit with
+its own sample fraction. It shares sampling variation with the fitting summaries.
+
+## 2. How much information do quartiles add?
+
+Within each correctly specified family, compare all five statistics with the mean
+and SD alone or the three quartiles alone. A negative change means lower average
+RMSE for the joint fit. The last column counts settings with a smaller RMSE.
+
+```{r information}
+show14(subset(correct,!grepl("Diagonal",contrast),
+  select=c(contrast,scenarios,first,second,change,mcse,change_pct,lower)),3)
+show14(subset(comparisons,grepl("Moments|Quartiles",contrast),
+  select=c(contrast,scenarios,first,second,change,mcse,change_pct,lower)),3)
+```
+
+The first table conditions on a family match. The second includes all settings.
+Paired Monte Carlo standard errors use the influence function of the RMSE
+difference, conditional on the simulation banks. These errors describe repeated
+sampling within this fixed design.
+
+## 3. Does covariance improve interval coverage?
+
+### Known shape and a common scale shift
+
+The Stage 09 control estimates a common additive shift of log summaries under a
+known shape. The calibration draws and evaluation samples are independent.
+The mean and median reproduce the original comparison. AllFive adds SD, Q1 and Q3
+using empirical covariance. Improved counts scenarios with a positive paired gain.
+
+```{r fixed}
+show14(controls,3)
+```
+
+### Estimated shape and a population probability
+
+The target now changes to P(activity >= 5 IU/dL). Each shape has an analytic
+best log mean. The profile likelihood ratio (LR) envelope projects all pairs
+within the one-degree-of-freedom 95% cutoff onto this probability. The cutoff
+is approximate. The comparison below holds the generating family fixed.
+
+
+```{r fig2, fig.width=8.8, fig.height=3.5, dpi=145, fig.alt="Matched-family coverage under three interval constructions"}
+par(mar=c(4,8,2.4,1.5),mgp=c(2.4,.55,0),tcl=-.2,fg="#435964",col.axis="#243C46")
+bands <- aggregate(cbind(cover,width)~method,matched,mean)
+main <- bands[match(focus[1:2],bands$method),]
+diagfit <- bands[match(sub("Joint","Diagonal",focus[1:2]),bands$method),]
+proj <- subset(calibrated,method==truth)
+proj <- proj[match(laws,proj$method),]
+x <- 100*cbind(diagfit$cover,main$cover,proj$coverage)
+plot(0,type="n",xlim=range(x)+c(-2,2),ylim=c(.3,2.85),axes=FALSE,
+     xlab="Coverage of the population threshold probability (%)",ylab="")
+axis(1)
+axis(2,at=2:1,labels=laws,las=1,tick=FALSE)
+abline(v=95,lty=2,col="#7A8C95")
+abline(h=1:2,col="#DDE7E7")
+cols <- palette14[c(2,1,3)]
+for (i in 1:3) {
+  points(x[,i],2:1,pch=c(17,16,15)[i],col=cols[i],cex=1.3)
+  text(x[,i],2:1,sprintf("%.2f",x[,i]),pos=1,cex=.88,col=cols[i])
+}
+legend("top",legend=c("Diagonal LR","Joint LR","Joint projection"),pch=c(17,16,15),
+       col=cols,horiz=TRUE,bty="n",cex=.92)
+```
+
+
+```{r estimated}
+show14(subset(correct,grepl("Diagonal",contrast),
+  select=c(contrast,scenarios,coverage_gain_pp,gain_mcse,higher)),3)
+show14(subset(intervals,startsWith(method,truth)),4)
+show14(subset(comparisons,grepl("Diagonal",contrast),
+  select=c(contrast,scenarios,coverage_gain_pp,gain_mcse,higher)),3)
+```
+
+The calibration alternative uses a second independent bank to estimate a
+95% Mahalanobis cutoff for each shape. Projecting each accepted region into
+probability space gives a wider envelope. Union takes the outer endpoints
+across the two single families, including gaps. Empty envelopes count as
+misses. Width averages scenario means among nonempty envelopes, excluding
+scenarios without any accepted draw. The shape grid includes the single-family
+generating values. This experiment gives no guarantee for off-grid shapes.
+
+```{r projectionTable}
+show14(calibrated,4)
+```
+
+## 4. How far does misspecification move the estimate?
+
+The examples select the largest negative and positive scenario biases among
+misspecified full-covariance single families at the primary threshold.
+Bias equals estimated minus true probability, in percentage points.
+The same samples give the mixture comparison. Opposite signs explain why
+small pooled signed biases conceal large errors in individual settings.
+
+```{r bias}
+show14(examples,4)
+show14(subset(intervals,grepl("Joint|Diagonal",method)),4)
+```
+
+## 5. What do sample constraints identify?
+
+For a nonnegative sample, MomentScreen applies mean and variance inequalities.
+Ranks uses bracketing order statistics for type 7 quartiles. Intersection
+combines the screens. For raw reports, Moments and Joint test each candidate
+count against the extrema of the sum of squares at fixed sum. Joint adds rank
+constraints. These bounds allow ties at the cutoff and relax exact quantile
+interpolation. They need not be sharp for the original data.
+
+The first width concerns the sample fraction. Identified is the fraction of
+samples with a single feasible count. For a population probability, Stage 08
+takes the outside endpoints of pointwise 95% exact binomial intervals across
+feasible counts, assuming independent participants and common probability.
+The resulting envelope contains the exact interval for the actual count.
+Its extra width quantifies the cost of sampling and partial identification.
+
+```{r identification}
+show14(spans,5)
+```
+
+## 6. What changes under sample size, dispersion and rounding?
+
+The CV describes the active component. The mean refers to the whole sample
+distribution. All three views round the reported summaries after sampling.
+The likelihood treats reported numbers as exact in this stress test and
+requires positive inputs. The count screens allow half a reporting unit
+on either side. The common-draw comparison retains samples valid under
+all three precisions for each method.
+
+```{r conditions}
+show14(reshape(factor_table,idvar=c("factor","value"),timevar="method",direction="wide"))
+show14(round_common,4)
+show14(subset(round_summary,method%in%focus),4)
+```
+
+## Reproduction and outputs
+
+Place this notebook in the project Rmd directory. Run with the Stage 13 v1
+manifest, simulation design and matching Stage 09 and 13 R functions.
+Required packages include digest, matrixStats, knitr and rmarkdown.
+The single-visit generator replays the production substreams and checks
+three samples per setting against simulate13. It compares every patient,
+the five summaries and the cumulative counts. The fit receives summaries
+alone. Stage 09 profiles serve as a numerical check on selected rows.
+
+Each likelihood grid cell uses `r params$bank_size` training samples and
+`r params$bank_size` independent calibration samples. Each fixed-shape
+control uses `r params$calibration` training samples. Reuse reads checked
+local caches. Set reuse to false to regenerate them. Windows runs sequentially.
+Run the full document before reading the output. The results directory contains
+scenario tables, Monte Carlo errors, a compact RDS, provenance and SHA256SUMS.
+The exported R helper expects the Stage 09 functions in the same environment.
+
+
+```{r export}
+# Export stand-alone reconstruction functions and verify a fresh import.
+helper_file <- path("R",paste0("14_reconstruction_",id,".R"))
+exports <- c("cuts","g","params","gamma14","mixture14","direct14","prob14",
+             "round14","screen14","refine14","slice14","fit14","primary","se14")
+e14 <- new.env(parent=environment())
+e14$g <- list(low_cap=g$low_cap)
+e14$params <- params[c("level","cap")]
+for (key in setdiff(exports,c("g","params"))) e14[[key]] <- get(key)
+dump(exports,file=helper_file,envir=e14,control=c("keepInteger","keepNA","showAttributes","hexNumeric"))
+cat("\nlookup <- gamma14()\n",file=helper_file,append=TRUE)
+reader <- new.env(parent=as.environment("package:stats"))
+sys.source(helpers[1],envir=reader)
+sys.source(helper_file,envir=reader)
+test <- data14[[1]]$S[1:10,]
+stopifnot(identical(reader$direct14(test),direct14(test)),
+          identical(reader$screen14(test,sc$n[1],primary,0),screen14(test,sc$n[1],primary,0)))
+inputs <- c(manifest,design_file,helpers,input,helper_file)
+provenance <- data.frame(file=substring(inputs,nchar(root)+2),sha256=unname(vapply(inputs,sha,"")))
+tables <- list(run_summary=run_summary,scenarios=sc,replay=checks,manifest=provenance,
+  performance=perf,paired=paired,partial=partial,control=control,projection=projection,
+  overall=overall,by_shape=shape_table,by_cut=by_cut,intervals=intervals,
+  projection_summary=calibrated,control_summary=controls,paired_summary=comparisons,
+  matched_family=correct,span_summary=spans,factors=factor_table,bias_examples=examples,
+  unavailable=failed,rounding=round_summary,common_rounding=matched_round,
+  common_rounding_summary=round_common)
+result <- list(snapshot=id,settings=params,thresholds=cuts,shape_grid=shape_grid,
+               tables=tables,session=sessionInfo())
+output <- function(f) file.path(out,f)
+file <- output("reconstruction_simulation.rds")
+saveRDS(result,file)
+stopifnot(identical(readRDS(file)$tables,tables))
+csv <- output(paste0(names(tables),".csv"))
+for (j in seq_along(tables)) write.csv(tables[[j]],csv[j],row.names=FALSE,na="")
+info <- output("session.txt")
+writeLines(capture.output(sessionInfo()),info)
+artifacts <- c(file,csv,info)
+writeLines(paste(vapply(artifacts,sha,""),basename(artifacts),sep="  "),output("SHA256SUMS"))
+```
+
+
+```{r reload,eval=FALSE,echo=TRUE}
+id <- "v1"
+d <- file.path("data","interim","14_simulation_reconstruction",id)
+a <- readRDS(file.path(d,"reconstruction_simulation.rds"))
+a$tables$run_summary
+a$tables$by_shape
+a$tables$matched_family
+a$tables$span_summary
+```

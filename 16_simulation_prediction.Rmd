@@ -1,0 +1,779 @@
+---
+title: "DURA-GT | Long-term activity forecasts"
+subtitle: "Stage 16 | Joint uncertainty and temporal prediction"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  workers: 3
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+## What improves a five-year forecast?
+
+Using years 1 to 3, predict the year 5 population mean for cohort A1 on its reference assay. The target is an arithmetic mean in IU/dL. A separate evaluation forecasts the reported sample mean. Every comparison uses the same data within a scenario. No clinical outcomes enter the simulation.
+
+Joint propagation restores much of the interval coverage lost when uncertainty in the time curve is omitted. Equal weighting gives lower average point error than learned stacking in these settings. The two results concern different decisions.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+if (!exists("params")) params <- list(snapshot="v1",workers=5)
+root <- normalizePath(if (basename(getwd())=="Rmd") ".." else ".")
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+d <- path("data","interim","13_simulation_design",id)
+out <- path("data","interim","16_simulation_prediction",id)
+dir.create(file.path(out,"cache"),recursive=TRUE,showWarnings=FALSE)
+sums <- readLines(file.path(d,"SHA256SUMS"))
+sha <- function(x) digest::digest(file=x,algo="sha256")
+for (f in c("simulation_design.rds","manifest.csv")) {
+  stopifnot(sha(file.path(d,f))==substr(sums[endsWith(sums,paste0("  ",f))],1,64))
+}
+plan <- readRDS(file.path(d,"simulation_design.rds"))
+g <- plan$config
+sc <- subset(plan$scenarios,stage==16)
+stopifnot(all(sc$law=="Lognormal",sc$assay=="fixed",sc$missing=="complete",
+              sc$overlap==1,sc$report=="raw",sc$cohorts==3,sc$assays==2))
+files <- path("R",paste0(c("09_aggregate_likelihood_","10_trajectory_","13_simulation_"),id,".R"))
+manifest <- read.csv(file.path(d,"manifest.csv"))
+hashes <- unname(vapply(files,sha,""))
+stopifnot(hashes[3]==manifest$sha256[match(basename(files[3]),manifest$file)])
+for (f in files) source(f,local=TRUE)
+run16 <- function(i,fun) {
+  z <- if (.Platform$OS.type=="windows" || params$workers==1) lapply(i,fun) else
+    parallel::mclapply(i,fun,mc.cores=params$workers,mc.set.seed=FALSE,mc.preschedule=FALSE)
+  bad <- which(vapply(z,function(a)is.null(a) || inherits(a,"try-error"),TRUE))
+  if (length(bad)) stop("Task ",i[bad[1]]," failed. ",z[[bad[1]]])
+  z
+}
+cache16 <- function(label,key,make) {
+  f <- file.path(out,"cache",paste0(label,"_",digest::digest(list(hashes,g,key)),".rds"))
+  if (file.exists(f)) return(readRDS(f))
+  a <- make()
+  tmp <- tempfile(tmpdir=dirname(f))
+  saveRDS(a,tmp,compress=FALSE)
+  stopifnot(file.rename(tmp,f))
+  a
+}
+```
+
+## Design and computation
+
+The versioned Stage 13 design supplies the scenarios, targets, random streams and windows. Rapid scenarios vary sample size and serial dependence. Bayesian scenarios vary visit schedules and origins at n = 55. Their populations differ, so compare strategies within tiers. Both tiers use lognormal generating distributions, a common assay ratio of 1.5, full pairing and complete observation. Generating curves span M0 through M3. M4 is a candidate. Nonlinear assays and alternative generating laws belong to Stage 17.
+
+Production substreams generate both assays in three cohorts. Replays check five summaries against the original simulator for the first and last replicate of each scenario. The outer forecast uses training summaries alone. Subjects with later visits contribute their earlier data. Training omits all later visits.
+
+```{r gen}
+generate16 <- function(s,first) {
+  n <- s$n
+  t <- g$visit[[s$schedule]]
+  B <- s$target
+  N <- n*length(t)
+  z <- with_seed13(first,{
+    seed <- first
+    vapply(seq_len(B),function(i) {
+      assign(".Random.seed",seed,envir=.GlobalEnv)
+      seed <<- parallel::nextRNGSubStream(seed)
+      a <- rnorm(3*N)
+      runif(N)
+      b <- rnorm(3*N)
+      runif(N)
+      c(a,b,rnorm(3*N))
+    },numeric(9*N))
+  })
+  ar <- function(m) {
+    x <- matrix(z[m*N+seq_len(N),],n)
+    for (k in seq_along(t)[-1]) {
+      r <- s$rho^(t[k]-t[k-1])
+      i <- seq(k,ncol(x),by=length(t))
+      x[,i] <- r*x[,i-1]+sqrt(1-r^2)*x[,i]
+    }
+    x
+  }
+  side <- function(j) {
+    m <- (j-1)*3
+    bio <- ar(m)
+    law <- law13(s,g,rep(curve13(s,g,t,j),each=n))
+    a <- lapply(1:2,function(h) {
+      u <- sqrt(1-s$noise^2)*bio+s$noise*ar(m+h)
+      x <- matrix(assay13(s,g,j,h,t)$scale*quant13(pnorm(c(u)),law),n)
+      q <- matrixStats::colQuantiles(x,probs=c(.25,.5,.75))
+      cbind(colMeans(x),matrixStats::colSds(x),q)
+    })
+    y <- array(do.call(cbind,a),c(length(t),B,5,2))
+    aperm(y,c(2,1,4,3))
+  }
+  x <- lapply(1:3,side)
+  err <- vapply(c(1L,B),function(k) {
+    ref <- simulate13(plan,s$id,k)$summary
+    ours <- do.call(rbind,lapply(x,function(y)matrix(y[k,,,],ncol=5)))
+    max(abs(ours-as.matrix(ref[,c("mean","sd","q1","median","q3")])))
+  },0)
+  stopifnot(max(err)<1e-8)
+  list(x=x,t=t,error=err)
+}
+batch16 <- function(i) {
+  s <- sc[i,]
+  seed <- seed13(plan,s$id,1)
+  cache16(s$id,list(s,seed,body(generate16)),function()generate16(s,seed))
+}
+```
+
+
+```{r bank}
+# Joint log summaries at unit scale. The rapid tier imposes separability.
+fields <- c("mean","sd","q1","median","q3")
+times <- g$visit$dense[g$visit$dense<=max(sc$origin)]
+bank16 <- function(n,bayes) {
+  grid <- grid10(if (bayes) c(.40,.52,.66,.82,1.02,1.26,1.60) else c(.5,.7,1,1.4))
+  tt <- if (bayes) times else 1
+  z <- expand.grid(year=tt,method=c("ref","test"),stringsAsFactors=FALSE)
+  z$record <- paste0("r",seq_len(nrow(z)))
+  z$n <- n
+  z$unit <- "IU_dL"
+  z$block <- "A"
+  for (k in fields) z[[k]] <- 1
+  kernels <- lapply(seq_len(nrow(grid)),function(i) {
+    laws <- setNames(rep(list(law10(grid[i,])),nrow(z)),z$record)
+    f <- with_seed13(16001L,ag_prepare(z,laws,2400L,16001L,.5,.7))
+    stopifnot(max(abs(f$base_mean-1))<1e-9)
+    list(center=unname(f$center),V=unname(f$cov))
+  })
+  list(grid=grid,k=kernels,bayes=bayes)
+}
+spec <- unique(sc[c("n","tier")])
+bankKey <- function(s)paste(s$tier,s$n,sep="_")
+banks <- setNames(run16(seq_len(nrow(spec)),function(i) {
+  s <- spec[i,]
+  cache16(bankKey(s),list(times,fields,body(bank16)),function()bank16(s$n,s$tier=="bayes"))
+}),bankKey(spec))
+```
+
+### Bayesian calculation
+
+The full tier uses the Stage 09 joint synthetic normal likelihood for log mean, SD and three quartiles. Each normalized distribution uses 2,400 reference simulations with working time and assay correlations 0.5 and 0.7. Submatrices select the available visits. The rapid tier imposes separable time dependence on a two-assay kernel. The two grids include lognormal, Gamma and low-component distributions, with 21 and 12 shape settings respectively.
+
+Stage 10 curves and priors define a discrete Bayesian approximation. At each trajectory and shape node, Gaussian integration removes log level and log assay offset exactly. The prior for log offset is centered at zero for FIX and log(1.6) for FVIII, with SD 0.55 and 0.25. A midpoint normal grid integrates nonlinear parameters. Posterior weights use marginal likelihoods including covariance determinants. These are finite-grid fits, not new Stan chains. Each paired analysis assigns prior probability 0.5 to a shared trajectory node and 0.5 to independent nodes. Levels, offsets and distributions remain cohort-specific. This borrowing rule differs from the continuous Stage 11 hierarchy.
+
+```{r modelknit}
+# Midpoint normal quadrature for standardized trajectory parameters.
+nodes16 <- function(tt,q) {
+  z <- function(n)qnorm((seq_len(n)-.5)/n)
+  sizes <- list(1,2*q+1,c(2*q+1,q),c(q+2,q,q),c(q+2,q+2))
+  pieces <- lapply(1:5,function(i) {
+    a <- do.call(expand.grid,lapply(sizes[[i]],z))
+    u <- data.frame(log_level=rep(0,nrow(a)),z.2=a[,1],z.3=0,z.4=0)
+    if (ncol(a)>1) u$z.3 <- a[,2]
+    if (ncol(a)>2) u$z.4 <- a[,3]
+    t(matrix(vapply(tt,function(t)curve10(u,model10$model[i],t-1,prior10),numeric(nrow(a))),
+       nrow=nrow(a)))
+  })
+  list(C=do.call(cbind,pieces),groups=split(seq_len(sum(lengths(lapply(pieces,colSums)))),
+       rep(0:4,vapply(pieces,ncol,1L))))
+}
+# Condition on a curve and distribution. Integrate level and assay offset exactly.
+kernel16 <- function(k,bank,tt,factor_type,curves) {
+  f <- bank$k[[k]]
+  nt <- length(tt)
+  p <- length(fields)
+  if (bank$bayes) {
+    j <- match(tt,times)
+    ix <- c(outer(seq_len(p),p*(c(j,j+length(times))-1),"+"))
+    V <- f$V[ix,ix]
+    center <- f$center[ix]
+  } else {
+    r <- .5^abs(outer(tt,tt,"-"))
+    V <- kronecker(f$V,r)
+    ix <- c(aperm(array(seq_len(nrow(V)),c(nt,p,2)),c(2,1,3)))
+    V <- V[ix,ix]
+    center <- c(rep(f$center[1:p],nt),rep(f$center[p+1:p],nt))
+  }
+  A <- cbind(1,rep(0:1,each=p*nt))
+  b <- c(prior10$mu_level,if (factor_type=="FIX") 0 else log(1.6))
+  P <- diag(c(prior10$sd_level,if (factor_type=="FIX") .55 else .25)^2)
+  U <- chol(V+A%*%P%*%t(A))
+  Q <- chol2inv(U)
+  G <- Q%*%A%*%P
+  S <- P-P%*%crossprod(A,G)
+  D <- curves[rep(seq_len(nt),each=p,times=2),,drop=FALSE]
+  E <- Q%*%D
+  list(Q=Q,base=center+drop(A%*%b),G=G[,1],E=E,adjust=b[1]-drop(crossprod(G[,1],D)),
+       off=log(bank$grid$mass[k])-sum(log(diag(U)))-colSums(E*D)/2,
+       var=S[1,1],cal=S[1,2]^2/S[2,2],obs=V[1,1],bias=center[1])
+}
+max16 <- matrixStats::rowMaxs
+norm16 <- function(x)x/rowSums(x)
+fit16 <- function(x,t,years,bank,type,q,inner=FALSE) {
+  B <- dim(x[[1]])[1]
+  nt <- length(t)
+  stopifnot(all(years>max(t)),nt>=2,all(vapply(x,function(y)dim(y)[2]==nt,TRUE)))
+  nd <- nodes16(c(t,years),q)
+  C <- nd$C[seq_len(nt),,drop=FALSE]
+  future <- nd$C[nt+seq_along(years),,drop=FALSE]
+  Y <- do.call(rbind,lapply(x,function(y)matrix(log(aperm(y,c(1,4,2,3))),B)))
+  rec <- seq_len(B)
+  # Common working shape for rapid rolling-origin weight training.
+  keys <- if (inner) which.min(abs(bank$grid$cv-.8)) else seq_len(nrow(bank$grid))
+  K <- lapply(keys,kernel16,bank=bank,tt=t,factor_type=type,curves=C)
+  parts <- lapply(K,function(a) {
+    r <- sweep(Y,2,a$base)
+    l <- sweep(r%*%a$E,2,a$off,"+")-rowSums((r%*%a$Q)*r)/2
+    list(l=l,m=outer(drop(r[rec,,drop=FALSE]%*%a$G),a$adjust,"+"))
+  })
+  offset <- Reduce(pmax,lapply(parts,function(a)max16(a$l)))
+  L <- M <- S <- V <- H <- O <- F <- 0
+  shape <- vector("list",length(keys))
+  for (i in seq_along(K)) {
+    a <- K[[i]]
+    w <- exp(pmax(parts[[i]]$l-offset,-690))
+    L <- L+w
+    h <- w[rec,,drop=FALSE]
+    m <- parts[[i]]$m
+    M <- M+h*m
+    S <- S+h*m^2
+    V <- V+h*a$var
+    H <- H+h*a$cal
+    O <- O+h*a$obs
+    F <- F+h*a$bias
+    if (!inner) shape[[i]] <- h
+  }
+  A <- L[rec,,drop=FALSE]
+  M <- M/A
+  U <- pmax(S/A-M^2,0)
+  V <- V/A
+  H <- H/A
+  O <- O/A
+  F <- F/A
+  # A shared shape of the time curve with prior probability 1/2.
+  # Cohort levels, activity distributions and offsets remain separate.
+  weights <- list()
+  ids <- list()
+  for (i in 0:4) {
+    j <- nd$groups[[i+1]]
+    w <- norm16(A[,j,drop=FALSE])
+    weights[[paste0("I",i)]] <- w
+    ids[[paste0("I",i)]] <- j
+    if (i>0) for (d in 1:2) {
+      a <- norm16(L[rec+d*B,j,drop=FALSE])
+      name <- paste0(c("A","B")[d],i)
+      weights[[name]] <- norm16(w*(1+length(j)*a))
+      ids[[name]] <- j
+    }
+  }
+  # Marginal distribution probabilities for threshold forecasts.
+  shapePost <- if (!inner) {
+    lapply(seq_along(ids),function(i) {
+      j <- ids[[i]]
+      w <- weights[[i]]/A[,j,drop=FALSE]
+      vapply(shape,function(h)rowSums(w*h[,j,drop=FALSE]),numeric(B))
+    })
+  }
+  lapply(seq_along(years),function(k) {
+    mu <- sweep(M,2,future[k,],"+")
+    one <- function(i) {
+      j <- ids[[i]]
+      w <- weights[[i]]
+      avg <- function(y)rowSums(w*y[,j,drop=FALSE])
+      m <- avg(mu)
+      a <- avg(V)
+      b <- avg(U)
+      tr <- pmax(0,avg(mu^2)-m^2)
+      cbind(m=m,v=a+b+tr,cal=avg(H),shape=b,curve=tr,obs=avg(O),bias=avg(F))
+    }
+    mat <- array(unlist(lapply(seq_along(ids),one)),c(B,7,length(ids)))
+    result <- setNames(lapply(1:7,function(h) {
+      a <- mat[,h,]
+      colnames(a) <- names(ids)
+      a
+    }),c("m","v","cal","shape","curve","obs","bias"))
+    result$law <- shapePost
+    result
+  })
+}
+```
+
+
+```{r forecast}
+train16 <- function(b,k)lapply(b$x,function(y)y[,seq_len(k),,,drop=FALSE])
+forecast16 <- function(b,s,bank,q) {
+  t <- b$t[b$t<=s$origin]
+  k <- length(t)
+  years <- subset(plan$tables$windows,origin==s$origin)$year
+  stopifnot(k>=2,tail(t,1)==s$origin,s$horizon%in%years)
+  pred <- fit16(train16(b,k),t,years,bank,s$factor_type,q)
+  logp <- lapply(seq_len(k)[-c(1,2)],function(j) {
+    u <- fit16(train16(b,j-1),t[1:(j-1)],t[j],bank,s$factor_type,3,TRUE)[[1]]
+    y <- b$x[[1]][,j,1,1]
+    dlnorm(matrix(y,nrow=length(y),ncol=ncol(u$m)),u$m+u$bias,sqrt(u$v+u$obs),log=TRUE)
+  })
+  list(years=years,pred=pred,logp=logp)
+}
+stamp16 <- function(...)lapply(list(...),function(x)list(body(x),formals(x)))
+code16 <- stamp16(generate16,bank16,nodes16,kernel16,norm16,fit16,train16,forecast16)
+get16 <- function(i) {
+  s <- sc[i,]
+  bank <- banks[[bankKey(s)]]
+  q <- if (bank$bayes) 5 else 3
+  key <- list(s,seed13(plan,s$id,1),code16,bank,q,plan$tables$windows)
+  cache16(paste0("pred_",s$id),key,function()forecast16(batch16(i),s,bank,q))
+}
+```
+
+### Comparisons
+
+I denotes independent prediction. A and B borrow from another cohort on the same or a different product within factor type. Equal and learned ensembles include 13 candidates, counting M0 once. Separate independent, same-product and cross-product ensembles each average five models. The no-M4 analysis renormalizes regularized weights after removing the spline.
+
+Weight training uses past one-step reference observations only, a common working lognormal shape near CV 0.8 and a reduced curve grid. This inner approximation is shared by both stacking rules. The ordinary optimizer uses bounded pairwise iterations. Its residual objective bound is recorded per scenario. Regularized weights use the Stage 12 unit penalty with a convergence check. Without an inner fold the weights are uniform.
+
+```{r stack}
+# Parallel simplex updates across datasets. The unpenalized step exchanges
+# mass along a feasible pairwise direction with a one-dimensional search.
+stack16 <- function(logp,m) {
+  B <- nrow(m)
+  K <- ncol(m)
+  eq <- matrix(1/K,B,K,dimnames=dimnames(m))
+  J <- length(logp)
+  if (!J) return(list(regularized=eq,ordinary=eq,gap=rep(0,B)))
+  a <- lapply(logp,function(y)exp(pmax(y-max16(y),-500)))
+  grad <- function(w)Reduce("+",lapply(a,function(x)x/rowSums(x*w)))
+  # Accelerate the penalized fixed point and check its optimality residual.
+  r <- eq
+  step <- function(w) (w*grad(w)+1/K)/(J+1)
+  for (k in 1:30) {
+    u <- step(r)
+    d <- u-r
+    dd <- step(u)-u-d
+    alpha <- pmin(25,pmax(1,sqrt(rowSums(d^2)/pmax(1e-30,rowSums(dd^2)))))
+    proposal <- norm16(pmax(r+2*alpha*d+alpha^2*dd,1e-10))
+    r <- step(proposal)
+    if (max(abs(step(r)-r))<1e-9) break
+  }
+  for (k in 1:1000) {
+    err <- max(abs(grad(r)+1/(K*r)-J-1))
+    if (err<1e-7) break
+    r <- step(r)
+  }
+  stopifnot(err<1e-7)
+  w <- eq
+  for (k in 1:45) {
+    g <- grad(w)
+    pos <- cbind(seq_len(B),max.col(g,"first"))
+    g[w<=0] <- Inf
+    neg <- cbind(seq_len(B),max.col(-g,"first"))
+    active <- g[pos]-g[neg]>1e-6
+    if (!any(active)) break
+    d <- do.call(cbind,lapply(a,function(x)(x[pos]-x[neg])/rowSums(w*x)))
+    cap <- w[neg]*active
+    lo <- numeric(B)
+    hi <- cap
+    full <- rowSums(d/pmax(1+d*cap,1e-100))>=0
+    lo[full] <- cap[full]
+    for (h in 1:12) {
+      mid <- (hi+lo)/2
+      up <- rowSums(d/pmax(1+d*mid,1e-100))>0
+      lo[up] <- mid[up]
+      hi[!up] <- mid[!up]
+    }
+    w[neg] <- w[neg]-lo
+    w[pos] <- w[pos]+lo
+  }
+  stopifnot(min(w)>=0,max(abs(rowSums(w)-1))<1e-8)
+  list(regularized=r,ordinary=w,gap=pmax(0,max16(grad(w))-J))
+}
+strategies16 <- function(pred) {
+  m <- pred$pred[[1]]$m
+  nm <- colnames(m)
+  w <- stack16(pred$logp,m)
+  mask <- function(j)matrix(rep(j/sum(j),each=nrow(m)),nrow(m),dimnames=dimnames(m))
+  idx <- grep("^I",nm)
+  alt <- lapply(idx,function(i)mask(seq_along(nm)==i))
+  names(alt) <- model10$model
+  ew <- mask(rep(1,length(nm)))
+  ww <- c(alt,list(independent=mask(grepl("^I",nm)),same=mask(grepl("^I0|^A",nm)),
+    cross=mask(grepl("^I0|^B",nm)),equal=ew,ordinary=w$ordinary,
+    regularized=w$regularized,no_M4=norm16(w$regularized*mask(!grepl("4$",nm)))))
+  list(w=ww,gap=w$gap)
+}
+# Ordered total variance on log scale, conditional on the fitted weights.
+mix16 <- function(p,w) {
+  avg <- function(x)rowSums(w*x)
+  m <- avg(p$m)
+  between <- avg((p$m-m)^2)
+  v <- avg(p$v)+between
+  cal <- avg(p$cal)
+  shape <- avg(p$shape)
+  curve <- avg(p$curve)+between
+  base <- v-cal-shape-curve
+  stopifnot(all(is.finite(v)),min(base)>0)
+  list(m=m,v=v,obs=avg(p$obs),bias=avg(p$bias),base=base,
+       cal=cal,shape=shape,curve=curve,between=between)
+}
+```
+
+
+```{r score}
+# Forecast the geometric center (posterior median under log moment matching).
+score16 <- function(m,v,y) {
+  sd <- sqrt(v)
+  u <- (log(y)-m)/sd
+  er <- exp(m)-y
+  a <- exp(m-qnorm(.975)*sd)
+  b <- exp(m+qnorm(.975)*sd)
+  crps <- y*(2*pnorm(u)-1)-2*exp(m+v/2)*(pnorm(u-sd)-pnorm(-sd/sqrt(2)))
+  z <- cbind(bias=er,mse=er^2,coverage=100*(a<=y & y<=b),width=b-a,
+             log_score=dlnorm(y,m,sd,log=TRUE),crps=crps,
+             interval=b-a+40*(pmax(0,a-y)+pmax(0,y-b)))
+  stopifnot(all(is.finite(z)),min(crps)>-1e-7)
+  z
+}
+# Marginal shape approximation for the secondary threshold endpoint.
+threshold16 <- function(p,w,fit,grid,y) {
+  law <- Reduce("+",lapply(seq_along(p$law),function(j)p$law[[j]]*w[,j]))
+  stopifnot(max(abs(rowSums(law)-1))<1e-7)
+  u <- qnorm(((1:15)-.5)/15)
+  x <- 5/exp(fit$m+outer(sqrt(fit$v),u))
+  a <- vapply(seq_len(nrow(grid)),function(i) {
+    d <- law10(grid[i,])
+    pr <- if (d$family=="Gamma") pgamma(x,d$shape,scale=d$scale,lower.tail=FALSE) else
+      (1-d$w)*plnorm(x,d$mu,d$sigma,lower.tail=FALSE)+d$w*pmax(1-x/d$low,0)
+    rowMeans(pr)
+  },numeric(nrow(w)))
+  ix <- cbind(seq_len(nrow(w)),max.col(law,"first"))
+  e <- 100*(cbind(average=rowSums(a*law),modal=a[ix])-y)
+  data.frame(method=colnames(e),bias=colMeans(e),rmse=sqrt(colMeans(e^2)),
+             mae=colMeans(abs(e)),mse_se=matrixStats::colSds(e^2)/sqrt(nrow(e)))
+}
+metrics16 <- function(z,reference) {
+  stat <- function(x) {
+    se <- matrixStats::colSds(x)/sqrt(nrow(x))
+    names(se) <- paste0(colnames(x),"_se")
+    c(colMeans(x),se)
+  }
+  bind13(lapply(names(z),function(h) {
+    x <- z[[h]]
+    f <- stat(x-z[[reference]])
+    names(f) <- paste0("delta_",names(f))
+    data.frame(method=h,rmse=sqrt(mean(x[,"mse"])),as.list(c(stat(x),f)),row.names=NULL)
+  }))
+}
+one16 <- function(i) {
+  s <- sc[i,]
+  b <- batch16(i)
+  bank <- banks[[bankKey(s)]]
+  obj <- get16(i)
+  w <- strategies16(obj)
+  R <- w$w$regularized
+  bind <- function(x)bind13(lapply(rows,"[[",x))
+  rows <- lapply(seq_along(obj$years),function(j) {
+    y <- obj$years[j]
+    truth <- truth13(s,g,1,1,y)
+    report <- b$x[[1]][,match(y,b$t),1,1]
+    p <- obj$pred[[j]]
+    fits <- lapply(w$w,function(h)mix16(p,h))
+    joint <- fits$regularized
+    ablate <- function(v) {
+      a <- joint
+      a$v <- v
+      a
+    }
+    fits <- c(fits,list(base=ablate(joint$base),no_cal=ablate(joint$v-joint$cal),
+       no_shape=ablate(joint$v-joint$shape),no_curve=ablate(joint$v-joint$curve)))
+    latent <- lapply(fits,function(a)score16(a$m,a$v,truth$mean))
+    observed <- lapply(fits,function(a)score16(a$m+a$bias,a$v+a$obs,report))
+    scores <- rbind(data.frame(target="population",metrics16(latent,"regularized")),
+                    data.frame(target="reported",metrics16(observed,"regularized")))
+    components <- sapply(joint[c("base","cal","shape","curve","between")],mean)
+    paired <- function(h) {
+      x <- latent[[h]][,"mse"]-latent$independent[,"mse"]
+      data.frame(method=h,change=mean(x),se=sd(x)/sqrt(length(x)),worse=100*mean(x>0))
+    }
+    list(scores=data.frame(year=y,scores),parts=data.frame(year=y,total=mean(joint$v),as.list(components)),
+         threshold=data.frame(year=y,threshold16(p,R,joint,bank$grid,truth$ge5)),
+         borrowing=data.frame(year=y,bind13(lapply(c("same","cross"),paired))))
+  })
+  list(scores=bind("scores"),parts=bind("parts"),threshold=bind("threshold"),borrowing=bind("borrowing"),
+       weights=data.frame(candidate=colnames(R),regularized=colMeans(R),ordinary=colMeans(w$w$ordinary)),
+       checks=data.frame(attempts=s$target,success=nrow(R),max_error=max(b$error),
+          folds=length(obj$logp),fallback=!length(obj$logp),max_gap=max(w$gap),mean_gap=mean(w$gap)))
+}
+scoreCode <- stamp16(stack16,strategies16,mix16,score16,threshold16,metrics16,one16,get16)
+evaluate16 <- function(i) {
+  s <- sc[i,]
+  key <- list(s,seed13(plan,s$id,1),banks[[bankKey(s)]],plan$tables$windows,code16,scoreCode)
+  cache16(paste0("summary_",s$id),key,function()one16(i))
+}
+```
+
+### What the intervals measure
+
+The fitted log mean and variance determine a moment-matched lognormal forecast. Point error uses its median. Variance decomposition first conditions on candidate and trajectory node, then distribution, then assay offset. Level variance is the remainder. Trajectory includes across-candidate variation. Contributions depend on the conditioning order. Removing components holds the center and weights fixed. These contrasts test interval propagation, not changes to the fitted point estimator.
+
+Reported-mean forecasts add the marginal reference log sampling bias and variance. They approximate future sampling noise as independent of past errors conditional on the fitted signal. Serial dependence enters the training likelihood. Threshold forecasts average over the marginal shape posterior and 15 log-mean quantiles separately. This secondary approximation omits posterior dependence between mean and shape.
+
+```{r audit}
+# Independent numerical checks, without tuning on outer outcomes.
+helper12 <- path("R",paste0("12_stacking_",id,".R"))
+source(helper12,local=TRUE)
+stopifnot(all(c(hashes,sha(helper12))==manifest$sha256[match(basename(c(files,helper12)),manifest$file)]))
+audit16 <- function(i) {
+  s <- sc[i,]
+  bank <- banks[[bankKey(s)]]
+  b <- batch16(i)
+  ncheck <- 32L
+  b$x <- lapply(b$x,function(x)x[seq_len(ncheck),,,,drop=FALSE])
+  k <- sum(b$t<=s$origin)
+  t <- b$t[1:k]
+  q <- if (bank$bayes) 5 else 3
+  orig <- forecast16(b,s,bank,q)
+  w <- strategies16(orig)$w
+  changed <- b
+  for (j in 1:3) changed$x[[j]][,b$t>s$origin,,] <- NA_real_
+  repeat_fit <- forecast16(changed,s,bank,q)
+  stopifnot(identical(repeat_fit,orig))
+  target <- match(s$horizon,orig$years)
+  m <- mix16(orig$pred[[target]],w$regularized)
+  finer <- fit16(train16(b,k),t,s$horizon,bank,s$factor_type,q+2)[[1]]
+  a <- mix16(finer,w$regularized)
+  diff <- abs(exp(a$m)-exp(m$m))
+  width <- function(y)2*exp(y$m)*sinh(qnorm(.975)*sqrt(y$v))
+  # Replay direct mixed-normal marginal likelihood, including the determinant.
+  C <- nodes16(t,q)$C
+  K <- kernel16(1,bank,t,s$factor_type,C)
+  y <- c(log(aperm(b$x[[1]][1,1:k,,],c(3,1,2))))
+  rr <- y-K$base
+  j <- ncol(C)
+  direct <- ag_logpdf(y,K$base+rep(C[,j],each=length(fields),times=2),solve(K$Q))+
+    log(bank$grid$mass[1])+length(y)*log(2*base::pi)/2
+  replay <- K$off[j]+sum(rr*K$E[,j])-sum(rr*(K$Q%*%rr))/2
+  delta <- if (length(orig$logp)) {
+    l <- do.call(rbind,lapply(orig$logp,function(x)x[1,]))
+    colnames(l) <- colnames(w$regularized)
+    r <- stack12(l)
+    max(abs(r-w$regularized[1,]))
+  } else 0
+  stopifnot(abs(direct-replay)<1e-6,delta<.001)
+  data.frame(id=s$id,checked=ncheck,isolated=TRUE,replay_error=abs(direct-replay),
+     stack_error=delta,mean_shift=mean(diff),max_shift=max(diff),
+     width_shift=mean(abs(width(a)-width(m))),relative_shift=mean(diff/exp(m$m)))
+}
+probe <- c(which(sc$tier=="fast" & sc$rho==.6),which(sc$tier=="bayes"))
+numerics <- bind13(run16(probe,function(i) {
+  s <- sc[i,]
+  cache16(paste0("audit_",s$id),list(code16,scoreCode,s,body(audit16),sha(helper12),
+    seed13(plan,s$id,1),banks[[bankKey(s)]],plan$tables$windows),function()audit16(i))
+}))
+```
+
+```{r production}
+results <- run16(seq_len(nrow(sc)),evaluate16)
+```
+
+```{r summary}
+# Retain every scenario before equal-weight averaging across the design.
+collect16 <- function(nm) {
+  x <- bind13(lapply(seq_along(results),function(i)data.frame(id=sc$id[i],results[[i]][[nm]])))
+  cols <- c("tier","factor_type","n","trajectory","rho","origin","schedule")
+  cbind(x,sc[match(x$id,sc$id),cols],row.names=NULL)
+}
+tab16 <- function(x)knitr::kable(x,format="html",digits=4,row.names=FALSE)
+pool16 <- function(x,by,cols) {
+  aggregate(x[cols],x[by],mean)
+}
+scores <- collect16("scores")
+checks <- collect16("checks")
+parts <- collect16("parts")
+borrow <- collect16("borrowing")
+weights <- collect16("weights")
+threshold <- collect16("threshold")
+stopifnot(all(checks$attempts==checks$success,checks$attempts==sc$target),
+          !anyDuplicated(scores[c("id","year","target","method")]),
+          all(is.finite(scores$rmse)),all(abs(parts$total-parts$base-parts$cal-parts$shape-parts$curve)<1e-8))
+budget <- subset(plan$tables$budget,stage==16)
+stopifnot(all(budget$datasets==as.numeric(tapply(checks$success,checks$tier,sum)[budget$tier])))
+metrics <- c("bias","rmse","coverage","width","crps","log_score","interval")
+primary <- subset(scores,origin==3 & year==5)
+pop <- subset(primary,target=="population")
+windows <- pool16(scores,c("tier","origin","year","target","method"),metrics)
+main <- subset(windows,origin==3 & year==5)
+bycurve <- pool16(pop,c("tier","trajectory","method"),metrics)
+byn <- pool16(pop,c("tier","n","method"),metrics)
+byrho <- pool16(pop,c("tier","rho","method"),metrics)
+schedule <- pool16(pop,c("tier","schedule","method"),metrics)
+factor_type <- pool16(pop,c("tier","factor_type","method"),metrics)
+share <- subset(parts,origin==3 & year==5)
+pct <- c("base","cal","shape","curve","between")
+share[pct] <- 100*share[pct]/share$total
+contribution <- pool16(share,"tier",pct)
+prob <- pool16(subset(threshold,origin==3 & year==5),c("tier","method"),c("bias","rmse","mae"))
+donors <- pool16(subset(borrow,origin==3 & year==5),c("tier","method"),c("change","worse"))
+paired <- bind13(lapply(split(pop,list(pop$tier,pop$method)),function(x) {
+  out <- data.frame(tier=x$tier[1],method=x$method[1],settings=nrow(x))
+  for (h in c("coverage","mse","crps","interval","log_score")) {
+    nm <- paste0("delta_",h)
+    out[[nm]] <- mean(x[[nm]])
+    out[[paste0(nm,"_se")]] <- sqrt(sum(x[[paste0(nm,"_se")]]^2))/nrow(x)
+  }
+  out
+}))
+numerics$tier <- sc$tier[match(numerics$id,sc$id)]
+precision <- pool16(numerics,"tier",c("mean_shift","width_shift","relative_shift"))
+summary16 <- data.frame(item=c("Scenarios","Fast datasets","Bayesian datasets","Completed datasets",
+    "Failed datasets","Stage 13 replay checks","Forecast windows across datasets",
+    "Equal fallback datasets","Perturbed datasets","Largest replay error",
+    "Largest regularized weight difference","Mean ordinary optimization gap","Real outcomes accessed"),
+    value=c(nrow(sc),sum(checks$success[checks$tier=="fast"]),sum(checks$success[checks$tier=="bayes"]),
+      sum(checks$success),sum(checks$attempts-checks$success),2*nrow(checks),
+      sum(sc$target[match(parts$id,sc$id)]),sum(checks$success[checks$fallback]),sum(numerics$checked),
+      max(numerics$replay_error),max(numerics$stack_error),weighted.mean(checks$mean_gap,checks$success),0))
+tables <- list(run_summary=summary16,scenarios=sc,checks=checks,main=main,windows=windows,
+   by_curve=bycurve,by_n=byn,by_rho=byrho,by_schedule=schedule,by_factor=factor_type,
+   paired=paired,contribution=contribution,probability=prob,donors=donors,precision=precision,
+   numerics=numerics,scores=scores,components=parts,threshold=threshold,borrowing=borrow,weights=weights)
+tail16 <- subset(pop,method=="regularized",select=c(id,tier,factor_type,n,trajectory,rho,schedule,bias,coverage,coverage_se,width))
+eq16 <- subset(pop,method=="equal")
+tail16$equal <- eq16$coverage[match(tail16$id,eq16$id)]
+tail16 <- tail16[order(tail16$tier,tail16$coverage),]
+tables$coverage_audit <- tail16
+```
+
+
+```{r export, include=FALSE}
+helpers <- c("nodes16","kernel16","max16","norm16","fit16","train16","forecast16",
+             "stack16","strategies16","mix16","score16","threshold16","metrics16")
+helper <- path("R",paste0("16_prediction_",id,".R"))
+dump(setdiff(helpers,"max16"),file=helper,envir=environment(),control=c("keepInteger","keepNA","showAttributes","digits17"))
+cat("\nmax16 <- matrixStats::rowMaxs\n",file=helper,append=TRUE)
+obj <- list(version=id,tables=tables,banks=banks,fields=fields,times=times,
+            config=g,windows=plan$tables$windows,inputs=manifest,session=sessionInfo())
+file <- file.path(out,"prediction_simulation.rds")
+saveRDS(obj,file)
+reloaded <- readRDS(file)
+stopifnot(identical(tables,reloaded$tables))
+env <- new.env(parent=globalenv())
+for (f in c(files,helper)) sys.source(f,envir=env)
+env$times <- times
+env$fields <- fields
+env$plan <- list(tables=list(windows=plan$tables$windows))
+u <- batch16(1)
+u$x <- lapply(u$x,function(x)x[1:4,,,,drop=FALSE])
+test <- env$forecast16(u,sc[1,],banks[[bankKey(sc[1,])]],3)
+stopifnot(isTRUE(all.equal(test,forecast16(u,sc[1,],banks[[bankKey(sc[1,])]],3),tolerance=1e-10)))
+csv <- file.path(out,paste0(names(tables),".csv"))
+for (j in seq_along(csv)) write.csv(tables[[j]],csv[j],row.names=FALSE)
+info <- file.path(out,"session.txt")
+writeLines(c(paste("Helper SHA256",sha(helper)),capture.output(sessionInfo())),info)
+artifacts <- c(file,csv,info)
+writeLines(paste(vapply(artifacts,sha,""),basename(artifacts),sep="  "),file.path(out,"SHA256SUMS"))
+```
+
+## Primary comparison
+
+Each scenario contributes equally. RMSE is averaged after taking the square root within scenario. Coverage is a percentage. Lower CRPS and interval score are better. Higher log score is better. The joint strategy is regularized. The base strategy keeps only the conditional level variance. Rows beginning with no_ omit the named source, except no_M4 which changes the model set.
+```{r primary}
+tab16(subset(main,target=="population",select=c("tier","method",metrics)))
+```
+
+```{r plot, fig.width=10, fig.height=5, dpi=145}
+cols <- c(fast="#067368",bayes="#b44a24")
+chart <- function() {
+  old <- par(mfrow=c(1,2),mar=c(4.3,8.3,2.3,.9),las=1,mgp=c(2.6,.7,0),bty="n")
+  on.exit(par(old))
+  keys <- c("base","no_curve","no_cal","no_shape","regularized","equal","ordinary","no_M4")
+  labels <- c("Level only","Omit trajectory","Omit assay","Omit shape","Full regularized","Equal","Ordinary","Exclude M4")
+  for (metric in c("coverage","width")) {
+    iscov <- metric=="coverage"
+    y <- rev(seq_along(keys))
+    plot(0,type="n",xlim=if (iscov)c(48,100) else c(0,max(main$width)*.95),
+         ylim=c(.1,length(y)+.5),axes=FALSE,xlab=if (iscov)"Coverage (%)" else "Mean width (IU/dL)",
+         ylab="",main=if (iscov)"95% intervals" else "Precision")
+    axis(1,cex.axis=.86)
+    axis(2,at=y,labels=labels,tick=FALSE,cex.axis=.84)
+    abline(h=y,col="#e2e9ea")
+    if (iscov) abline(v=95,lty=2,col="#607483")
+    for (j in 1:2) {
+      d <- subset(main,target=="population" & tier==names(cols)[j])
+      points(d[[metric]][match(keys,d$method)],y+c(.11,-.11)[j],pch=c(16,17)[j],col=cols[j],cex=1.15)
+    }
+    if (iscov) legend("bottomleft",horiz=TRUE,bty="n",col=cols,pch=c(16,17),
+        legend=c("Rapid","Bayesian"),cex=.82)
+  }
+}
+chart()
+```
+
+## Where average coverage is misleading
+
+With the forecast center held fixed, omitting curve uncertainty reduced mean coverage by 31.59 percentage points in rapid scenarios and 36.26 points in Bayesian scenarios. Shape and calibration each shifted average coverage by at most 0.30 points under the common ratio and lognormal design. Their inclusion did not improve average CRPS relative to omitting either component individually.
+
+Seventeen of 120 rapid settings and two of 16 Bayesian settings had empirical primary coverage below 90% for regularized stacking. Both minima occurred under exponential FVIII decline. Positive bias coincided with undercoverage even where the regularized interval was wider than the equal-weight interval. The rows below are descriptive flags selected on empirical coverage, not independent validation. The complete grid is in coverage_audit.csv.
+```{r tail-coverage}
+tab16(subset(tail16,coverage<90))
+```
+## Extrapolation and sampling noise
+
+Year 10 is a stress test. Years 2 and 5 as training origins occur in FIX simulations only. The last table compares forecasts of reported means with the corresponding simulated sample means.
+
+```{r plot2, fig.width=10, fig.height=4.6, dpi=145}
+horizon16 <- function() {
+  old <- par(mfrow=c(1,2),mar=c(4.3,4.3,2.3,1),las=1,mgp=c(2.7,.65,0),bty="l")
+  on.exit(par(old))
+  a <- subset(windows,target=="population" & origin==3 & method%in%c("equal","ordinary","regularized","no_M4"))
+  pal <- c("#007166","#b04f23","#3b5894","#695773")
+  for (tier0 in names(cols)) {
+    plot(0,type="n",xlim=c(5,10),ylim=c(0,max(a$rmse)*1.18),xaxt="n",xlab="Forecast year",
+         ylab="Mean RMSE (IU/dL)",main=if (tier0=="fast")"Rapid" else "Bayesian")
+    axis(1,at=sort(unique(a$year)))
+    abline(h=axTicks(2),col="#edf1f2")
+    for (j in 1:4) {
+      d <- subset(a,tier==tier0 & method==c("regularized","ordinary","equal","no_M4")[j])
+      d <- d[order(d$year),]
+      lines(d$year,d$rmse,col=pal[j],lwd=2,type="b",pch=14+j)
+    }
+    legend("topleft",legend=c("Regularized","Ordinary","Equal","Exclude M4"),col=pal,
+           bty="n",pch=15:18,cex=.84,lwd=2)
+  }
+}
+horizon16()
+```
+
+```{r windows}
+tab16(subset(windows,target=="population" & method=="regularized"))
+tab16(subset(main,target=="reported" & method%in%c("equal","ordinary","regularized","base","no_M4")))
+```
+## Mechanisms and sensitivity
+
+Shares are percentages of the log-scale variance. The between-candidate share is included in the curve share. Probability errors at 5 IU/dL are in percentage points. Borrowing changes squared error relative to the independent ensemble. Negative changes favor borrowing. The last table gives paired differences from regularized forecasts and Monte Carlo standard errors conditional on the fixed scenario grid and common kernel bank.
+```{r mechanisms}
+tab16(contribution)
+tab16(prob)
+tab16(donors)
+tab16(subset(paired,method%in%c("base","no_curve","no_shape","no_cal","equal","ordinary","no_M4"),select=-c(delta_mse,delta_mse_se)))
+```
+## Reproducibility
+
+Every Bayesian scenario and the rapid scenarios with annual correlation 0.6 contribute 32 numerical probes. Masking future outcomes must leave predictions and rolling scores unchanged. Grid checks increase the nonlinear quadrature order by two at fixed weights. Mean and width shifts are absolute differences in IU/dL. These checks assess numerical sensitivity within this model, without establishing equivalence to continuous Stan fits.
+```{r checks}
+tab16(summary16)
+tab16(precision)
+```
+## Reload from the project root
+```{r reload,eval=FALSE,echo=TRUE}
+id <- "v1"
+a <- readRDS(file.path("data","interim","16_simulation_prediction",id,"prediction_simulation.rds"))
+a$tables$run_summary
+a$tables$main
+a$tables$contribution
+a$tables$probability
+```

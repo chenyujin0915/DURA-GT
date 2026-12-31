@@ -1,0 +1,840 @@
+---
+title: "DURA-GT | Calibrating threshold probability intervals"
+subtitle: "Stage 14A | Independent simulation assessment"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  calibration: 3000
+  bootstrap: 999
+  workers: 4
+  reuse: true
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+The target is the population probability of activity at or above 5 IU/dL.
+The data contain the arithmetic mean, sample SD, Q1, median and Q3 of the same
+independent participants. Every method sees the same unrounded summaries.
+The endpoint is pointwise. A separate test stream evaluates each calibrated rule.
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+input <- knitr::current_input(dir=TRUE)
+if (!length(input) || !nzchar(input)) {
+  active <- tryCatch(rstudioapi::getSourceEditorContext()$path,error=function(e) NULL)
+  candidates <- c(active,file.path(c(".","Rmd","../Rmd"),"14A_interval_calibration.Rmd"))
+  input <- candidates[file.exists(candidates) & grepl("^14A_interval.*[.]Rmd$",basename(candidates))][1]
+  if (is.na(input) && interactive()) input <- file.choose()
+  params <- rmarkdown::yaml_front_matter(input)$params
+}
+input <- normalizePath(input,mustWork=TRUE)
+root <- dirname(input)
+while (!dir.exists(file.path(root,"data","interim","13_simulation_design"))) {
+  if (root==dirname(root)) stop("Save the notebook in the project Rmd folder.")
+  root <- dirname(root)
+}
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+stopifnot(id=="v1")
+sha <- function(f) digest::digest(file=f,algo="sha256")
+stage <- function(k) path("data","interim",k,id)
+out <- stage("14A_interval_calibration")
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+tab <- function(x)knitr::kable(x,format="html",digits=5,row.names=FALSE)
+verified <- function(key,name) {
+  d <- stage(key)
+  sums <- readLines(file.path(d,"SHA256SUMS"))
+  f <- file.path(d,name)
+  stopifnot(identical(sha(f),substr(sums[trimws(substring(sums,65))==name],1,64)))
+  f
+}
+prior <- "14_simulation_reconstruction"
+design_file <- verified("13_simulation_design","simulation_design.rds")
+base_file <- verified(prior,"reconstruction_simulation.rds")
+meta <- read.csv(verified(prior,"manifest.csv"))
+plan <- readRDS(design_file)
+base14 <- readRDS(base_file)
+helpers <- path("R",paste0(c("09_aggregate_likelihood","13_simulation","14_reconstruction"),"_",id,".R"))
+files <- c(design_file,helpers)
+stopifnot(all(vapply(files,sha,"")==meta$sha256[match(basename(files),basename(meta$file))]))
+for (f in helpers[1:2]) source(f,local=TRUE)
+prev <- new.env(parent=environment())
+sys.source(helpers[3],envir=prev)
+sc <- base14$tables$scenarios
+cfg <- base14$settings
+g <- plan$config
+fields <- c("mean","sd","q1","median","q3")
+cuts <- g$cuts
+t0 <- cfg$primary
+alpha <- 1-cfg$level
+sizes <- sort(unique(sc$n))
+laws <- c("Lognormal","Gamma")
+grid <- base14$shape_grid
+keys <- expand.grid(n=sizes,law=laws,stringsAsFactors=FALSE)
+stopifnot(all(sc$id==subset(plan$scenarios,stage==14)$id),all(sc$stage==14),
+          all(sc$target>=2000),all(sc$report=="raw"),all(sc$assays==1),
+          params$calibration>=2000,params$bootstrap>=499,params$workers>=1,
+          all(sc$start_mean*.6>=g$low_cap),t0==5,abs(alpha-.05)<1e-12,
+          all(sc$low==0 | sc$law=="Mixture"),!anyDuplicated(sc$stream))
+RNGkind("Mersenne-Twister","Inversion","Rejection")
+cache <- file.path(out,"cache")
+dir.create(cache,showWarnings=FALSE)
+parallel14 <- function(keys,fun) {
+  cores <- if (.Platform$OS.type=="windows") 1L else as.integer(params$workers)
+  ans <- parallel::mclapply(keys,fun,mc.cores=cores,mc.preschedule=TRUE,mc.set.seed=FALSE)
+  bad <- which(vapply(ans,function(z)is.null(z)||inherits(z,"try-error"),TRUE))
+  if (length(bad)) stop("Task ",keys[bad[1]],": ",ans[[bad[1]]])
+  ans
+}
+stamp <- list(sha(base_file),sha(design_file),unname(vapply(helpers,sha,"")),R.version.string,R.version$platform)
+cache14 <- function(label,key,run) {
+  tag <- digest::digest(list(stamp,key,body(run)),algo="sha256")
+  f <- file.path(cache,paste0(label,"_",tag,".rds"))
+  if (params$reuse && file.exists(f)) {
+    obj <- readRDS(f)
+    stopifnot(identical(obj$tag,tag),identical(digest::digest(obj$value),obj$check))
+    return(obj$value)
+  }
+  value <- run()
+  tmp <- tempfile(tmpdir=cache)
+  saveRDS(list(tag=tag,value=value,check=digest::digest(value)),tmp,compress=FALSE)
+  if (!file.rename(tmp,f)) stop("Cache write failed.")
+  value
+}
+stamp14 <- function(...) lapply(list(...),function(fn)list(formals(fn),body(fn)))
+# Skip all Stage 13 allocations, including both generator qualification streams.
+all13 <- matrix(plan$streams,nrow=7)
+x <- all13[,ncol(all13)]
+for (i in 1:2) {
+  x <- parallel::nextRNGStream(x)
+  all13 <- cbind(all13,x)
+}
+streams <- matrix(0L,nrow=7,ncol=2*nrow(sc)+nrow(keys))
+for (i in seq_len(ncol(streams))) {
+  x <- parallel::nextRNGStream(x)
+  streams[,i] <- x
+}
+stopifnot(!anyDuplicated(t(cbind(all13,streams))))
+# Use a private copy of the generator with new evaluation streams.
+evalPlan <- plan
+evalPlan$streams[,sc$stream,"reserve"] <- streams[,nrow(sc)+seq_len(nrow(sc))]
+```
+
+
+```{r data}
+# Vectorized single-visit equivalent of the new evaluation stream.
+draw14 <- function(s) {
+  n <- s$n
+  B <- s$target
+  first <- seed13(evalPlan,s$id,1L,"reserve")
+  innovations <- with_seed13(first,{
+    u <- first
+    vapply(seq_len(B),function(k) {
+      assign(".Random.seed",u,envir=.GlobalEnv)
+      u <<- parallel::nextRNGSubStream(u)
+      rnorm(2*n)
+    },numeric(2*n))
+  })
+  i <- seq_len(n)
+  z <- sqrt(1-s$noise^2)*innovations[i,]+s$noise*innovations[i+n,]
+  d <- law13(s,g,s$start_mean)
+  Y <- t(matrix(quant13(pnorm(c(z)),d),n))
+  mu <- rowMeans(Y)
+  Q <- matrixStats::rowQuantiles(Y,probs=c(.25,.5,.75),type=7)
+  S <- cbind(mu,sqrt(rowSums((Y-mu)^2)/(n-1)),Q)
+  colnames(S) <- fields
+  K <- vapply(cuts,function(t)rowSums(Y>=t),numeric(B))
+  colnames(K) <- paste0("ge",cuts)
+  truth <- truth13(s,g,1L,1L,1)
+  prob <- unname(unlist(truth[colnames(K)]))
+  probes <- unique(c(1L,2L,B))
+  errors <- vapply(probes,function(j) {
+    ref <- simulate13(evalPlan,s$id,j,"reserve")
+    stopifnot(all(ref$summary[colnames(K)]==K[j,]),
+              identical(c(Y[j,]),ref$ipd$value))
+    max(abs(unlist(ref$summary[fields])-S[j,]))
+  },0)
+  stopifnot(max(errors)<1e-9,all(is.finite(S)),all(S>0),all(K>=0 & K<=n))
+  list(S=S,K=K,p=prob,checks=errors)
+}
+generate <- function(i) {
+  s <- sc[i,]
+  cache14(paste0("sample_",s$id),list(s,params$calibration,streams[,c(i,nrow(sc)+i)],stamp14(draw14)),function() {
+    ev <- draw14(s)
+    d <- law13(s,g,s$start_mean)
+    B <- params$calibration
+    Y <- with_seed13(streams[,i],matrix(quant13(runif(B*s$n),d),B))
+    cal <- exp(ag_summary(Y,fields))
+    stopifnot(all(is.finite(cal)),all(cal>0))
+    list(cal=cal,test=ev$S,p=ev$p[match(t0,cuts)],checks=ev$checks)
+  })
+}
+samples <- parallel14(seq_len(nrow(sc)),generate)
+```
+
+
+```{r bank}
+banks <- parallel14(seq_len(nrow(keys)),function(i) {
+  k <- keys[i,]
+  cache14(paste0("bank_",i),list(k,fields,grid,cfg$bank_size,cfg$seed),function()
+    ag_grid(k$n,fields,grid,cfg$bank_size,cfg$seed+1000L+i,k$law))
+})
+bank_id <- function(n,law) which(keys$n==n & keys$law==law)
+```
+
+
+```{r model}
+profileA <- function(Y,bank) {
+  J <- length(bank)
+  shape <- vapply(bank,function(b)b$shape,0)
+  mid <- lk <- matrix(0,nrow(Y),J)
+  prec <- numeric(J)
+  for (j in seq_len(J)) {
+    b <- bank[[j]]
+    w <- solve(b$cov,rep(1,ncol(Y)))
+    prec[j] <- sum(w)
+    mid[,j] <- drop(sweep(Y,2,b$center,"-")%*%w)/prec[j]
+    lk[,j] <- ag_logpdf(Y-mid[,j],b$center,b$cov)
+  }
+  best <- max.col(lk,ties.method="first")
+  ix <- cbind(seq_len(nrow(Y)),best)
+  list(mid=mid,prec=prec,loss=2*(lk[ix]-lk),logmean=mid[ix],index=best,
+       grid=shape,law=bank[[1]]$family)
+}
+# Minimum LR cutoff for the outer envelope to contain p.
+lr_loss <- function(f,p,t0) {
+  stopifnot(length(p)==1,p>0,p<1)
+  z <- f$grid
+  at <- if (f$law=="Lognormal") log(t0)+z*qnorm(p)+z^2/2 else
+    log(t0)-log(qgamma(p,1/z^2,scale=z^2,lower.tail=FALSE))
+  a <- sweep(f$mid,2,at,"-")
+  side <- function(d) matrixStats::rowMins(f$loss+sweep(pmax(d,0)^2,2,f$prec,"*"))
+  pmax(side(a),side(-a))
+}
+envelopeA <- function(f,critical,t0) {
+  active <- which(f$loss<=critical,arr.ind=TRUE)
+  j <- active[,2]
+  h <- sqrt((critical-f$loss[active])/f$prec[j])
+  u <- f$mid[active]
+  a <- matrix(Inf,nrow(f$mid),ncol(f$mid))
+  a[active] <- prob14(u-h,f$grid[j],f$law,t0)
+  lo <- matrixStats::rowMins(a)
+  a[active] <- -prob14(u+h,f$grid[j],f$law,t0)
+  cbind(lo=lo,hi=-matrixStats::rowMins(a))
+}
+criticalA <- function(z,alpha) {
+  k <- ceiling((length(z)+1)*(1-alpha))
+  stopifnot(k<=length(z),all(is.finite(z)))
+  sort(z,partial=k)[k]
+}
+prob14 <- prev$prob14
+```
+
+
+```{r cal}
+# Estimate a mixture probability with the Stage 14 procedure.
+# The raw moment fit has a small failure region. Use a declared full-range fallback.
+mixA <- function(S,t0) {
+  est <- prev$mixture14(S)[,match(t0,prev$cuts)]
+  stopifnot(all(is.na(est) | (est>=0 & est<=1)))
+  asin(sqrt(est))
+}
+mix_interval <- function(u,r) {
+  stopifnot(length(r)==1L,is.finite(r),r>=0)
+  lo <- sin(pmax(0,u-r))^2
+  # Stage 02 may leave a record index named pi in the current session.
+  hi <- sin(pmin(base::pi/2,u+r))^2
+  lo[is.na(u)] <- 0
+  hi[is.na(u)] <- 1
+  cbind(lo,hi)
+}
+calibrate <- function(i) {
+  a <- samples[[i]]
+  s <- sc[i,]
+  key <- list(s,digest::digest(a$cal),a$p,t0,stamp14(mixA,profileA,lr_loss))
+  cache14(paste0("calibration_",s$id),key,function() {
+    score <- NULL
+    if (s$law%in%laws) {
+      fit <- profileA(log(a$cal),banks[[bank_id(s$n,s$law)]])
+      score <- lr_loss(fit,a$p,t0)
+      ref <- envelopeA(fit,qchisq(1-alpha,1),t0)
+      stopifnot(all((score<=qchisq(1-alpha,1))==(ref[,1]<=a$p & ref[,2]>=a$p)))
+    }
+    u <- mixA(a$cal,t0)
+    loss <- abs(u-asin(sqrt(a$p)))
+    loss[is.na(u)] <- 0
+    list(lr=score,mix=loss,fallback=sum(is.na(u)))
+  })
+}
+training <- parallel14(seq_len(nrow(sc)),calibrate)
+# Freeze balanced and maximum scenario cutoffs using the calibration split alone.
+critical_table <- bind13(lapply(sizes,function(n) {
+  methods <- c(laws,"Mixed","All")
+  bind13(lapply(methods,function(m) {
+    lr <- m%in%laws
+    use <- which(sc$n==n & (m=="All" | if (lr) sc$law==m else sc$law=="Mixture"))
+    z <- lapply(training[use],"[[",if (lr) "lr" else "mix")
+    q <- vapply(z,criticalA,0,alpha=alpha)
+    data.frame(n,domain=m,settings=length(use),draws=sum(lengths(z)),
+      pooled=criticalA(unlist(z),alpha),maximum=max(q),minimum=min(q))
+  }))
+}))
+stopifnot(all(critical_table$maximum>=critical_table$pooled))
+```
+
+
+```{r boot}
+# A scale family permits exact reuse of unit-mean refits at each fitted shape.
+boot_bank <- function(i) {
+  k <- keys[i,]
+  seed <- streams[,2*nrow(sc)+i]
+  B <- params$bootstrap
+  cache14(paste0("bootstrap_",i),list(k,seed,B,grid,stamp14(profileA)),function()
+    with_seed13(seed,lapply(grid,function(z) {
+      x <- if (k$law=="Lognormal") rlnorm(B*k$n,-z^2/2,z) else
+        rgamma(B*k$n,shape=1/z^2,scale=z^2)
+      y <- ag_summary(matrix(x,B),fields)
+      fit <- profileA(y,banks[[i]])
+      if (z==grid[1]) {
+        test <- profileA(y[1:5,]+log(t0),banks[[i]])
+        stopifnot(max(abs(test$logmean-fit$logmean[1:5]-log(t0)))<1e-9,
+                  all(test$index==fit$index[1:5]))
+      }
+      cbind(m=fit$logmean,z=grid[fit$index])
+    })))
+}
+boot <- parallel14(seq_len(nrow(keys)),boot_bank)
+bootstrapA <- function(f,draws,t0,alpha) {
+  B <- nrow(draws[[1]])
+  ranks <- ceiling(B*c(alpha/2,1-alpha/2))
+  ans <- matrix(NA_real_,length(f$index),2,dimnames=list(NULL,c("lo","hi")))
+  for (j in unique(f$index)) {
+    r <- which(f$index==j)
+    d <- draws[[j]]
+    m <- outer(d[,"m"],f$logmean[r],"+")
+    p <- matrix(prob14(c(m),d[,"z"],f$law,t0),B)
+    ans[r,1] <- matrixStats::colOrderStats(p,which=ranks[1])
+    ans[r,2] <- matrixStats::colOrderStats(p,which=ranks[2])
+  }
+  ans
+}
+```
+
+
+```{r bootstrap_eval}
+boot_test <- function(i) {
+  s <- sc[i,]
+  a <- samples[[i]]
+  key <- list(s,digest::digest(a$test),alpha,t0,params$bootstrap,streams[,2*nrow(sc)+seq_len(nrow(keys))],
+              stamp14(profileA,bootstrapA,boot_bank))
+  cache14(paste0("percentile_",s$id),key,function() {
+    setNames(lapply(laws,function(law) {
+      j <- bank_id(s$n,law)
+      f <- profileA(log(a$test),banks[[j]])
+      z <- bootstrapA(f,boot[[j]],t0,alpha)
+      ref <- boot[[j]][[f$index[1]]]
+      q <- prob14(ref[,1]+f$logmean[1],ref[,2],law,t0)
+      stopifnot(max(abs(z[1,]-quantile(q,c(alpha/2,1-alpha/2),type=1)))<1e-12)
+      z
+    }),laws)
+  })
+}
+percentile <- parallel14(seq_len(nrow(sc)),boot_test)
+```
+
+
+```{r interval}
+# Accept exactly the five raw summaries. Neither counts nor scenario identifiers enter.
+interval14A <- function(S,n,engine,boot_input=NULL) {
+  S <- as.matrix(S)
+  stopifnot(identical(colnames(S),engine$fields),all(is.finite(S)),all(S>0),
+            length(n)==1,n%in%engine$keys$n,all(S[,3]<=S[,4] & S[,4]<=S[,5]))
+  t0 <- engine$threshold
+  alpha <- engine$alpha
+  ct <- engine$critical
+  ct <- ct[ct$n==n,]
+  out <- list()
+  for (law in unique(engine$keys$law)) {
+    j <- which(engine$keys$n==n & engine$keys$law==law)
+    f <- profileA(log(S),engine$banks[[j]])
+    row <- ct[ct$domain==law,]
+    values <- c(LR=qchisq(1-alpha,1),Small=qf(1-alpha,1,n-2),
+                Empirical=row$pooled,MaxLR=row$maximum)
+    for (m in names(values)) out[[paste(law,m,sep="_")]] <- envelopeA(f,values[[m]],t0)
+    out[[paste0(law,"_Bootstrap")]] <- if (is.null(boot_input))
+      bootstrapA(f,engine$boot[[j]],t0,alpha) else boot_input[[law]]
+  }
+  for (m in c("LR","Empirical")) {
+    a <- out[[paste0("Lognormal_",m)]]
+    b <- out[[paste0("Gamma_",m)]]
+    out[[paste0("Hull_",m)]] <- cbind(lo=pmin(a[,1],b[,1]),hi=pmax(a[,2],b[,2]))
+  }
+  u <- mixA(S,t0)
+  r <- ct[ct$domain=="Mixed",]
+  global <- ct[ct$domain=="All",]
+  out$Mix_Pooled <- mix_interval(u,r$pooled)
+  out$Mix_Max <- mix_interval(u,r$maximum)
+  out$All_Pooled <- mix_interval(u,global$pooled)
+  out$All_Max <- mix_interval(u,global$maximum)
+  # Conservative baseline. Intersect moment and rank screens before binomial inversion.
+  k <- prev$screen14(S,n,t0,0)
+  low <- c(0,qbeta(alpha/2,1:n,n:1))
+  high <- c(qbeta(1-alpha/2,1:n,n:1),1)
+  out$Count_Screen <- cbind(lo=low[1+k[,"lower"]],hi=high[1+k[,"upper"]])
+  attr(out,"fallback") <- is.na(u)
+  out
+}
+engine <- list(fields=fields,keys=keys,critical=critical_table,alpha=alpha,threshold=t0,
+               banks=banks,boot=boot)
+```
+
+
+```{r score}
+scoreA <- function(z,p,alpha) {
+  l <- z[,1]
+  u <- z[,2]
+  stopifnot(all(is.finite(z)),all(l>=0 & l<=u & u<=1))
+  w <- 100*(u-l)
+  score <- w+200/alpha*(pmax(l-p,0)+pmax(p-u,0))
+  cbind(coverage=100*(p>=l & p<=u),width=w,score=score,
+        below=100*(p<l),above=100*(p>u))
+}
+seA <- function(x) matrixStats::colSds(x)/sqrt(nrow(x))
+evaluateA <- function(i,scenarios=sc,inputs=samples,bb=percentile) {
+  s <- scenarios[i,]
+  a <- inputs[[i]]
+  b <- bb[[i]]
+  input_key <- if (is.null(b)) list(hash=digest::digest(engine$boot),code=stamp14(bootstrapA)) else b
+  key <- list(s,digest::digest(list(engine$critical,input_key,a$test)),a$p,alpha,t0,
+              stamp14(interval14A,mixA,mix_interval,profileA,envelopeA,scoreA,seA))
+  cache14(paste0("metrics_",s$id),key,function() {
+    z <- interval14A(a$test,s$n,engine,b)
+    ix <- seq_len(6)
+    check <- interval14A(a$test[ix,,drop=FALSE],s$n,engine)
+    stopifnot(identical(names(z),names(check)))
+    for (m in names(z)) {
+      if (!identical(dim(z[[m]]),c(nrow(a$test),2L)) ||
+          !identical(dim(check[[m]]),c(length(ix),2L))) {
+        stop(s$id," / ",m,": unexpected full and replay dimensions: ",
+             paste(dim(z[[m]]),collapse=" x ")," and ",paste(dim(check[[m]]),collapse=" x "))
+      }
+      delta <- max(abs(check[[m]]-z[[m]][ix,,drop=FALSE]))
+      if (!is.finite(delta) || delta>=1e-10) stop(s$id," / ",m,": replay error ",delta)
+    }
+    err <- vapply(laws,function(law) {
+      ref <- prev$fit14(a$test[ix,],banks[[bank_id(s$n,law)]])
+      max(abs(ref[,c("lo","hi")]-z[[paste0(law,"_LR")]][ix,]))
+    },0)
+    stopifnot(max(err)<1e-10)
+    scs <- lapply(z,scoreA,p=a$p,alpha=alpha)
+    rows <- bind13(lapply(names(scs),function(m) {
+      x <- scs[[m]]
+      domain <- sub("_.*","",m)
+      reference <- if (domain%in%laws) paste0(domain,"_LR") else "Hull_Empirical"
+      diff <- x-scs[[reference]]
+      data.frame(id=s$id,method=m,reference,n=s$n,truth=s$truth,cv=s$cv,mu=s$start_mean,
+        p=a$p,reps=nrow(x),coverage=mean(x[,1]),width=mean(x[,2]),score=mean(x[,3]),
+        below=mean(x[,4]),above=mean(x[,5]),coverage_se=seA(x)[1],width_se=seA(x)[2],
+        score_se=seA(x)[3],gain=mean(diff[,1]),width_change=mean(diff[,2]),
+        score_change=mean(diff[,3]),gain_se=seA(diff)[1],width_change_se=seA(diff)[2],
+        score_change_se=seA(diff)[3],row.names=NULL)
+    }))
+    list(rows=rows,error=max(err),fallback=sum(attr(z,"fallback")))
+  })
+}
+evaluation <- parallel14(seq_len(nrow(sc)),evaluateA)
+perf <- bind13(lapply(evaluation,"[[","rows"))
+```
+
+
+```{r summary}
+audit <- data.frame(id=sc$id,n=sc$n,truth=sc$truth,calibration=params$calibration,
+                    evaluation=sc$target,probes=vapply(samples,function(a)length(a$checks),0),
+                    generator_error=vapply(samples,function(a)max(a$checks),0),
+                    lr_error=vapply(evaluation,"[[",0,"error"),
+                    cal_fallback=vapply(training,"[[",0,"fallback"),
+                    test_fallback=vapply(evaluation,"[[",0,"fallback"))
+matched <- subset(perf,startsWith(method,truth))
+unknown <- subset(perf,!sub("_.*","",method)%in%laws)
+mean_se <- function(x) sqrt(sum(x^2))/length(x)
+summarizeA <- function(d,by="method") {
+  groups <- split(d,interaction(d[by],drop=TRUE,lex.order=TRUE))
+  z <- bind13(lapply(groups,function(w) {
+    data.frame(w[1,by,drop=FALSE],settings=nrow(w),replicates=sum(w$reps),
+      coverage=mean(w$coverage),mcse=mean_se(w$coverage_se),
+      minimum=min(w$coverage),maximum=max(w$coverage),under90=sum(w$coverage<90),
+      width=mean(w$width),width_mcse=mean_se(w$width_se),score=mean(w$score),
+      score_mcse=mean_se(w$score_se),below=mean(w$below),above=mean(w$above),
+      reference=w$reference[1],gain=mean(w$gain),gain_se=mean_se(w$gain_se),
+      width_change=mean(w$width_change),width_change_se=mean_se(w$width_change_se),
+      score_change=mean(w$score_change),score_change_se=mean_se(w$score_change_se),row.names=NULL)
+  }))
+  rownames(z) <- NULL
+  z
+}
+single <- summarizeA(matched)
+mixture <- summarizeA(subset(unknown,grepl("^Mix",truth)))
+overall <- summarizeA(unknown)
+strata <- summarizeA(perf,c("truth","method"))
+by_n <- summarizeA(matched,c("method","n"))
+by_mix_n <- summarizeA(subset(unknown,grepl("^Mix",truth)),c("method","n"))
+by_cv <- summarizeA(unknown,c("method","cv"))
+worst <- bind13(lapply(split(rbind(matched,unknown),rbind(matched,unknown)$method),
+                       function(z)z[which.min(z$coverage),]))
+replay <- merge(subset(base14$tables$performance,cut==t0 & rounding=="raw" &
+                  startsWith(method,truth) & endsWith(method,"_Joint"),
+                  select=c(id,truth,cover,width,interval_score)),
+                subset(matched,endsWith(method,"_LR"),select=c(id,truth,coverage,width,score)),
+                by=c("id","truth"))
+replay <- aggregate(cbind(stage14=100*cover,stage14A=coverage,
+                    width14=width.x,width14A=width.y,score14=interval_score,score14A=score)~truth,replay,mean)
+stopifnot(!anyDuplicated(perf[c("id","method")]),nrow(perf)==nrow(sc)*length(unique(perf$method)),
+          all(perf$score>=perf$width-1e-10),all(abs(perf$coverage+perf$below+perf$above-100)<1e-8))
+run_summary <- data.frame(item=c("Scenarios","Calibration samples","Independent evaluation samples",
+  "Evaluation patients","New streams","Stage 13 patient-level replays","Stage 14 LR interval replays",
+  "Bootstrap refits","Intervals per sample","Scored intervals","Calibration mixture fallbacks",
+  "Evaluation mixture fallbacks","Real follow-up outcomes used"),
+  value=c(nrow(sc),sum(audit$calibration),sum(sc$target),sum(sc$n*sc$target),ncol(streams),
+  sum(audit$probes),nrow(sc)*length(laws)*6L,nrow(keys)*length(grid)*params$bootstrap,
+  length(unique(perf$method)),sum(perf$reps),sum(audit$cal_fallback),sum(audit$test_fallback),0))
+present <- function(d,cols=c("method","coverage","mcse","minimum","under90","width","score"))
+  knitr::kable(d[cols],format="html",digits=2,row.names=FALSE)
+```
+
+
+```{r stress}
+# Additional off-design checks. Hold the original calibration and bootstrap banks fixed.
+extra <- expand.grid(n=sizes,cv=c(.55,1.05),truth=c(laws,"Mix15","Mix20"),stringsAsFactors=FALSE)
+extra$id <- sprintf("AUX_%03d",seq_len(nrow(extra)))
+extra$law <- ifelse(extra$truth%in%laws,extra$truth,"Mixture")
+extra$low <- ifelse(extra$truth=="Mix15",.15,ifelse(extra$truth=="Mix20",.20,0))
+extra$start_mean <- 15
+extra$target <- min(sc$target)
+aux_streams <- matrix(0L,7,nrow(extra))
+x <- streams[,ncol(streams)]
+for (j in seq_len(nrow(extra))) {
+  x <- parallel::nextRNGStream(x)
+  aux_streams[,j] <- x
+}
+stopifnot(!anyDuplicated(t(cbind(all13,streams,aux_streams))),
+          !any(extra$cv%in%sc$cv),!any(extra$start_mean%in%sc$start_mean))
+auxiliary <- parallel14(seq_len(nrow(extra)),function(i) {
+  s <- extra[i,]
+  d <- law13(s,g,s$start_mean)
+  y <- with_seed13(aux_streams[,i],matrix(quant13(runif(s$n*s$target),d),s$target))
+  list(test=exp(ag_summary(y,fields)),p=1-cdf13(t0,d))
+})
+aux_eval <- parallel14(seq_len(nrow(extra)),function(i)
+  evaluateA(i,extra,auxiliary,vector("list",nrow(extra))))
+aux_perf <- bind13(lapply(aux_eval,"[[","rows"))
+aux_single <- summarizeA(subset(aux_perf,startsWith(method,truth)))
+aux_mix <- summarizeA(subset(aux_perf,grepl("^Mix",truth) & !sub("_.*","",method)%in%laws))
+aux_all <- summarizeA(subset(aux_perf,!sub("_.*","",method)%in%laws))
+aux_run <- data.frame(settings=nrow(extra),evaluation=sum(extra$target),
+  intervals=sum(aux_perf$reps),fallback=sum(vapply(aux_eval,"[[",0,"fallback")),
+  baseline_error=max(vapply(aux_eval,"[[",0,"error")))
+stopifnot(nrow(aux_perf)==nrow(extra)*length(unique(perf$method)))
+```
+
+
+## Results at a glance
+
+The empirical likelihood-ratio cutoff brings mean coverage close to 95% for
+both correctly specified families and reduces the mean interval score.
+For mixtures, pooling across settings hides failures in individual settings.
+Using the largest setting-specific cutoff exchanges precision for protection
+across the tested designs.
+
+```{r scope}
+knitr::kable(run_summary,format="html",row.names=FALSE)
+```
+
+The 96 original settings each contribute 3,000 calibration samples and 2,000 new
+evaluation samples under the default settings. The additional experiment below
+uses separate draws and excludes those 96 settings. The original Stage 14
+production results serve as a reference only.
+
+## 1. How much does calibration change coverage?
+
+Each line spans the minimum and maximum coverage across 24 matched settings.
+The dot shows the equally weighted mean. The vertical line marks 95%.
+
+
+```{r fig1, fig.width=10, fig.height=4.25, dpi=140}
+nm <- c("LR","Small","Bootstrap","Empirical","MaxLR")
+labelsA <- c("Original LR","Small sample","Bootstrap","Pooled cutoff","Max cutoff")
+colorsA <- c("#35536D","#A4652F","#A84631","#0B7569","#6652A0")
+par(mfrow=c(1,2),mar=c(4,6.5,2.4,1),mgp=c(2.3,.45,0),tcl=-.15,col.axis="#304355")
+for (law in laws) {
+  a <- single[match(paste(law,nm,sep="_"),single$method),]
+  y <- rev(seq_along(nm))
+  plot(0,type="n",xlim=c(floor(min(single$minimum))-1,100),ylim=c(.5,5.6),
+       axes=FALSE,xlab="Coverage (%)",ylab="",main=law)
+  axis(1,at=seq(75,100,5))
+  axis(2,at=y,labels=labelsA,las=1,tick=FALSE,cex.axis=.85)
+  abline(v=95,lty=2,col="#58798C")
+  abline(h=y,col="#E1E8E9")
+  segments(a$minimum,y,a$maximum,y,col=colorsA,lwd=2)
+  points(a$coverage,y,col=colorsA,pch=16,cex=1.2)
+  text(a$coverage,y+.28,sprintf("%.2f",a$coverage),cex=.82,col=colorsA)
+}
+```
+
+
+```{r main}
+present(single)
+```
+
+Coverage, its Monte Carlo standard error (mcse) and gains use percentage points
+on a 0 to 100 scale. Width uses percentage points. Under90 counts settings
+with observed coverage below 90%. The interval score is width plus 40 times
+the distance outside the interval. Lower scores favor narrower, better calibrated
+intervals. For any one setting, 2,000 samples yield an MCSE of about 0.49
+percentage points at 95% coverage.
+
+### Paired contrasts with the original LR interval
+
+```{r change}
+present(subset(single,!endsWith(method,"_LR")),c("method","gain","gain_se","width_change",
+        "width_change_se","score_change","score_change_se"))
+```
+
+Pairs share evaluation samples. All Monte Carlo standard errors condition on
+the simulation banks and calibration samples. They omit uncertainty from
+rebuilding those banks. This table compares methods within the new evaluation
+stream. The following table compares independent runs of the original method.
+
+```{r repeat}
+knitr::kable(replay,format="html",digits=3,row.names=FALSE)
+```
+
+### Which correction matters most in small trials?
+
+```{r small}
+present(subset(by_n,grepl("_(LR|Small|Empirical|Bootstrap)$",method)),
+        c("method","n","coverage","minimum","width","score"))
+```
+
+## 2. How much protection does a mixture interval provide?
+
+The following 48 settings include a uniform low component with a 10% or
+25% weight and a lognormal active component. Each dot represents a setting.
+Diamonds show means. Vertical offsets separate overlapping results.
+
+
+```{r fig2, fig.width=9.3, fig.height=4.3, dpi=145}
+d <- subset(unknown,grepl("^Mix",truth))
+namesB <- c("Hull_Empirical","Mix_Pooled","Mix_Max","All_Max","Count_Screen")
+lbl <- c("Two families","Mixed pooled","Mixed max","All max","Count screen")
+par(mar=c(4,8.7,1.1,1),mgp=c(2.4,.5,0),tcl=-.2,col.axis="#304355")
+plot(0,type="n",xlim=c(0,100),ylim=c(.5,5.5),axes=FALSE,xlab="Coverage in each mixture setting (%)",ylab="")
+axis(1,at=seq(0,100,10))
+axis(2,at=5:1,labels=lbl,tick=FALSE,las=1)
+abline(v=95,lty=2,col="#455F6A")
+abline(h=5:1,col="#E0E9EB")
+for (i in seq_along(namesB)) {
+  v <- d$coverage[d$method==namesB[i]]
+  y <- 6-i
+  points(v,y+seq(-.25,.25,length.out=length(v)),pch=16,cex=.78,
+         col=adjustcolor(colorsA[i],alpha.f=.65))
+  points(mean(v),y,pch=23,bg="white",cex=1.4,lwd=1.3)
+}
+```
+
+
+```{r mixed}
+present(mixture)
+present(subset(strata,grepl("^Mix",truth) & method%in%namesB),
+        c("truth","method","coverage","minimum","under90","width","score"))
+```
+
+The pooled mixture radius targets a balanced average. The maximum radius
+protects against the largest estimated 95th percentile within each sample
+size. The pooled result does not establish uniform coverage. A scenario with
+n = 132, mean 30, CV 0.75 and 10% low weight illustrates the difference.
+
+```{r example}
+present(subset(perf,n==132 & mu==30 & cv==.75 & truth=="Mix10" & method%in%namesB),
+        c("method","coverage","width","score","below","above"))
+```
+
+Below and above refer to the true probability falling below the lower or
+above the upper endpoint. An estimator biased upward often fails on the lower side.
+
+### Performance over all four generating distributions
+
+```{r global}
+present(overall)
+```
+
+All four mixture interval rules operate on the same fitted mixture probability.
+Their labels specify the calibration domain. A label never selects an estimator
+from the generating truth at prediction time. When the family is uncertain,
+the all-settings maximum rule provides a conservative sensitivity analysis.
+The count-screen interval supplies a separate reference under independent
+sampling. Neither the original grid nor the extra checks cover arbitrary
+forms of misspecification.
+
+## 3. Exploratory transfer to new settings
+
+After examining the primary results, we kept all calibration constants and
+bootstrap banks fixed and added 32 settings. These cross the same sample sizes
+with a mean of 15 IU/dL, active-component CVs of 0.55 or 1.05 and four generating
+distributions. The mixture weights here are 15% or 20%. These additional
+settings probe interpolation within the broader design space.
+
+```{r extra}
+knitr::kable(aux_run,format="html",digits=6,row.names=FALSE)
+present(aux_single)
+present(aux_mix)
+```
+
+The first table of methods uses the matching single family. The second
+uses the 16 additional mixture settings. These are simulated checks.
+Clinical validation and reporting precision require their own assessments.
+
+## 4. Statistical specification
+
+### Family-specific intervals
+
+For each shape on the Stage 14 grid, the joint Gaussian synthetic likelihood
+of five log summaries gives an analytic optimum in log mean. The LR cost
+at a fixed shape is the loss relative to the global optimum plus the
+precision times the squared displacement from the optimum log mean for
+this shape. We project all accepted pairs onto the threshold probability
+and retain the outer endpoints, including any gaps.
+
+- LR uses the 95th percentile of a chi-squared variable with one degree of freedom.
+- Small substitutes the F quantile with 1 and n minus 2 degrees of freedom.
+  This is a heuristic finite-sample correction for two fitted parameters.
+- Bootstrap uses the 2.5th and 97.5th empirical percentiles of refitted
+  probabilities. Each fitted shape and sample size shares `r params$bootstrap`
+  unit-mean parametric bootstrap refits, rescaled to the fitted mean.
+  Scale equivariance preserves the shape selection step. The comparison
+  concerns this percentile procedure.
+- Empirical inverts the two sides of the LR envelope for each calibration
+  truth. The minimum required cutoff is the larger of the costs needed to
+  reach the two sides. Its pooled critical value is the order statistic at
+  the ceiling of 0.95 times the number of draws plus 0.95.
+- MaxLR uses the largest of the setting-specific critical values within
+  the same family and sample size. This protects the test design at the
+  cost of a wider interval. Empirical cutoffs are tabulated below.
+
+### Unknown distribution and mixtures
+
+- Hull takes the outer endpoints across lognormal and Gamma LR intervals.
+- The Stage 14 fitted mixture matches the mean and SD and estimates the
+  low weight from the quartiles. Calibration uses absolute differences on
+  the arcsine square-root probability scale. Clip the endpoints to zero
+  and pi over two before inverting. These are simulation-calibrated intervals
+  centered on a mixture estimate, distinct from likelihood-ratio intervals.
+- Mixed uses the 12 mixture settings per sample size. All uses 24 settings.
+  Pooled combines the draws. Max takes the largest setting-specific radius.
+  An unavailable mixture estimate returns the full probability range,
+  incurs full width and has required radius zero. All attempts enter the score.
+- Count_Screen combines nonnegative moment inequalities with type 7 rank
+  constraints and takes the outside endpoints of exact binomial intervals
+  over compatible counts. This uses the Stage 14 screening bounds before
+  refinement. It assumes independent participants with a common probability.
+
+```{r constants}
+knitr::kable(critical_table,format="html",digits=5,row.names=FALSE)
+```
+
+## 5. Execution and reuse
+
+Save the notebook in Rmd. Inputs are the verified Stage 13 and 14 v1
+databases and matching functions from Stages 09, 13 and 14. The generator
+skips all existing Stage 13 assignments and two generator checks.
+New streams cover calibration, evaluation, bootstrap and additional checks.
+A private copy of the generator maps new evaluation streams to its reserve
+argument. The stored Stage 13 reserve streams stay available.
+
+The analysis uses R, digest, matrixStats, knitr and rmarkdown. Windows runs
+sequentially. Set reuse to false to regenerate the cached computations.
+The exported helper and database support n = 10, 30, 55 and 132 at the
+specified threshold for unrounded positive summaries. No clinical target
+counts enter interval construction. A new sample size or reporting scheme
+requires separate calibration.
+
+
+```{r export}
+# The public wrapper also accepts a single row.
+predict14A <- function(S,n,engine) {
+  S <- as.matrix(S)
+  stopifnot(nrow(S)>0,is.numeric(S))
+  take <- seq_len(nrow(S))
+  if (length(take)==1L) S <- rbind(S,S)
+  z <- interval14A(S,n,engine)
+  ans <- lapply(z,function(x)x[take,,drop=FALSE])
+  attr(ans,"fallback") <- attr(z,"fallback")[take]
+  ans
+}
+helper_file <- path("R",paste0("14A_calibration_",id,".R"))
+control <- c("keepInteger","keepNA","showAttributes","hexNumeric")
+writeLines(c("predict14A <- local({","prev <- local({"),helper_file)
+dump(c("params","g","cuts","mixture14","screen14"),file=helper_file,
+     append=TRUE,control=control,envir=prev)
+cat("\nlist(cuts=cuts,mixture14=mixture14,screen14=screen14)\n})\n",file=helper_file,append=TRUE)
+fn <- c("ag_logpdf","prob14","profileA","envelopeA","bootstrapA","mixA",
+        "mix_interval","interval14A","predict14A")
+dump(fn,file=helper_file,append=TRUE,control=control,envir=environment())
+cat("\npredict14A\n})\n",file=helper_file,append=TRUE)
+reader <- new.env(parent=as.environment("package:stats"))
+sys.source(helper_file,envir=reader)
+test <- samples[[1]]$test[1:4,]
+baseline <- predict14A(test,sc$n[1],engine)
+exported <- reader$predict14A(test,sc$n[1],engine)
+one <- reader$predict14A(test[1,,drop=FALSE],sc$n[1],engine)
+stopifnot(identical(baseline,exported),all(vapply(names(one),function(m)
+  max(abs(one[[m]]-baseline[[m]][1,]))<1e-10,TRUE)))
+sources <- c(files,base_file,input,helper_file)
+manifest <- data.frame(file=substring(sources,nchar(root)+2),sha256=unname(vapply(sources,sha,"")))
+tables <- list(run_summary=run_summary,audit=audit,manifest=manifest,critical_values=critical_table,
+   scenarios=sc,performance=perf,matched=single,by_n=by_n,by_truth=strata,
+   mixed=mixture,mixed_by_n=by_mix_n,all_settings=overall,by_cv=by_cv,
+   worst=worst,baseline=replay,additional_summary=aux_run,additional_scenarios=extra,
+   additional_performance=aux_perf,additional_matched=aux_single,
+   additional_mixed=aux_mix,additional_all=aux_all)
+result <- list(snapshot=id,settings=params,tables=tables,engine=engine,example=test,
+               streams=streams,additional_streams=aux_streams,session=sessionInfo())
+csv <- file.path(out,paste0(names(tables),".csv"))
+for (j in seq_along(tables)) write.csv(tables[[j]],csv[j],row.names=FALSE,na="")
+rds <- file.path(out,"interval_calibration.rds")
+saveRDS(result,rds)
+check <- readRDS(rds)
+stopifnot(identical(check$tables,tables),identical(exported,
+  reader$predict14A(check$example,sc$n[1],check$engine)))
+info <- file.path(out,"session.txt")
+writeLines(capture.output(sessionInfo()),info)
+artifacts <- c(rds,csv,info)
+writeLines(paste(vapply(artifacts,sha,""),basename(artifacts),sep="  "),file.path(out,"SHA256SUMS"))
+```
+
+
+```{r reuse,echo=TRUE,eval=FALSE}
+id <- "v1"
+source(file.path("R",paste0("14A_calibration_",id,".R")))
+d <- file.path("data","interim","14A_interval_calibration",id)
+a <- readRDS(file.path(d,"interval_calibration.rds"))
+a$tables$run_summary
+a$tables$matched
+a$tables$mixed
+a$tables$additional_matched
+pred <- predict14A(a$example,a$tables$scenarios$n[1],a$engine)
+pred$Lognormal_Empirical
+pred$All_Max
+```

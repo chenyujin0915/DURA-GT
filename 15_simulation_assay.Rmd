@@ -1,0 +1,773 @@
+---
+title: "DURA-GT | Assay calibration and transport between products"
+subtitle: "Stage 15 | Paired simulation study"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  workers: 4
+  calibration: 20000
+  seed: 151037
+  level: 0.95
+  working_rho: 0.7
+  reuse: true
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+How much does patient overlap improve assay calibration? When does a ratio
+learned from one product improve inference for a second product? All targets
+are synthetic population quantities at a single visit. Intervals target the
+log ratio of arithmetic means, test divided by reference.
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+input <- knitr::current_input(dir=TRUE)
+if (!length(input) || !nzchar(input)) {
+  active <- tryCatch(rstudioapi::getSourceEditorContext()$path,error=function(e) NULL)
+  candidates <- c(active,file.path(c(".","Rmd","../Rmd"),"15_simulation_assay.Rmd"))
+  input <- candidates[file.exists(candidates) & grepl("^15_simulation.*[.]Rmd$",basename(candidates))][1]
+  if (is.na(input) && interactive()) input <- file.choose()
+  params <- rmarkdown::yaml_front_matter(input)$params
+}
+input <- normalizePath(input,mustWork=TRUE)
+root <- dirname(input)
+while (!dir.exists(file.path(root,"data","interim","13_simulation_design"))) {
+  if (root==dirname(root)) stop("Save the notebook in the project Rmd folder.")
+  root <- dirname(root)
+}
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+stopifnot(id=="v1")
+sha <- function(f) digest::digest(file=f,algo="sha256")
+stage <- function(k) path("data","interim",k,id)
+out <- stage("15_simulation_assay")
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+tab <- function(x)knitr::kable(x,format="html",digits=5,row.names=FALSE)
+verified <- function(key,name) {
+  d <- stage(key)
+  sums <- readLines(file.path(d,"SHA256SUMS"))
+  f <- file.path(d,name)
+  stopifnot(identical(sha(f),substr(sums[trimws(substring(sums,65))==name],1,64)))
+  f
+}
+prior <- "13_simulation_design"
+design_file <- verified(prior,"simulation_design.rds")
+manifest13 <- verified(prior,"manifest.csv")
+meta <- read.csv(manifest13)
+helper <- path("R",paste0("13_simulation_",id,".R"))
+stopifnot(sha(helper)==meta$sha256[match(basename(helper),meta$file)])
+source(helper,local=TRUE)
+plan <- readRDS(design_file)
+g <- plan$config
+sc <- subset(plan$scenarios,stage==15)
+budget <- subset(plan$tables$budget,stage==15)
+sc$shared <- round(sc$n*sc$overlap)
+sc$fraction <- sc$shared/sc$n
+stopifnot(nrow(sc)==budget$scenarios,sum(sc$target)==budget$datasets,
+          all(sc$target>=2000),all(sc$tier=="fast" & sc$cohorts==2 & sc$assays==2),
+          all(sc$schedule=="single" & sc$missing=="complete" & sc$report=="raw"),
+          all(sc$law=="Lognormal" & sc$low==0 & sc$origin==1 & sc$horizon==1),
+          all(sc$assay%in%c("null","fixed","heterogeneous")),
+          !anyDuplicated(sc$id),!anyDuplicated(sc$stream),
+          params$workers>=1,params$level==.95,abs(params$working_rho)<1)
+alpha <- 1-params$level
+cache <- file.path(out,"cache")
+dir.create(cache,showWarnings=FALSE)
+parallel15 <- function(keys,fun) {
+  cores <- if (.Platform$OS.type=="windows") 1L else as.integer(params$workers)
+  ans <- parallel::mclapply(keys,fun,mc.cores=cores,mc.preschedule=TRUE,mc.set.seed=FALSE)
+  bad <- which(vapply(ans,function(z)is.null(z)||inherits(z,"try-error"),TRUE))
+  if (length(bad)) stop("Task ",keys[bad[1]],": ",ans[[bad[1]]])
+  ans
+}
+stamp <- list(sha(design_file),sha(helper),R.version.string,R.version$platform)
+cache15 <- function(label,key,run) {
+  tag <- digest::digest(list(stamp,key,body(run)),algo="sha256")
+  f <- file.path(cache,paste0(label,"_",tag,".rds"))
+  if (params$reuse && file.exists(f)) {
+    obj <- readRDS(f)
+    stopifnot(identical(obj$tag,tag),identical(digest::digest(obj$value),obj$check))
+    return(obj$value)
+  }
+  value <- run()
+  tmp <- tempfile(tmpdir=cache)
+  saveRDS(list(tag=tag,value=value,check=digest::digest(value)),tmp,compress=FALSE)
+  if (!file.rename(tmp,f)) stop("Cache write failed.")
+  value
+}
+stamp15 <- function(...) lapply(list(...),function(fn)list(formals(fn),body(fn)))
+```
+
+
+```{r data}
+# Preserve both runif calls, even in the complete-data design.
+draw15 <- function(s) {
+  n <- s$n
+  B <- s$target
+  N <- 2*n-s$shared
+  first <- seed13(plan,s$id,1L,"production")
+  z <- with_seed13(first,{
+    seed <- first
+    vapply(seq_len(B),function(k) {
+      assign(".Random.seed",seed,envir=.GlobalEnv)
+      seed <<- parallel::nextRNGSubStream(seed)
+      a <- rnorm(3*N)
+      runif(N)
+      b <- rnorm(3*N)
+      runif(N)
+      c(a,b)
+    },numeric(6*N))
+  })
+  ids <- seq_len(N)
+  i <- seq_len(n)
+  j <- N-n+i
+  probes <- unique(c(1L,2L,B))
+  replay <- lapply(probes,function(k)simulate13(plan,s$id,k,"production"))
+  side <- function(product,offset) {
+    bio <- z[offset+ids,,drop=FALSE]
+    law <- law13(s,g,curve13(s,g,1,product))
+    generate <- function(m,rows) {
+      y <- sqrt(1-s$noise^2)*bio[rows,]+s$noise*z[offset+m*N+rows,]
+      a <- assay13(s,g,product,m,1)
+      stopifnot(a$power==1)
+      matrix(a$scale*quant13(pnorm(c(y)),law),n)
+    }
+    ref <- generate(1,i)
+    test <- generate(2,j)
+    sm <- cbind(ref=colMeans(ref),test=colMeans(test),
+                sd_ref=matrixStats::colSds(ref),sd_test=matrixStats::colSds(test))
+    key <- if (product==1) "A" else "B"
+    delta <- vapply(seq_along(probes),function(h) {
+      a <- replay[[h]]
+      u <- subset(a$ipd,product==key & eligible)
+      r <- subset(a$summary,product==key)
+      k <- probes[h]
+      stopifnot(nrow(r)==2,all(r$paired==s$shared),all(r$n==n),
+                identical(unname(u$value),c(ref[,k],test[,k])))
+      max(abs(sm[k,]-c(r$mean,r$sd)))
+    },0)
+    stopifnot(all(delta<1e-9),all(is.finite(sm)),all(sm>0))
+    paired <- NULL
+    if (s$shared>1) {
+      d <- log(test[seq_len(s$shared),,drop=FALSE])-log(ref[n-s$shared+seq_len(s$shared),,drop=FALSE])
+      paired <- cbind(est=colMeans(d),se=matrixStats::colSds(d)/sqrt(s$shared))
+    }
+    truth <- vapply(1:2,function(m)truth13(s,g,product,m,1)$mean,0)
+    list(summary=sm,paired=paired,truth=log(truth[2]/truth[1]),error=delta)
+  }
+  list(A=side(1,0),B=side(3,3*N))
+}
+sample15 <- function(k) {
+  s <- sc[k,]
+  cache15(s$id,list(s,stamp15(draw15)),function()draw15(s))
+}
+samples <- parallel15(seq_len(nrow(sc)),sample15)
+```
+
+
+```{r model}
+# Stage 06 delta variance for the log ratio of arithmetic means.
+delta15 <- function(x,n,rho) {
+  a <- x[,"sd_ref"]/x[,"ref"]
+  b <- x[,"sd_test"]/x[,"test"]
+  sqrt(((a-b)^2+2*(1-rho)*a*b)/n)
+}
+ratio15 <- function(x) log(x[,"test"])-log(x[,"ref"])
+# Summaries at ratio one. Scale cancels in the log error and both sample CVs.
+null15 <- function(n,k,cv,noise,B) {
+  sigma <- sqrt(log1p(cv^2))
+  z <- matrix(rnorm(n*B),n)
+  w <- matrix(rnorm(n*B),n)
+  if (k>0) {
+    r <- 1-noise^2
+    h <- seq_len(k)
+    w[h,] <- r*z[h,]+sqrt(1-r^2)*w[h,]
+  }
+  x <- exp(sigma*z-sigma^2/2)
+  y <- exp(sigma*w-sigma^2/2)
+  cbind(ref=colMeans(x),test=colMeans(y),
+        sd_ref=matrixStats::colSds(x),sd_test=matrixStats::colSds(y))
+}
+crit15 <- function(x,alpha) {
+  r <- ceiling((length(x)+1)*(1-alpha))
+  stopifnot(r<=length(x),all(is.finite(x)))
+  sort(abs(x),partial=r)[r]
+}
+```
+
+
+```{r cal}
+# New Mersenne-Twister draws, separate from the Stage 13 production substreams.
+cells <- unique(sc[c("n","shared","cv","noise")])
+cells <- cells[do.call(order,cells),]
+rownames(cells) <- NULL
+cells$seed <- params$seed+seq_len(nrow(cells))
+B <- params$calibration
+stopifnot(B>=2000,params$seed>0)
+simulate_bank15 <- function(i) {
+  u <- cells[i,]
+  cache15(paste0("bank",i),list(u,B,params$working_rho,stamp15(null15,ratio15,delta15)),function() {
+    set.seed(u$seed,kind="Mersenne-Twister",normal.kind="Inversion",sample.kind="Rejection")
+    draw <- function() {
+      x <- null15(u$n,u$shared,u$cv,u$noise,B)
+      cbind(est=ratio15(x),se=delta15(x,u$n,params$working_rho*u$shared/u$n))
+    }
+    a <- draw()
+    b <- draw()
+    cbind(error=a[,1],pivot=a[,1]/a[,2],
+          contrast=(a[,1]-b[,1])/sqrt(a[,2]^2+b[,2]^2))
+  })
+}
+bank <- parallel15(seq_len(nrow(cells)),simulate_bank15)
+cells$oracle <- vapply(bank,function(x)crit15(x[,1],alpha),0)
+cells$critical <- vapply(bank,function(x)crit15(x[,2],alpha),0)
+cells$contrast <- vapply(bank,function(x)crit15(x[,3],alpha),0)
+strata <- split(seq_len(nrow(cells)),interaction(cells$n,cells$shared,drop=TRUE))
+calibration <- bind13(lapply(strata,function(ix) {
+  x <- do.call(rbind,bank[ix])
+  data.frame(n=cells$n[ix[1]],shared=cells$shared[ix[1]],draws=nrow(x),
+     pooled=crit15(x[,2],alpha),guard=max(cells$critical[ix]),
+     diff_pooled=crit15(x[,3],alpha),diff_guard=max(cells$contrast[ix]))
+}))
+stopifnot(nrow(cells)==length(unique(sc$cv))*length(unique(sc$noise))*nrow(calibration))
+engine <- list(settings=calibration,rho=params$working_rho,alpha=alpha)
+# Sensitivity analysis for an externally specified assay noise loading.
+groups <- split(seq_len(nrow(cells)),interaction(cells$n,cells$shared,cells$noise,drop=TRUE))
+engine$by_noise <- bind13(lapply(groups,function(ix) {
+  x <- do.call(rbind,bank[ix])
+  data.frame(n=cells$n[ix[1]],shared=cells$shared[ix[1]],noise=cells$noise[ix[1]],
+             critical=crit15(x[,2],alpha),contrast=crit15(x[,3],alpha))
+}))
+```
+
+
+```{r fit}
+# Public aggregate interface. The donor inputs alone determine each calibration.
+assay15 <- function(x,n,shared,engine,noise=NULL) {
+  x <- as.matrix(x)
+  stopifnot(nrow(x)>0,is.numeric(x),all(x>0),all(is.finite(x)),
+            identical(colnames(x),c("ref","test","sd_ref","sd_test")),
+            length(n)==1,length(shared)==1,shared>=0,shared<=n)
+  tab <- engine$settings
+  t <- tab[tab$n==n & tab$shared==shared,,drop=FALSE]
+  if (nrow(t)!=1) stop("No calibrated cutoff for this sample size and overlap.")
+  est <- ratio15(x)
+  z <- qnorm(1-engine$alpha/2)
+  se <- delta15(x,n,engine$rho*shared/n)
+  hw <- cbind(Independent=z*delta15(x,n,0),Rho50=z*delta15(x,n,.5),
+              Rho90=z*delta15(x,n,.9),Full=z*delta15(x,n,engine$rho),
+              Overlap=z*se,Pooled=t$pooled*se,Guard=t$guard*se)
+  if (!is.null(noise)) {
+    u <- engine$by_noise
+    j <- which(u$n==n & u$shared==shared & u$noise==noise)
+    stopifnot(length(noise)==1,length(j)==1)
+    hw <- cbind(hw,NoiseKnown=u$critical[j]*se)
+  }
+  list(log_ratio=est,ratio=exp(est),se=se,half_width=hw,
+       lower=exp(est-hw),upper=exp(est+hw))
+}
+# The inverse transformation uses a target assay reading only after fitting.
+convert15 <- function(test_mean,log_ratio) test_mean*exp(-log_ratio)
+```
+
+
+```{r score}
+precision15 <- function(x) sd(x)/sqrt(length(x))
+rmse15 <- function(e) sqrt(mean(e^2))
+interval15 <- function(e,h,alpha) {
+  stopifnot(all(is.finite(e)),all(is.finite(h)),all(h>=0))
+  cbind(cover=100*(abs(e)<=h),width=2*h,score=2*h+2/alpha*pmax(0,abs(e)-h))
+}
+# Average the two products within each replicate before estimating Monte Carlo error.
+within15 <- function(fits,obs,s,oracle) {
+  z <- qnorm(1-alpha/2)
+  err <- lapply(1:2,function(j)fits[[j]]$log_ratio-obs[[j]]$truth)
+  ref <- lapply(1:2,function(j)interval15(err[[j]],fits[[j]]$half_width[,"Independent"],alpha))
+  methods <- c(colnames(fits[[1]]$half_width),"KnownCorrelation","OracleQuantile")
+  if (s$shared>1) methods <- c(methods,"PairedIPD")
+  rho <- s$fraction*expm1((1-s$noise^2)*log1p(s$cv^2))/s$cv^2
+  rows <- lapply(methods,function(m) {
+    pair <- lapply(1:2,function(j) {
+      a <- obs[[j]]
+      e <- err[[j]]
+      h <- switch(m,
+        KnownCorrelation=z*delta15(a$summary,s$n,rho),
+        OracleQuantile=rep(oracle,length(e)),
+        PairedIPD={
+          e <- a$paired[,"est"]-a$truth
+          qt(1-alpha/2,s$shared-1)*a$paired[,"se"]
+        },fits[[j]]$half_width[,m])
+      b <- interval15(e,h,alpha)
+      cbind(e,squared=e^2,b,change=b[,1]-ref[[j]][,1],score_diff=b[,3]-ref[[j]][,3])
+    })
+    v <- (pair[[1]]+pair[[2]])/2
+    rm <- sqrt(mean(v[,2]))
+    data.frame(method=m,bias=mean(v[,1]),bias_se=precision15(v[,1]),
+      rmse=rm,rmse_se=precision15(v[,2])/(2*rm),coverage=mean(v[,3]),
+      coverage_se=precision15(v[,3]),width=mean(v[,4]),width_se=precision15(v[,4]),
+      score=mean(v[,5]),score_se=precision15(v[,5]),coverage_gain=mean(v[,6]),
+      gain_se=precision15(v[,6]),score_change=mean(v[,7]),change_se=precision15(v[,7]))
+  })
+  bind13(rows)
+}
+# Both measurements of the held product stay out of the donor fit.
+transfer15 <- function(donor,held,truth,mu) {
+  frozen <- donor$log_ratio
+  delta <- frozen-truth
+  v <- log(held[,"test"]/mu)
+  uncorrected <- v
+  corrected <- log(convert15(held[,"test"],frozen)/mu)
+  oracle <- v-truth
+  stopifnot(max(abs(corrected-(oracle-delta)))<1e-10)
+  cbind(error=delta,raw=-truth,target=corrected,uncorrected=uncorrected,oracle=oracle,
+        cover=100*(abs(delta)<=donor$half_width[,"Pooled"]),
+        guard=100*(abs(delta)<=donor$half_width[,"Guard"]))
+}
+transport_row15 <- function(d,side) {
+  vals <- function(key) unlist(lapply(d,function(x)x[,key]),use.names=FALSE)
+  avg <- function(x) rowMeans(matrix(x,ncol=length(d)))
+  e <- vals("error")
+  raw <- vals("raw")
+  corrected <- vals("target")
+  original <- vals("uncorrected")
+  risk <- avg(e^2-raw^2)
+  loss <- avg(corrected^2-original^2)
+  data.frame(direction=side,bias=mean(e),bias_se=precision15(avg(e)),
+    mae=mean(abs(e)),ratio_rmse=rmse15(e),raw_rmse=rmse15(raw),
+    ratio_rmse_se=precision15(avg(e^2))/(2*rmse15(e)),
+    mse_change=mean(risk),change_se=precision15(risk),coverage=mean(vals("cover")),
+    coverage_se=precision15(avg(vals("cover"))),guard=mean(vals("guard")),
+    ref_rmse=rmse15(corrected),ref_raw=rmse15(original),ref_oracle=rmse15(vals("oracle")),
+    ref_mse_change=mean(loss),ref_change_se=precision15(loss),
+    ref_worse=100*mean(abs(corrected)>abs(original)))
+}
+contrast15 <- function(fits,truth,t,noise_cut) {
+  d <- fits[[1]]$log_ratio-fits[[2]]$log_ratio
+  e <- d-(truth[1]-truth[2])
+  se <- sqrt(fits[[1]]$se^2+fits[[2]]$se^2)
+  radius <- list(Delta=qnorm(1-alpha/2)*se,Pooled=t$diff_pooled*se,Guard=t$diff_guard*se,
+                 NoiseKnown=noise_cut*se)
+  bind13(lapply(names(radius),function(m) {
+    h <- radius[[m]]
+    x <- interval15(e,h,alpha)
+    reject <- 100*(abs(d)>h)
+    data.frame(method=m,contrast=truth[1]-truth[2],reject=mean(reject),
+      reject_se=precision15(reject),coverage=mean(x[,1]),width=mean(x[,2]),score=mean(x[,3]))
+  }))
+}
+```
+
+
+```{r evaluate}
+evaluate15 <- function(i) {
+  s <- sc[i,]
+  obs <- samples[[i]]
+  fits <- lapply(obs,function(x)assay15(x$summary,s$n,s$shared,engine,s$noise))
+  truth <- unname(vapply(obs,"[[",0,"truth"))
+  mu <- vapply(c(1,3),function(j)truth13(s,g,j,1,1)$mean,0)
+  u <- cells[cells$n==s$n & cells$shared==s$shared & cells$cv==s$cv & cells$noise==s$noise,]
+  t <- calibration[calibration$n==s$n & calibration$shared==s$shared,]
+  stopifnot(nrow(t)==1,nrow(u)==1,all(lengths(lapply(fits,"[[","log_ratio"))==s$target))
+  w <- within15(fits,obs,s,u$oracle)
+  d <- lapply(1:2,function(j)transfer15(fits[[3-j]],obs[[j]]$summary,truth[j],mu[j]))
+  trans <- bind13(list(transport_row15(d[1],"B_to_A"),transport_row15(d[2],"A_to_B"),
+                       transport_row15(d,"Both")))
+  u2 <- engine$by_noise
+  crit <- u2$contrast[u2$n==s$n & u2$shared==s$shared & u2$noise==s$noise]
+  h <- contrast15(fits,truth,t,crit)
+  # Check the Stage 13 scoring interface and both donor paths.
+  check <- lapply(1:2,function(j) {
+    held <- obs[[j]]$summary
+    donor <- obs[[3-j]]$summary
+    f <- assay15(donor,s$n,s$shared,engine)
+    changed <- held
+    changed[,1] <- changed[,1]*1.7
+    changed[,2] <- changed[,2]*.8
+    replay <- transfer15(f,changed,truth[j],mu[j])
+    stopifnot(identical(d[[j]][,"error"],replay[,"error"]),
+              max(abs(replay[,"target"]-d[[j]][,"target"]-log(.8)))<1e-10)
+    x <- fits[[j]]
+    radius <- x$half_width[,"Pooled"]
+    q <- metrics13(x$log_ratio,rep(truth[j],s$target),x$log_ratio-radius,x$log_ratio+radius)
+    stopifnot(all(q$failed==0))
+    q$estimate[q$metric=="coverage"]*100
+  })
+  stopifnot(abs(mean(unlist(check))-w$coverage[w$method=="Pooled"])<1e-9)
+  corr <- mean(vapply(obs,function(x)cor(x$summary[,1],x$summary[,2]),0))
+  expected <- s$fraction*expm1((1-s$noise^2)*log1p(s$cv^2))/s$cv^2
+  audit <- data.frame(id=s$id,ratio_A=exp(truth[1]),ratio_B=exp(truth[2]),
+       expected,observed=corr,replays=length(obs$A$error),
+       max_error=max(obs$A$error,obs$B$error),valid=s$target,held_checks=length(check))
+  list(within=w,transport=trans,heterogeneity=h,audit=audit)
+}
+results <- parallel15(seq_len(nrow(sc)),evaluate15)
+audit <- bind13(lapply(results,"[[","audit"))
+collect15 <- function(key) {
+  cols <- c("id","factor_type","n","cv","noise","overlap","shared","fraction","assay","target")
+  bind13(lapply(seq_along(results),function(i) {
+    x <- results[[i]][[key]]
+    data.frame(sc[rep(i,nrow(x)),cols],x,row.names=NULL)
+  }))
+}
+within_perf <- collect15("within")
+transport <- collect15("transport")
+heterogeneity <- collect15("heterogeneity")
+stopifnot(identical(sc$id,audit$id),all(audit$valid==sc$target),
+          all(is.finite(as.matrix(transport[vapply(transport,is.numeric,TRUE)]))),
+          all(transport$guard>=transport$coverage-1e-9))
+```
+
+
+```{r summary}
+# Each scenario enters a table with equal weight. RMSE is averaged after taking roots.
+average15 <- function(d,by,metrics,errors=character(),minimum=NULL,benefit=NULL) {
+  groups <- split(d,interaction(d[by],drop=TRUE,lex.order=TRUE))
+  bind13(lapply(groups,function(w) {
+    x <- data.frame(w[1,by,drop=FALSE],settings=nrow(w),replicates=sum(w$target),
+                    as.list(colMeans(w[metrics])),row.names=NULL)
+    for (v in errors) x[[v]] <- sqrt(sum(w[[v]]^2))/nrow(w)
+    if (!is.null(minimum)) {
+      x$minimum <- min(w[[minimum]])
+      x$below90 <- sum(w[[minimum]]<90)
+    }
+    if (!is.null(benefit)) x$improved <- sum(w[[benefit]]<0)
+    x
+  }))
+}
+inside15 <- function(by,d=within_perf) average15(d,by,
+  c("bias","rmse","coverage","width","score","coverage_gain","score_change"),
+  c("bias_se","rmse_se","coverage_se","width_se","score_se","gain_se","change_se"),"coverage")
+outside15 <- function(by,d) average15(d,by,
+  c("bias","mae","raw_rmse","ratio_rmse","mse_change","coverage","guard",
+    "ref_raw","ref_rmse","ref_oracle","ref_mse_change","ref_worse"),
+  c("bias_se","ratio_rmse_se","change_se","coverage_se","ref_change_se"),benefit="mse_change")
+test15 <- function(by,d=heterogeneity) average15(d,by,
+  c("reject","coverage","width","score"),"reject_se")
+both <- subset(transport,direction=="Both")
+aggregate_fit <- subset(within_perf,method=="Pooled")
+totals <- inside15("method")
+overlaps <- inside15(c("overlap","method"))
+precision <- inside15(c("overlap","noise","method"))
+by_factor <- inside15(c("factor_type","overlap","noise","method"))
+by_size <- inside15(c("n","method"))
+by_effect <- inside15("assay",aggregate_fit)
+transfer <- outside15("assay",both)
+transfer_type <- outside15(c("assay","factor_type"),both)
+directions <- outside15(c("assay","factor_type","direction"),subset(transport,direction!="Both"))
+transfer_design <- outside15(c("assay","overlap","n"),both)
+cross <- test15(c("assay","method"))
+power <- test15(c("factor_type","overlap","method"),subset(heterogeneity,assay=="heterogeneous"))
+size <- test15(c("noise","overlap","method"),subset(heterogeneity,assay!="heterogeneous"))
+correlations <- aggregate(cbind(expected,observed)~factor_type+noise+overlap,
+                          cbind(sc,audit[c("expected","observed")]),mean)
+run_summary <- data.frame(item=c("Production scenarios","Production datasets",
+    "Product comparisons","Eligible participant records across products",
+    "Reported assay measurements","Shared participants","Stage 13 replay datasets",
+    "Scoring checks","Held product perturbation checks","Failed datasets",
+    "Calibration cells","Independent calibration product pairs","Real late outcomes read"),
+  value=c(nrow(sc),sum(sc$target),2*sum(sc$target),sum(2*sc$target*(2*sc$n-sc$shared)),
+    sum(4*sc$target*sc$n),sum(2*sc$target*sc$shared),sum(audit$replays),
+    2*nrow(sc),sum(audit$held_checks),sum(sc$target-audit$valid),nrow(cells),B*nrow(cells),0))
+stopifnot(nrow(aggregate_fit)==nrow(sc),nrow(both)==nrow(sc),nrow(transport)==3*nrow(sc),
+          !anyDuplicated(within_perf[c("id","method")]),all(is.finite(within_perf$score)),
+          all(abs(both$ratio_rmse-aggregate_fit$rmse)[sc$assay!="heterogeneous"]<1e-10),
+          all(abs(both$ref_oracle-both$ref_raw)[sc$assay=="null"]<1e-10))
+show15 <- function(x,cols=names(x),digits=3) knitr::kable(x[cols],format="html",row.names=FALSE,digits=digits)
+```
+
+
+## Main findings
+
+Sharing participants improved precision within products. A shared multiplicative
+shift also supported transport. Product-specific shifts in opposite directions
+made transport harmful in every heterogeneous setting. More precise donor
+estimation does not remove a difference between the two population ratios.
+
+```{r counts}
+show15(run_summary,digits=0)
+```
+
+### 1. How much precision does pairing provide?
+
+Overlap denotes the planned fraction. The realized shared count is rounded
+to the nearest integer, including 28 of 55 at 50%. All aggregate intervals use
+the same point estimate. Changes in RMSE across overlap levels reflect a change
+in the sampling design. Each setting fixes the sample size per assay. The
+number of distinct participants therefore varies.
+
+```{r pairing}
+point_cols <- c("settings","bias","bias_se","rmse","rmse_se","coverage")
+show15(subset(overlaps,method=="Pooled"),c("overlap",point_cols),5)
+show15(subset(by_size,method=="Pooled"),c("n",point_cols),5)
+show15(by_effect,c("assay",point_cols),5)
+show15(subset(overlaps,method%in%c("Pooled","PairedIPD") & overlap>0),
+       c("overlap","method","rmse","coverage","width","score"))
+```
+
+PairedIPD uses a t interval for the mean within-person log difference among
+shared participants. The common log variance in this design makes its target
+equal to the log ratio of arithmetic means. This comparison uses individual
+records unavailable to the aggregate estimators. That equivalence depends on
+the generating assumptions.
+
+## 2. Which uncertainty estimate works with incomplete overlap?
+
+The Stage 06 delta variance uses squared marginal sample CVs minus twice
+their product times the correlation of the estimated means, divided by n.
+Independent sets this correlation to zero. Rho50 and Rho90 use fixed values
+of 0.50 and 0.90. Full uses 0.70 throughout. Overlap multiplies the working
+correlation of `r params$working_rho` by the observed fraction shared.
+Equal denominators alone give no evidence of overlap.
+
+Pooled calibrates the absolute standardized error within each sample size
+and overlap across both CVs and noise levels. Guard takes the largest of
+the four cell-specific cutoffs. These two rules require counts of shared
+participants. The exploratory NoiseKnown analysis assumes an externally
+specified noise level and pools only over CV. KnownCorrelation uses the
+generating correlation of arithmetic means. OracleQuantile uses the
+unstandardized error quantile under the correct generating parameters.
+
+```{r intervals}
+show15(totals,c("method","settings","coverage","coverage_se","minimum","below90","width","score"))
+show15(subset(overlaps,method%in%c("Independent","Full","Overlap","Pooled","Guard")),
+       c("overlap","method","coverage","width","score","score_change","change_se"))
+```
+
+Coverage is in percent. Minimum and below90 refer to the lowest coverage
+and the count of settings below 90%. Width and interval score are on the
+log scale. Score equals width plus 40 times the distance from the truth to
+the interval if missed. Lower is better. Score change is relative to
+Independent on the same draws. PairedIPD excludes the zero-overlap settings.
+
+### Noise sensitivity
+
+The vertical reference line marks 95% coverage. In fully paired designs
+opposite errors across noise levels produce an apparently well calibrated
+overall result. NoiseKnown is an exploratory check added after examining
+the pooled results. It reuses the evaluation sample and does not estimate
+noise from marginal summaries.
+
+
+```{r fig1, fig.width=10.5, fig.height=4.8, dpi=145}
+ink <- "#233E4D"
+cols <- c("#08746A","#C35127")
+methods <- c("Independent","Full","Overlap","Pooled","Guard","NoiseKnown")
+labels <- c("Independent","Assume full","Use overlap","Pooled cutoff","Max cutoff","Known noise")
+par(mfrow=c(1,3),mar=c(3.3,.9,2.4,.6),oma=c(2,7.8,1.5,.7),
+    mgp=c(2,.55,0),tcl=-.2,col.axis=ink,col.main=ink,las=1)
+for (v in sort(unique(sc$overlap))) {
+  d <- subset(precision,overlap==v & method%in%methods)
+  title <- paste0(round(100*v),"% overlap")
+  y <- rev(seq_along(methods))
+  plot(0,type="n",axes=FALSE,xlim=c(64,101),ylim=c(.55,6.45),main=title,xlab="",ylab="")
+  axis(1,at=c(65,75,85,95,100),cex.axis=.9)
+  if (v==0) axis(2,at=y,labels=labels,tick=FALSE,cex.axis=.93)
+  abline(h=y,col="#E2EBED")
+  abline(v=95,col="#657D86",lty=2)
+  for (k in 1:2) {
+    a <- d[d$noise==sort(unique(sc$noise))[k],]
+    points(a$coverage[match(methods,a$method)],y+c(.1,-.1)[k],pch=c(16,17)[k],col=cols[k],cex=1.23)
+  }
+}
+mtext("Coverage of the true log ratio (%)",side=1,outer=TRUE,line=.25,col=ink)
+mtext(paste0("Circle: noise ",min(sc$noise),"       Triangle: noise ",max(sc$noise)),
+      side=3,outer=TRUE,line=0,cex=.9,col=ink)
+```
+
+
+```{r noise}
+show15(subset(precision,overlap==1 & method%in%c("Overlap","Pooled","Guard","NoiseKnown")),
+       c("noise","method","coverage","minimum","width","score"))
+show15(correlations)
+```
+
+Expected is the Pearson correlation of arithmetic sample means. The
+Gaussian correlation for a shared person is one minus squared noise loading.
+With marginal CV c and Gaussian correlation r, the arithmetic-scale
+correlation equals expm1(r log(1 + c squared)) divided by c squared.
+Multiplication by the actual shared fraction gives the correlation of
+the means. Observed uses the empirical correlation across replicates.
+
+## 3. Does calibration transfer to another product?
+
+Each donor supplies both means and SDs. The other product contributes
+neither measurement to the fitted coefficient. We reverse the roles and
+average losses within each replicate. The left panel scores the donor
+log ratio against the held population log ratio. The right panel uses
+the held test mean after fitting and divides by the estimated donor ratio
+to recover the held reference mean. The comparison without correction
+assumes a ratio of one.
+
+
+```{r fig2, fig.width=9.6, fig.height=4.3, dpi=145}
+v <- c("null","fixed","heterogeneous")
+labs <- c("No difference","Shared ratio","Product-specific")
+z <- transfer[match(v,transfer$assay),]
+par(mfrow=c(1,2),mar=c(3.5,1,3,.8),oma=c(2,8.5,1,1),mgp=c(2,.5,0),las=1,
+    tcl=-.22,col.axis=ink,col.main=ink)
+for (j in 1:2) {
+  a <- if (j==1) z$raw_rmse else z$ref_raw
+  b <- if (j==1) z$ratio_rmse else z$ref_rmse
+  y <- 3:1
+  plot(0,type="n",axes=FALSE,xlim=c(0,.82),ylim=c(.55,3.6),xlab="",ylab="",
+       main=c("Held-product log ratio","Reference log mean")[j])
+  axis(1,at=seq(0,.8,.2))
+  if (j==1) axis(2,at=y,labels=labs,tick=FALSE)
+  abline(h=y,col="#E0E9EB")
+  segments(a,y,b,y,lwd=2,col="#93A9AF")
+  points(a,y,pch=16,col=cols[1],cex=1.3)
+  points(b,y,pch=17,col=cols[2],cex=1.3)
+  text(a,y+.2,sprintf("%.3f",a),col=cols[1],cex=.9,xpd=NA)
+  text(b,y-.2,sprintf("%.3f",b),col=cols[2],cex=.9)
+}
+mtext("Mean scenario RMSE (log scale)",side=1,line=.2,outer=TRUE,col=ink)
+mtext("Circle: no correction       Triangle: transfer from the other product",
+      side=3,line=0,outer=TRUE,cex=.9,col=ink)
+```
+
+
+```{r transferResults}
+show15(transfer,c("assay","settings","raw_rmse","ratio_rmse","mse_change","change_se",
+                  "improved","coverage","guard"))
+show15(transfer,c("assay","ref_raw","ref_rmse","ref_oracle","ref_mse_change","ref_change_se"))
+show15(subset(directions,assay=="heterogeneous"),
+       c("factor_type","direction","bias","raw_rmse","ratio_rmse","coverage","ref_rmse"))
+```
+
+Improved counts settings with lower log-ratio MSE after transfer. Coverage
+and guard show how often the donor intervals contain the held log ratio.
+These intervals omit between-product variability. The reference-mean
+oracle divides the test mean by the true held ratio, leaving sampling
+error. For the log ratio itself an oracle has zero error by definition.
+Opposite transfer directions cancel systematic bias on average, so
+direction-specific bias and squared error are essential.
+
+### Common shift with a noisy donor
+
+Even if products share the ratio, estimating it adds variance. The following
+settings have higher log-ratio MSE after transfer than under no correction.
+
+```{r donor}
+show15(subset(both,assay=="fixed" & mse_change>0),
+       c("id","factor_type","n","noise","overlap","ratio_rmse","raw_rmse","mse_change","change_se"))
+```
+
+## 4. How often do intervals detect product differences?
+
+This comparison uses both products. It is separate from held-product
+prediction. The contrast is the log ratio for A minus the log ratio for B.
+Reject denotes the percentage of intervals excluding zero. This is a false
+positive rate under null and fixed ratios and power under heterogeneity.
+A nonsignificant result does not establish exchangeability.
+
+```{r contrast}
+show15(cross,c("assay","method","reject","reject_se","coverage","width","score"))
+show15(subset(power,method%in%c("Pooled","Guard","NoiseKnown")),
+       c("factor_type","overlap","method","reject","reject_se"))
+show15(subset(size,overlap==1),c("noise","method","reject","reject_se"))
+```
+
+The FVIII and FIX settings differ in both the simulated shift and dispersion.
+Differences in power between them depend on those design choices.
+
+## 5. Design, calibration and reproducibility
+
+The frozen Stage 13 design crosses four sample sizes per assay, three levels
+of overlap, two noise loadings, two factor classes and three ratio patterns.
+FVIII uses a CSA reference and FIX uses an OSA reference. The test is a
+synthetic OSA channel. The distributions are lognormal with common CV
+within each setting. The test to reference ratio is one under null and
+1.5 under fixed. Heterogeneous ratios are 1.35 for FVIII or 1.8 for FIX
+on A and 0.85 on B. The numbers describe simulations, not clinical estimates.
+
+```{r setting}
+show15(unique(cbind(sc[c("factor_type","cv","start_mean","assay")],audit[c("ratio_A","ratio_B")])))
+show15(calibration)
+```
+
+The independent calibration bank uses `r B` pairs of unit-mean products
+per cell under ratio one. Multiplication by a positive assay constant shifts
+the log ratio but leaves its centered error and both sample CVs unchanged.
+The two-product pivot divides the difference in errors by the square root
+of the sum of the two estimated variances. The calibration rank is the
+ceiling of 0.95 times the number of draws plus 0.95. The bank uses distinct
+Mersenne-Twister seeds. The production stream uses Stage 13 L-Ecuyer
+substreams. The vectorized generator checks the first, second and last
+replicates against the original simulation for every setting.
+
+All summaries weight settings equally. RMSE is averaged after taking
+the square root within each setting. Product and direction comparisons
+preserve the replicate as the independent unit. Monte Carlo standard
+errors condition on the calibration bank and exclude uncertainty from
+rebuilding it. Pairing regimes use different production samples. Noise
+loadings and sample sizes outside the grid need separate validation.
+
+Run this notebook from the project Rmd directory with digest, matrixStats,
+knitr and rmarkdown. Inputs are the Stage 13 design, manifest and R helper.
+Windows runs sequentially. Set reuse to false to regenerate the bank and
+samples. No real future measurements or Stan refits enter this stage.
+
+
+```{r export}
+helper_file <- path("R",paste0("15_assay_",id,".R"))
+dump(c("ratio15","delta15","assay15","convert15"),file=helper_file,
+     control=c("keepInteger","keepNA","showAttributes","hexNumeric"),envir=environment())
+reader <- new.env(parent=as.environment("package:stats"))
+sys.source(helper_file,envir=reader)
+probe <- samples[[1]]$A$summary[1:5,,drop=FALSE]
+expected <- assay15(probe,sc$n[1],sc$shared[1],engine)
+stopifnot(identical(expected,reader$assay15(probe,sc$n[1],sc$shared[1],engine)),
+          max(abs(reader$convert15(probe[,"test"],expected$log_ratio)-probe[,"ref"]))<1e-10)
+sources <- c(input,helper_file,helper,manifest13,design_file)
+manifest <- data.frame(file=substring(sources,nchar(root)+2),sha256=unname(vapply(sources,sha,"")))
+tables <- list(run_summary=run_summary,scenarios=sc,manifest=manifest,audit=audit,
+    calibration_cells=cells,cutoffs=calibration,noise_cutoffs=engine$by_noise,
+    within_performance=within_perf,transport=transport,heterogeneity=heterogeneity,
+    method_summary=totals,overlap_summary=overlaps,by_noise=precision,by_size=by_size,
+    by_factor=by_factor,by_effect=by_effect,correlations=correlations,
+    transfer_summary=transfer,transfer_type=transfer_type,directions=directions,
+    transfer_design=transfer_design,contrast_summary=cross,power=power,false_positive=size)
+result <- list(snapshot=id,settings=params,tables=tables,engine=engine,example=probe,
+               session=sessionInfo())
+csv <- file.path(out,paste0(names(tables),".csv"))
+for (k in seq_along(tables)) write.csv(tables[[k]],csv[k],row.names=FALSE,na="")
+file <- file.path(out,"assay_simulation.rds")
+saveRDS(result,file)
+check <- readRDS(file)
+stopifnot(identical(check$tables,tables),identical(expected,reader$assay15(check$example,
+          sc$n[1],sc$shared[1],check$engine)))
+info <- file.path(out,"session.txt")
+writeLines(capture.output(sessionInfo()),info)
+artifacts <- c(file,csv,info)
+writeLines(paste(vapply(artifacts,sha,""),basename(artifacts),sep="  "),file.path(out,"SHA256SUMS"))
+```
+
+
+```{r reload,eval=FALSE,echo=TRUE}
+id <- "v1"
+source(file.path("R",paste0("15_assay_",id,".R")))
+d <- file.path("data","interim","15_simulation_assay",id)
+a <- readRDS(file.path(d,"assay_simulation.rds"))
+a$tables$run_summary
+a$tables$method_summary
+a$tables$transfer_summary
+a$tables$contrast_summary
+s <- a$tables$scenarios[1,]
+p <- assay15(a$example,s$n,s$shared,a$engine)
+p$ratio
+p$lower[,"Pooled"]
+p$upper[,"Pooled"]
+```

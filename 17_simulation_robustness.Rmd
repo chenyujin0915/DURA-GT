@@ -1,0 +1,820 @@
+---
+title: "DURA-GT | When early activity supports long-term prediction"
+subtitle: "Stage 17 | Paired robustness simulations for FIX activity"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  workers: 3
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+if (!exists("params")) params <- list(snapshot="v1",workers=4)
+root <- normalizePath(if (basename(getwd())=="Rmd") ".." else ".")
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+d <- path("data","interim","13_simulation_design",id)
+out <- path("data","interim","17_simulation_robustness",id)
+dir.create(file.path(out,"cache"),recursive=TRUE,showWarnings=FALSE)
+sums <- readLines(file.path(d,"SHA256SUMS"))
+sha <- function(x) digest::digest(file=x,algo="sha256")
+for (f in c("simulation_design.rds","manifest.csv")) {
+  stopifnot(sha(file.path(d,f))==substr(sums[endsWith(sums,paste0("  ",f))],1,64))
+}
+plan <- readRDS(file.path(d,"simulation_design.rds"))
+g <- plan$config
+sc <- subset(plan$scenarios,stage%in%c(16,17))
+files <- path("R",paste0(c("09_aggregate_likelihood_","10_trajectory_","13_simulation_","16_prediction_","16A_stacking_"),id,".R"))
+manifest <- read.csv(file.path(d,"manifest.csv"))
+hashes <- unname(vapply(files,sha,""))
+stopifnot(hashes[3]==manifest$sha256[match(basename(files[3]),manifest$file)])
+for (f in files) source(f,local=TRUE)
+run17 <- function(i,fun) {
+  z <- if (.Platform$OS.type=="windows" || params$workers==1) lapply(i,fun) else
+    parallel::mclapply(i,fun,mc.cores=params$workers,mc.set.seed=FALSE,mc.preschedule=TRUE)
+  bad <- which(vapply(z,function(a)is.null(a) || inherits(a,"try-error"),TRUE))
+  if (length(bad)) stop("Task ",i[bad[1]]," failed. ",z[[bad[1]]])
+  z
+}
+cache17 <- function(label,key,make) {
+  f <- file.path(out,"cache",paste0(label,"_",digest::digest(list(hashes,g,key)),".rds"))
+  if (file.exists(f)) return(readRDS(f))
+  a <- make()
+  tmp <- tempfile(tmpdir=dirname(f))
+  saveRDS(a,tmp,compress=FALSE)
+  stopifnot(file.rename(tmp,f))
+  a
+}
+base16 <- path("data","interim","16_simulation_prediction",id)
+s16 <- file.path(base16,"prediction_simulation.rds")
+stopifnot(paste(sha(s16),basename(s16))%in%readLines(file.path(base16,"SHA256SUMS")) ||
+          paste(sha(s16),basename(s16),sep="  ")%in%readLines(file.path(base16,"SHA256SUMS")))
+old <- readRDS(s16)
+pathA <- path("data","interim","16A_stacking_refinement",id)
+previous <- file.path(pathA,"stacking_refinement.rds")
+stopifnot(paste(sha(previous),basename(previous),sep="  ")%in%readLines(file.path(pathA,"SHA256SUMS")))
+previousA <- readRDS(previous)
+check <- previousA$tables$input_hashes
+stopifnot(all(hashes[1:4]==check$sha256[match(basename(files[1:4]),check$file)]))
+times <- old$times
+fields <- old$fields
+sc <- subset(sc,stage==17)
+ctrl <- subset(plan$scenarios,id%in%sc$control)
+stopifnot(nrow(ctrl)==1,all(sc$stream==ctrl$stream),all(sc$target==ctrl$target),
+          all(sc$assays==2,sc$overlap==1,sc$cohorts==3,sc$n==ctrl$n))
+ctrl$stress <- "control"
+sc <- rbind(ctrl,sc)
+bank <- old$banks[[paste(ctrl$tier,ctrl$n,sep="_")]]
+stamp <- function(...)lapply(list(...),function(f)deparse(f,width.cutoff=450L))
+stopifnot(readLines(file.path(pathA,"session.txt"),n=1)==paste("Helper SHA256",hashes[5]))
+```
+
+
+```{r generate, include=FALSE}
+# Columns are visits, rows are patients nested within replicates.
+random17 <- function(s) {
+  n <- s$n
+  t <- g$visit[[s$schedule]]
+  B <- s$target
+  N <- n*length(t)
+  first <- seed13(plan,s$id,1)
+  z <- with_seed13(first,{
+    seed <- first
+    vapply(seq_len(B),function(i) {
+      assign(".Random.seed",seed,envir=.GlobalEnv)
+      seed <<- parallel::nextRNGSubStream(seed)
+      c(rnorm(3*N),runif(N),rnorm(3*N),runif(N),rnorm(3*N),runif(N))
+    },numeric(12*N))
+  })
+  block <- function(j,ar=TRUE) {
+    x <- matrix(aperm(array(z[j*N+seq_len(N),],c(n,length(t),B)),c(1,3,2)),n*B)
+    if (ar) for (k in seq_along(t)[-1]) {
+      r <- s$rho^(t[k]-t[k-1])
+      x[,k] <- r*x[,k-1]+sqrt(1-r^2)*x[,k]
+    }
+    x
+  }
+  lapply(0:2,function(j)list(bio=block(4*j),a=block(4*j+1),b=block(4*j+2),u=block(4*j+3,FALSE)))
+}
+values17 <- function(s,t,j,z) {
+  n <- nrow(z$bio)
+  nt <- length(t)
+  mu <- curve13(s,g,t,j)
+  transform <- function(u) {
+    vapply(seq_along(t),function(i)quant13(pnorm(u[,i]),law13(s,g,mu[i])),numeric(n))
+  }
+  raw <- lapply(1:2,function(m) {
+    u <- sqrt(1-s$noise^2)*z$bio+s$noise*z[[m+1]]
+    a <- assay13(s,g,j,m,t)
+    sweep(transform(u)^a$power,2,rep_len(a$scale,nt),"*")
+  })
+  miss <- s$missing
+  if (miss=="MNAR") latent <- transform(z$bio)
+  stopped <- matrix(FALSE,n,nt)
+  if (!miss%in%c("complete","unequal_n")) for (k in seq_along(t)[-1]) {
+    d <- switch(miss,MAR=log(15/pmax(.1,raw[[1]][,k-1])),
+                MNAR=log(15/pmax(.1,latent[,k])),0)
+    h <- plogis(qlogis(1-(1-g$dropout)^.25)+d)
+    if (miss=="restart") h <- ifelse(raw[[1]][,k-1]<10,.6,.03)
+    stopped[,k] <- stopped[,k-1] | z$u[,k]<1-(1-h)^(t[k]-t[k-1])
+  }
+  report <- lapply(1:2,function(m) {
+    x <- raw[[m]]
+    x[stopped] <- NA_real_
+    if (miss=="unequal_n" && m==2) x[z$u<=.2] <- NA_real_
+    if (s$report=="half_limit") x[which(x<g$limit)] <- g$limit/2
+    if (miss=="LOCF") for (k in seq_along(t)[-1]) x[stopped[,k],k] <- x[stopped[,k],k-1]
+    if (miss=="restart") x[stopped] <- g$restart_value
+    x
+  })
+  list(report=report,oracle=if(j==1)raw[[1]],measured=if(j==1)!stopped)
+}
+annual17 <- function(y,t) {
+  years <- sort(unique(ceiling(t[t>1 & t<=7])))
+  vapply(years,function(k) {
+    ii <- t>k-1 & t<=k
+    stopifnot(sum(ii)==4)
+    exp(rowMeans(log(y[,ii])))
+  },numeric(nrow(y)))
+}
+generate17 <- function(s) {
+  t <- g$visit[[s$schedule]]
+  z <- random17(s)
+  a <- lapply(1:3,function(j)values17(s,t,j,z[[j]]))
+  x <- lapply(a,"[[","report")
+  raw <- a[[1]]$oracle
+  measured <- a[[1]]$measured
+  error <- vapply(c(1L,s$target),function(i) {
+    ref <- simulate13(plan,s$id,i)
+    ii <- (i-1)*s$n+seq_len(s$n)
+    y <- unlist(lapply(x,function(h)lapply(h,function(m)c(m[ii,]))))
+    stopifnot(identical(is.na(y),is.na(ref$ipd$value)))
+    max(abs(y-ref$ipd$value),na.rm=TRUE)
+  },0)
+  stopifnot(max(error)<1e-8)
+  if (s$stress=="annual") {
+    endpoint <- lapply(x,function(h)lapply(h,function(y)y[,t%in%2:7]))
+    x <- lapply(x,function(h)lapply(h,annual17,t=t))
+    raw <- annual17(raw,t)
+    measured <- is.finite(raw)
+    t <- 2:7
+    ref <- simulate13(plan,s$id,1)$annual
+    ref <- subset(ref,cohort=="A1" & endsWith(method,"reference"))
+    stopifnot(max(abs(colMeans(raw[seq_len(s$n),])-ref$mean[match(t,ref$year)]))<1e-9)
+  } else endpoint <- NULL
+  list(x=x,t=t,raw=raw,measured=measured,error=error,endpoint=endpoint)
+}
+genCode <- stamp(random17,values17,annual17,generate17)
+key17 <- function(i)list(sc[i,],seed13(plan,sc$id[i],1),genCode)
+draw17 <- function(i)cache17(sc$id[i],key17(i),function()generate17(sc[i,]))
+```
+
+
+```{r models, include=FALSE}
+# Summaries use available reported values, including imputations when specified.
+summ17 <- function(x,n) {
+  a <- lapply(x,function(y) {
+    z <- matrix(y,n)
+    cbind(colMeans(z,na.rm=TRUE),matrixStats::colSds(z,na.rm=TRUE),
+          matrixStats::colQuantiles(z,probs=c(.25,.5,.75),na.rm=TRUE))
+  })
+  y <- array(do.call(cbind,a),c(nrow(x[[1]])/n,ncol(x[[1]]),5,length(x)))
+  aperm(y,c(1,2,4,3))
+}
+input17 <- function(d,s,ref=FALSE,endpoint=FALSE) {
+  a <- if (endpoint) d$endpoint else d$x
+  ix <- d$t<=s$origin
+  x <- lapply(a,function(h) {
+    if (ref) h <- h[1]
+    summ17(lapply(h,function(y)y[,ix,drop=FALSE]),s$n)
+  })
+  list(t=d$t[ix],x=x)
+}
+# A separate time basis for person-level geometric means in annual windows.
+annualNodes <- function(tt,q) {
+  u <- c(outer(c(-.75,-.5,-.25,0),tt,"+"))
+  z <- baseNodes(u,q)
+  z$C <- rowsum(z$C,rep(seq_along(tt),each=4))/4
+  z
+}
+# Marginalize fields that are outside the positive log-summary support.
+# A reference-only check drops the second assay and its calibration term.
+kernel17 <- function(k,bank,tt,factor_type,curves) {
+  f <- bank$k[[k]]
+  nt <- length(tt)
+  j <- match(tt,times)
+  if (!refOnly) j <- c(j,j+length(times))
+  ix <- c(outer(keep,length(fields)*(j-1),"+"))
+  V <- f$V[ix,ix]
+  center <- f$center[ix]
+  p <- length(keep)
+  A <- cbind(1,rep(seq_len(assays)-1,each=p*nt))
+  b <- c(prior10$mu_level,0)
+  P <- diag(c(prior10$sd_level,.55)^2)
+  U <- chol(V+A%*%P%*%t(A))
+  Q <- chol2inv(U)
+  G <- Q%*%A%*%P
+  S <- P-P%*%crossprod(A,G)
+  D <- curves[rep(seq_len(nt),each=p,times=assays),,drop=FALSE]
+  E <- Q%*%D
+  list(Q=Q,base=center+drop(A%*%b),G=G[,1],E=E,adjust=b[1]-drop(crossprod(G[,1],D)),
+       off=log(bank$grid$mass[k])-sum(log(diag(U)))-colSums(E*D)/2,
+       var=S[1,1],cal=S[1,2]^2/S[2,2],obs=V[1,1],bias=center[1])
+}
+# Local bindings leave all earlier models and priors unchanged.
+engine17 <- function(keep,refOnly,annual,scale) {
+  pr <- prior10
+  for (nm in c("sd_rate","sd_gap","sd_fraction","sd_slope","sd_change"))
+    pr[[nm]] <- pr[[nm]]*scale
+  e <- list2env(list(keep=keep,refOnly=refOnly,assays=if(refOnly)1 else 2,
+                     prior10=pr),parent=environment(engine17))
+  f <- list(baseNodes=nodes16,nodes16=if(annual)annualNodes else nodes16,
+            kernel16=kernel17,fit16=fit16,forecast16=forecast16,evidenceA=evidenceA)
+  for (nm in names(f)) {
+    a <- f[[nm]]
+    environment(a) <- e
+    e[[nm]] <- a
+  }
+  e
+}
+fit17 <- function(b,s,scale=1,annual=FALSE,q=designA$bayes) {
+  stopifnot(max(b$t)==s$origin,all(b$t<=s$origin),s$factor_type=="FIX")
+  keep <- if (s$stress=="true_zero") 1:2 else seq_along(fields)
+  ref <- dim(b$x[[1]])[3]==1
+  b$x <- lapply(b$x,function(y)y[,,,keep,drop=FALSE])
+  stopifnot(all(vapply(b$x,function(y)all(is.finite(y)&y>0),TRUE)))
+  e <- engine17(keep,ref,annual,scale)
+  f <- e$forecast16(b,s,bank,q)
+  ev <- e$evidenceA(b$x[[1]],b$t,bank,s$factor_type,q)
+  w <- confirmRule(f$logp,f$pred[[1]]$m,ev,b$t)[c("equal","regularized","static")]
+  masks <- list(independent="^I",same="^I0|^A",cross="^I0|^B")
+  for (h in names(masks)) {
+    v <- grepl(masks[[h]],colnames(w$equal))
+    w[[h]] <- matrix(rep(v/sum(v),each=nrow(ev)),nrow(ev))
+  }
+  out <- lapply(f$pred,function(p) {
+    a <- lapply(w,function(u) {
+      m <- mix16(p,u)
+      cbind(mu=m$m,v=m$v,obs=m$obs,bias=m$bias)
+    })
+    a
+  })
+  list(years=f$years,pred=out,weights=w,folds=length(f$logp))
+}
+modelCode <- stamp(summ17,input17,annualNodes,kernel17,engine17,fit17)
+modelKey <- function(i)list(key17(i),modelCode,designA,fields,times,bank,plan$tables$windows)
+model17 <- function(i,mode="main") {
+  s <- sc[i,]
+  annual <- s$stress=="annual" && mode!="endpoint"
+  mult <- switch(mode,narrow=.75,broad=1.25,1)
+  q <- if (mode=="fine")designA$bayes+2 else designA$bayes
+  cache17(paste0(mode,"_",s$id),list(modelKey(i),mode,mult,q,annual),function() {
+    b <- input17(draw17(i),s,mode=="ref",mode=="endpoint")
+    fit17(b,s,mult,annual,q)
+  })
+}
+```
+
+
+```{r ipd, include=FALSE}
+# Paired format benchmark on A1 reference observations. Both arms share
+# all scale estimates, curves, priors and the working correlation.
+sufficient17 <- function(y,n) {
+  stopifnot(!any(is.finite(y[,-1]) & !is.finite(y[,-ncol(y)])))
+  T <- ncol(y)
+  B <- nrow(y)/n
+  a <- matrix(y,n)
+  asVisits <- function(z)matrix(z,B,T)
+  counts <- asVisits(colSums(is.finite(a)))
+  avg <- asVisits(colMeans(a,na.rm=TRUE))
+  sd <- asVisits(matrixStats::colSds(a,na.rm=TRUE))
+  stopifnot(min(counts)>1,min(sd)>0)
+  lag <- y[,-T,drop=FALSE]
+  lag[!is.finite(y[,-1])] <- NA_real_
+  prev <- matrix(colMeans(matrix(lag,n),na.rm=TRUE),B)
+  list(aggregate=list(n=counts,m=avg,s=sd),previous=prev)
+}
+profile17 <- function(obj,nd,t,previous=NULL) {
+  B <- nrow(obj$n)
+  k <- length(t)
+  M <- exp(nd$C)
+  W <- M[1:k,,drop=FALSE]
+  p <- ncol(W)
+  # Gaussian working likelihood for activity with positive initial level.
+  center <- exp(prior10$mu_level)
+  precision <- matrix(center^(-2),B,p)
+  linear <- precision*center
+  for (j in 1:k) {
+    d <- outer(1/obj$s[,j],W[j,])
+    z <- obj$m[,j]/obj$s[,j]
+    wt <- obj$n[,j]
+    if (j>1) {
+      r <- .5^(t[j]-t[j-1])
+      d <- d-outer(r/obj$s[,j-1],W[j-1,])
+      if (is.null(previous)) {
+        z <- z-r*obj$m[,j-1]/obj$s[,j-1]
+        wt <- wt/(1-r^2*obj$n[,j]/obj$n[,j-1])
+      } else {
+        z <- z-r*previous[,j-1]/obj$s[,j-1]
+        wt <- wt/(1-r^2)
+      }
+    }
+    precision <- precision+wt*d^2
+    linear <- linear+(wt*z)*d
+  }
+  a <- linear/sqrt(precision)
+  l <- .5*(a^2-log(precision))+pnorm(a,log.p=TRUE)
+  m <- (a+exp(dnorm(a,log=TRUE)-pnorm(a,log.p=TRUE)))/sqrt(precision)
+  prior <- rep(0,p)
+  for (ix in nd$groups) prior[ix] <- -log(length(ix))
+  l <- sweep(l,2,prior,"+")
+  w <- norm16(exp(l-matrixStats::rowMaxs(l)))
+  drop((w*m)%*%M[k+1,])
+}
+benchmark17 <- function(i) {
+  s <- sc[i,]
+  b <- draw17(i)
+  ix <- b$t<=s$origin
+  t <- b$t[ix]
+  grid <- c(t,s$horizon)
+  if (s$stress=="annual") {
+    u <- c(outer(c(-.75,-.5,-.25,0),grid,"+"))
+    nd <- nodes16(u,designA$bayes)
+    nd$C <- rowsum(nd$C,rep(seq_along(grid),each=4))/4
+  } else nd <- nodes16(grid,designA$bayes)
+  x <- b$x[[1]][[1]][,ix,drop=FALSE]
+  fit <- sufficient17(x,s$n)
+  a <- profile17(fit$aggregate,nd,t)
+  ip <- profile17(fit$aggregate,nd,t,fit$previous)
+  raw <- b$raw[,ix,drop=FALSE]
+  if (identical(x,raw)) oracle <- ip else {
+    y <- sufficient17(raw,s$n)
+    oracle <- profile17(y$aggregate,nd,t,y$previous)
+  }
+  gap <- max(abs(a-ip))
+  if (all(is.finite(x))) stopifnot(gap<1e-8)
+  cbind(aggregate=a,ipd=ip,complete_oracle=oracle)
+}
+bench17 <- function(i)cache17(paste0("ipd_",sc$id[i]),list(key17(i),designA,
+  stamp(sufficient17,profile17,benchmark17)),function()benchmark17(i))
+```
+
+
+```{r extra, include=FALSE}
+fine17 <- function(i,n=100L) {
+  s <- sc[i,]
+  q <- designA$bayes+2
+  cache17(paste0("grid_",s$id),list(modelKey(i),q,n,stamp(fine17)),function() {
+    b <- input17(draw17(i),s)
+    b$x <- lapply(b$x,function(y)y[seq_len(n),,,,drop=FALSE])
+    fit17(b,s,1,s$stress=="annual",q)
+  })
+}
+jobs <- data.frame(i=seq_len(nrow(sc)))
+tasks <- rbind(expand.grid(i=jobs$i,mode=c("main","narrow","broad","fine"),stringsAsFactors=FALSE),
+               data.frame(i=which(sc$stress%in%c("control","unequal_n","nonlinear")),mode="ref"),
+               data.frame(i=which(sc$stress=="annual"),mode="endpoint"))
+dispatch17 <- function(i,mode)if(mode=="fine")fine17(i) else model17(i,mode)
+completed <- run17(seq_len(nrow(tasks)),function(k) {
+  i <- tasks$i[k]
+  fit <- dispatch17(i,tasks$mode[k])
+  stopifnot(all(vapply(fit$weights,function(w)min(w)>=0 && max(abs(rowSums(w)-1))<1e-9,TRUE)))
+  TRUE
+})
+```
+
+
+```{r score, include=FALSE}
+# Compare errors within the same production replicate.
+mc17 <- function(x)sd(x)/sqrt(length(x))
+metrics17 <- function(x) {
+  v <- colMeans(x)
+  se <- apply(x,2,mc17)
+  data.frame(rmse=sqrt(v["mse"]),rmse_se=se["mse"]/(2*sqrt(v["mse"])),
+             as.list(v),as.list(setNames(se,paste0(names(v),"_se"))),row.names=NULL)
+}
+paired17 <- function(x,y) {
+  a <- sqrt(mean(x[,"mse"]))
+  b <- sqrt(mean(y[,"mse"]))
+  d <- x-y
+  data.frame(delta_rmse=a-b,delta_rmse_se=mc17(x[,"mse"]/(2*a)-y[,"mse"]/(2*b)),
+    worse_pct=100*mean(d[,"mse"]>0),as.list(colMeans(d)),
+    as.list(setNames(apply(d,2,mc17),paste0(colnames(d),"_se"))),row.names=NULL)
+}
+target17 <- function(d,s,h) {
+  k <- match(h,d$t)
+  y <- matrix(d$x[[1]][[1]][,k],s$n)
+  z <- colMeans(y,na.rm=TRUE)
+  stopifnot(all(is.finite(z)),all(z>0))
+  a <- list(reported=z)
+  if (s$stress!="annual") a$population <- rep(truth13(s,g,1,1,h)$mean,s$target)
+  a
+}
+evaluate17 <- function(p,y,target) {
+  report <- target=="reported"
+  m <- p[,"mu"]+report*p[,"bias"]
+  v <- p[,"v"]+report*p[,"obs"]
+  score16(m,v,y[seq_along(m)])
+}
+analyze17 <- function(i) {
+  s <- sc[i,]
+  d <- draw17(i)
+  f <- model17(i)
+  ip <- bench17(i)
+  ann <- s$stress=="annual"
+  ctrl <- model17(1)
+  modes <- setdiff(tasks$mode[tasks$i==i],"main")
+  fits <- setNames(lapply(modes,function(m)dispatch17(i,m)),modes)
+  rows <- list()
+  add <- function(k,x)rows[[k]] <<- c(rows[[k]],list(x))
+  idrow <- data.frame(id=s$id,stress=s$stress)
+  err <- 0
+  {
+    a <- input17(d,s)
+    test <- d
+    for (j in 1:3) for (m in 1:2) test$x[[j]][[m]][,d$t>s$origin] <- -1
+    stopifnot(identical(input17(test,s),a))
+    if (s$stress=="late_drop") stopifnot(identical(a,input17(draw17(1),sc[1,])),
+                                         identical(f,ctrl))
+    if (s$stress=="donor_conflict") for (l in seq_along(f$pred)) {
+      for (m in c("same","independent")) {
+        err <- max(err,abs(f$pred[[l]][[m]]-ctrl$pred[[l]][[m]]))
+      }
+    }
+  }
+  if (ann) stopifnot(f$folds==0,identical(f$weights$equal,f$weights$static))
+  add("audit",data.frame(idrow,first_error=d$error[1],last_error=d$error[2],
+                         folds=f$folds,unaffected_donor_error=err))
+  for (m in names(f$weights)) {
+    w <- f$weights[[m]]
+    add("weights",data.frame(idrow,method=m,M0=mean(w[,1]),
+        other_product=mean(rowSums(w[,grepl("^B",colnames(f$weights$equal))])),
+        effective=mean(1/rowSums(w^2))))
+  }
+  for (l in which(f$years%in%d$t)) {
+    h <- f$years[l]
+    k <- match(h,d$t)
+    yr <- data.frame(idrow,year=h)
+    yy <- target17(d,s,h)
+    add("availability",data.frame(yr,observed=mean(d$measured[,k])*s$n,
+      reported=mean(is.finite(d$x[[1]][[1]][,k]))*s$n,
+      other_n=mean(is.finite(d$x[[1]][[2]][,k]))*s$n,reported_mean=mean(yy$reported),
+      population=if(ann)NA_real_ else mean(yy$population)))
+    for (target in names(yy)) {
+      y <- yy[[target]]
+      base <- data.frame(yr,target=target)
+      pred <- f$pred[[l]]
+      scores <- lapply(pred,evaluate17,y=y,target=target)
+      for (m in names(scores)) {
+        p <- pred[[m]]
+        x <- scores[[m]]
+        r <- exp(qnorm(.975)*sqrt(p[,"v"]+(target=="reported")*p[,"obs"]))
+        key <- data.frame(base,method=m)
+        add("scores",data.frame(key,reps=nrow(p),truth=mean(y),median_avg=mean(x[,1]+y),
+            tail_median=median(r),tail_p95=unname(quantile(r,.95)),above_two=100*mean(r>2),metrics17(x)))
+        if (!ann && i!=1) {
+          u <- evaluate17(ctrl$pred[[l]][[m]],controlY[[l]][[target]],target)
+          add("paired_control",data.frame(key,paired17(x,u)))
+        }
+        if (m!="independent") add("versus_independent",data.frame(key,paired17(x,scores$independent)))
+        if (m%in%c("regularized","static")) add("versus_equal",data.frame(key,paired17(x,scores$equal)))
+      }
+      if (h==s$horizon) {
+        point <- lapply(seq_len(ncol(ip)),function(j) {
+          e <- ip[,j]-y
+          cbind(bias=e,mse=e^2,mae=abs(e))
+        })
+        for (j in seq_along(point)) {
+          add("ipd",data.frame(base,format=colnames(ip)[j],metrics17(point[[j]]),
+              max_shift=max(abs(ip[,j]-ip[,1])),paired17(point[[j]],point[[1]])[1:3],
+              paired_mse=mean(point[[j]][,2]-point[[1]][,2]),
+              paired_mse_se=mc17(point[[j]][,2]-point[[1]][,2])))
+        }
+      }
+      if (target=="reported" && !ann) next
+      for (mode in modes) {
+        for (m in c("static","regularized","equal")) {
+          p <- fits[[mode]]$pred[[l]][[m]]
+          ix <- seq_len(nrow(p))
+          z <- scores[[m]][ix,,drop=FALSE]
+          if (mode=="endpoint") {
+            end <- colMeans(matrix(d$endpoint[[1]][[1]][,k],s$n))
+            x <- evaluate17(p,end,target)
+            add("annual",data.frame(base,method=m,window_mean=mean(y),point_mean=mean(end),
+              window_rmse=sqrt(mean(z[,2])),point_rmse=sqrt(mean(x[,2])),
+              paired17(z,x)))
+          } else {
+            x <- evaluate17(p,y,target)
+            add("sensitivity",data.frame(base,method=m,mode=mode,reps=nrow(p),
+              rmse=sqrt(mean(x[,2])),cover=mean(x[,3]),mean_abs_shift=mean(abs(x[,1]-z[,1])),
+              paired17(x,z)))
+          }
+        }
+      }
+    }
+  }
+  lapply(rows,bind13)
+}
+controlY <- lapply(model17(1)$years,function(h)target17(draw17(1),sc[1,],h))
+res <- run17(seq_len(nrow(sc)),analyze17)
+tables <- setNames(lapply(unique(unlist(lapply(res,names))),function(k)
+  bind13(Filter(Negate(is.null),lapply(res,"[[",k)))),unique(unlist(lapply(res,names))))
+```
+
+
+```{r drift, include=FALSE}
+# A paired intervention removes only the time factor, retaining the power law.
+drift17 <- function(i) {
+  s <- sc[i,]
+  cache17(paste0("constant_",s$id),list(modelKey(i),stamp(drift17)),function() {
+    a <- input17(draw17(i),s)
+    r <- assay13(s,g,1,2,a$t)$scale
+    a$x <- lapply(a$x,function(x) {
+      x[,,2,] <- sweep(x[,,2,],2,r/r[1],"/")
+      x
+    })
+    fit17(a,s)
+  })
+}
+iDrift <- which(sc$stress=="nonlinear")
+flat <- drift17(iDrift)
+vary <- model17(iDrift)
+drift <- bind13(lapply(seq_along(vary$years),function(l) {
+  y <- controlY[[l]]$population
+  bind13(lapply(names(vary$weights),function(m) {
+    a <- evaluate17(vary$pred[[l]][[m]],y,"population")
+    b <- evaluate17(flat$pred[[l]][[m]],y,"population")
+    data.frame(year=vary$years[l],method=m,drift_bias=mean(a[,1]),flat_bias=mean(b[,1]),
+      drift_rmse=sqrt(mean(a[,2])),flat_rmse=sqrt(mean(b[,2])),paired17(a,b))
+  }))
+}))
+```
+
+
+```{r audit, include=FALSE}
+tables$drift <- drift
+tables$scenarios <- sc
+pop <- subset(tables$scores,target=="population")
+primary <- subset(pop,year==ctrl$horizon)
+reg <- subset(primary,method=="regularized")
+methods17 <- c("equal","regularized","static")
+matched <- merge(subset(tables$scores,stress=="control"),old$tables$scores,
+                 by=c("id","year","target","method"))
+metrics <- c("rmse","coverage","bias","width","log_score","crps","interval")
+replay <- matched[c("year","target","method")]
+for (v in metrics) replay[[v]] <- abs(matched[[paste0(v,".x")]]-matched[[paste0(v,".y")]])
+stopifnot(nrow(replay)==30,max(as.matrix(replay[metrics]))<1e-7,
+  max(tables$audit$unaffected_donor_error)<1e-8,
+  all(tables$scores$reps==ctrl$target),
+  !anyDuplicated(tables$scores[c("id","target","year","method")]),
+  all(is.finite(as.matrix(tables$scores[metrics]))),
+  nrow(reg)==nrow(sc)-1,all(drift$year%in%model17(1)$years))
+tables$replay <- replay
+twin <- subset(pop,stress=="control"&method=="regularized",select=c(year,truth,median_avg,coverage))
+names(twin)[c(2,4)] <- c("plateau","plateau_coverage")
+late <- subset(pop,stress=="late_drop"&method=="regularized")
+stopifnot(identical(twin$year,late$year),max(abs(twin$median_avg-late$median_avg))<1e-10)
+tables$twins <- transform(twin,delayed=late$truth,delayed_coverage=late$coverage,
+                          worst_error_floor=abs(plateau-late$truth)/2)
+tables$comparison <- bind13(lapply(methods17,function(m) {
+  z <- subset(primary,stress!="control"&method==m)
+  eq <- subset(primary,stress!="control"&method=="equal")
+  stopifnot(identical(z$id,eq$id))
+  data.frame(method=m,settings=nrow(z),lower_crps=sum(z$crps<eq$crps),
+             lower_rmse=sum(z$rmse<eq$rmse),mean_rmse=mean(z$rmse),
+             mean_crps=mean(z$crps),mean_width=mean(z$width),
+             min_cover=min(z$coverage),max_cover=max(z$coverage))
+}))
+# Direct replay of the primary interface from stored predictions.
+extract17 <- function(i) {
+  d <- draw17(i)
+  f <- model17(i)
+  keep <- which(f$years%in%d$t)
+  truth <- lapply(f$years[keep],function(h)target17(d,sc[i,],h))
+  list(years=f$years[keep],pred=f$pred[keep],truth=truth,ipd=bench17(i))
+}
+panel <- setNames(lapply(seq_len(nrow(sc)),extract17),sc$id)
+recalc17 <- function(panel,id,year,method,target="population") {
+  a <- panel[[id]]
+  k <- match(year,a$years)
+  stopifnot(!is.na(k),target%in%names(a$truth[[k]]),method%in%names(a$pred[[k]]))
+  evaluate17(a$pred[[k]][[method]],a$truth[[k]][[target]],target)
+}
+summary17 <- c("Stress settings"=sum(sc$stage==17),"Stress datasets"=sum(sc$target[sc$stage==17]),
+  "Shared control datasets"=ctrl$target,"Paired replicate indices"=ctrl$target,
+  "Generation spot checks"=nrow(sc)*2,"Control score rows replayed"=nrow(replay),
+  "Prior sensitivity datasets including control"=2*sum(sc$target),
+  "Score rows"=nrow(tables$scores),"Real late outcomes read"=0)
+tables$run_summary <- data.frame(item=names(summary17),value=unname(summary17))
+# Average within replicate first to retain the shared random numbers.
+joint17 <- function(m) {
+  ids <- reg$id[reg$stress!="control"]
+  scores <- function(k,method)recalc17(panel,k,ctrl$horizon,method)
+  z <- lapply(ids,function(k) {
+    x <- scores(k,m)
+    y <- scores(k,"equal")
+    a <- sqrt(mean(x[,2]))
+    b <- sqrt(mean(y[,2]))
+    cbind(x-y,rmse=a-b+(x[,2]-a^2)/(2*a)-(y[,2]-b^2)/(2*b))
+  })
+  avg <- Reduce("+",z)/length(z)
+  data.frame(method=m,measure=colnames(avg),difference=colMeans(avg),
+             mcse=apply(avg,2,mc17),row.names=NULL)
+}
+tables$joint <- bind13(lapply(c("regularized","static"),joint17))
+```
+
+
+```{r export, include=FALSE}
+inputs <- c(files,s16,previous,file.path(d,"simulation_design.rds"))
+tables$input_hashes <- data.frame(file=basename(inputs),sha256=unname(vapply(inputs,sha,"")))
+helper <- path("R",paste0("17_robustness_",id,".R"))
+dump(c("score16","evaluate17","metrics17","paired17","mc17","recalc17"),file=helper,
+     envir=environment(),control=c("keepInteger","keepNA","showAttributes","digits17"))
+env <- new.env(parent=as.environment("package:stats"))
+sys.source(helper,envir=env)
+db <- file.path(out,"robustness.rds")
+saveRDS(list(version=id,tables=tables,panel=panel),db,compress=FALSE)
+stored <- readRDS(db)
+stopifnot(identical(stored$tables,tables))
+err <- vapply(seq_len(nrow(tables$scores)),function(i) {
+  z <- tables$scores[i,]
+  x <- env$recalc17(stored$panel,z$id,z$year,z$method,z$target)
+  max(abs(colMeans(x)-unlist(z[colnames(x)])))
+},0)
+stopifnot(max(err)<1e-8)
+csv <- file.path(out,paste0(names(tables),".csv"))
+for (i in seq_along(csv)) write.csv(tables[[i]],csv[i],row.names=FALSE)
+info <- file.path(out,"session.txt")
+writeLines(c(paste("Helper SHA256",sha(helper)),paste("Maximum score replay error",max(err)),
+             capture.output(sessionInfo())),info)
+paths17 <- c(csv,db,info)
+writeLines(paste(vapply(paths17,sha,""),basename(paths17),sep="  "),file.path(out,"SHA256SUMS"))
+tab <- function(x)knitr::kable(x,format="html",digits=3,row.names=FALSE)
+```
+
+## Which changes matter most?
+
+The same early FIX data support two distinct year 5 means. In the paired simulations, the trajectories agree through year 3, yet the two year 5 means differ by `r round(diff(rev(unlist(tables$twins[1,c("plateau","delayed")]))),2)` IU/dL. The second experiment changes the external donor alone. Within-product predictions stay fixed while the cross-product prediction loses accuracy.
+
+
+```{r plot, fig.width=10, fig.height=4.2, dpi=140}
+par(mfrow=c(1,2),mar=c(4,4.1,3,1),las=1,bty="l",col.axis="#324c5d",
+    fg="#91a7b0",col.main="#183b4a",cex.axis=.88)
+pal <- c("#11766b","#c3582e")
+u <- seq(1,7,by=.05)
+tw <- tables$twins
+a <- curve13(ctrl,g,u)
+b <- curve13(subset(sc,stress=="late_drop"),g,u)
+plot(u,a,type="n",ylim=c(0,max(a)+2),ylab="",xlab="Year",main="Shared history through year 3")
+abline(h=seq(0,30,10),col="#edf1f4")
+abline(v=ctrl$origin,col="#7b919e",lty=2)
+lines(u,a,col=pal[1],lwd=3)
+lines(u[u>=3],b[u>=3],col=pal[2],lwd=3)
+points(tw$year,tw$median_avg,pch=19,col="#19374c")
+legend("bottomleft",c("Plateau","Late decline","Mean predicted median"),
+       col=c(pal,"#19374c"),lty=c(1,1,NA),pch=c(NA,NA,19),lwd=2,bty="n",cex=.79)
+mtext("IU/dL",side=2,line=2.5,las=0)
+don <- subset(primary,stress%in%c("control","donor_conflict"))
+lab <- c("Same product","Regularized","Independent","Cross-product")
+order17 <- c("same","regularized","independent","cross")
+points17 <- function(s) {
+  z <- subset(don,stress==s)
+  z$rmse[match(order17,z$method)]
+}
+x <- points17("control")
+y <- points17("donor_conflict")
+par(mar=c(4,7.6,3,1))
+plot(x,4:1,ylim=c(.4,4.6),xlim=range(x,y)+c(-.07,.08),type="n",yaxt="n",
+     ylab="",xlab="Year 5 RMSE (IU/dL)",main="Changing the external donor")
+axis(2,at=4:1,labels=lab,tick=FALSE,cex.axis=.8)
+segments(x,4:1+.07,y,4:1-.07,col="#9cb4b7",lwd=2)
+points(x,4:1+.07,pch=19,col=pal[1],cex=1.2)
+points(y,4:1-.07,pch=17,col=pal[2],cex=1.2)
+legend("topright",legend=c("Similar","Opposed"),col=pal,pch=c(19,17),bty="n",cex=.82)
+```
+
+
+Both panels use synthetic data. The left panel compares the generating means with the average of the regularized predictive medians. The right panel holds the target and same-product cohorts fixed. All activity measures use IU/dL.
+
+## Prediction target and design
+
+Each of 16 Stage 13 stress settings contributes 1,000 simulations. A common Stage 16 control contributes 1,000 paired reference datasets. Each dataset contains three cohorts of 55 people, two assays and a reference cohort A1. The primary target is the year 5 population mean for A1 under the reference assay. Years 7 and 10 assess longer extrapolation. The annual setting has a separate reported outcome. All fitting and weight selection end at year 3.
+
+Regularized stacking uses five rolling validation dates within training for visit data. Equal weights average the 13 candidates. Static denotes the Stage 16A fixed blend of 25% equal weights and 75% square-root evidence weights across curve families. The independent, same and cross comparisons hold the five family weights equal and change the donor. The model combines a log-scale summary likelihood, an integrated assay offset, 21 shape settings and five trajectory families. The Stage 16 finite-grid Bayesian engine approximates each final predictive distribution by matching the first two log-scale moments. No new Stan chains enter this analysis.
+
+### Performance across 15 visit-based stress settings
+
+The average gives each stress setting equal weight, excluding the control and annual setting. Lower RMSE and continuous ranked probability score (CRPS) favor more accurate forecasts. Coverage is a percentage for nominal 95% intervals. RMSE uses the predictive median as in Stage 16. A smaller width helps when coverage is adequate. The two count columns compare each method against equal weights. Differences below subtract equal weights. Monte Carlo standard errors (MCSE) preserve replicate pairing across settings, with a delta approximation for RMSE.
+
+```{r comparison}
+tab(tables$comparison)
+tab(subset(tables$joint,measure%in%c("rmse","crps","width","coverage")))
+```
+
+Regularized stacking reduces width and improves CRPS in many settings. Large losses under heavy tails, low activity mass and restart substitution explain the small average CRPS advantage for equal weights. The fixed blend is a comparator here. The frequency of stress settings in practice is unknown.
+
+```{r scenarios}
+tab(reg[c("stress","truth","bias","rmse","coverage","coverage_se","width","crps")])
+tab(subset(tables$versus_equal,year==5 & target=="population" & method=="regularized",
+           select=c(stress,delta_rmse,delta_rmse_se,crps,crps_se,width)))
+```
+
+### What an unseen trajectory change costs
+
+For any single point prediction shared by the two trajectories, at least one absolute error must reach half the distance between their means. The bound applies to each paired prediction under this design. The two targets require different future assumptions even with complete individual histories. In contrast, flexible denotes a slope change already present in training.
+
+```{r trajectories}
+tab(tables$twins)
+tab(subset(pop,method=="regularized" & stress%in%c("flexible","heavy_tail","control"),
+           select=c(stress,year,rmse,coverage,width,tail_p95,above_two)))
+```
+
+Tail_p95 is the 95th percentile across replicates of the upper interval endpoint divided by the predictive median. Above_two is the percentage exceeding two. This diagnostic describes extrapolation spread.
+
+## Missingness and the meaning of a reported mean
+
+MCAR uses dropout independent of activity. MAR depends on prior observed activity. MNAR depends on current latent activity. LOCF carries the last observation forward. Restart substitutes 1 IU/dL after an activity-dependent event. Observed and reported give mean counts before and after substitutions. The population target retains the full generating cohort. The reported target is the realized sample mean after selection or substitution, with a Stage 16 sampling variance and log-bias adjustment. The two prediction errors therefore use different outcomes and predictive distributions.
+
+```{r missing}
+miss <- c("control","MCAR","MAR","MNAR","LOCF","restart","unequal_n")
+tab(subset(tables$availability,year==5 & stress%in%miss))
+tab(subset(tables$scores,year==5 & method=="regularized" & stress%in%miss,
+           select=c(stress,target,truth,median_avg,bias,rmse,coverage)))
+```
+
+The stress test retains the nominal covariance bank for 55 people. The results describe the original forecasting rule under changing denominators. They do not estimate performance after modeling dropout. For true zeros, the analysis keeps zero observations and uses the mean and SD block because quartile logs need positive inputs. The low-limit rule replaces values below 3 with 1.5.
+
+## Information in paired patient histories
+
+This separate point-prediction comparison uses the same A1 reference observations in both arms. A Gaussian working model uses common visit SDs, positive baseline level, equal family priors, the same curve grid and lag correlation 0.5 raised to the elapsed years. The aggregate arm uses visit means and nested sample sizes. The IPD likelihood also uses the previous mean among those retained at the next visit. Under complete balanced reporting the two likelihoods agree up to a parameter-independent factor. Under dropout, patient pairing supplies an additional summary. The complete oracle uses the simulated uncensored series before substitution.
+
+```{r pairedpatients}
+tab(subset(tables$ipd,target=="population" & stress%in%miss,
+           select=c(stress,format,bias,rmse,delta_rmse,delta_rmse_se)))
+```
+
+The comparison isolates the data format within this working model. Paired histories reduce RMSE under selection, with residual bias under MNAR. An oracle is unavailable in an empirical study.
+
+## Assay drift and donor conflict
+
+The second assay follows a power of 0.75 and a multiplicative time factor of exp(0.035 times years since year 1). A paired diagnostic removes this time factor alone. Positive bias differences indicate upward displacement. The smaller RMSE for regularized stacking under drift reflects an offset to existing downward bias. Reference-only sensitivity drops the second assay in all three cohorts.
+
+```{r assays}
+tab(subset(drift,year==5,select=c(method,flat_bias,drift_bias,flat_rmse,drift_rmse,delta_rmse,delta_rmse_se)))
+tab(subset(tables$sensitivity,year==5 & mode=="ref",select=c(stress,method,rmse,cover,delta_rmse,delta_rmse_se)))
+```
+
+The opposed donor rises by 0.16 on the log scale per year. Positive excess MSE relative to the independent arm defines negative transfer for the direct borrowing comparison. Worse_pct counts replicates with greater squared error. Regularized, static and equal rows change both the model mix and borrowing weights.
+
+```{r donor}
+tab(subset(tables$versus_independent,stress%in%c("control","donor_conflict") &
+           target=="population" & year==5,select=c(stress,method,delta_rmse,delta_rmse_se,mse,mse_se,worse_pct)))
+```
+
+## Annual reporting and numerical sensitivity
+
+Annual activity averages patient geometric means over four quarterly measurements. Each observation window ends at the named year. Predictions use the average log curve over the same four times. The matched point series uses the last quarter alone. Both designs train on years 2 and 3, with no internal validation date and equal fallback weights. The two errors below refer to their own reported outcomes. Their difference includes the effect of changing the target.
+
+```{r windows}
+tab(subset(tables$annual,method=="equal",select=c(year,window_mean,point_mean,window_rmse,point_rmse,delta_rmse,delta_rmse_se)))
+```
+
+Narrow and broad multiply trajectory prior standard deviations by 0.75 and 1.25. The fine check changes the outer integration order from 5 to 7 on the first 100 replicates per setting. Inner folds retain the original integration order. Differences compare each variant with its matching default fit. This check measures sensitivity to resolution.
+
+```{r sensitivity}
+tab(subset(tables$sensitivity,method=="regularized" & year==5 & mode!="ref",
+           select=c(stress,mode,reps,delta_rmse,delta_rmse_se,mean_abs_shift,cover)))
+```
+
+## Reproduction
+
+Run from the project root or Rmd directory with the matching Stage 09, 10, 13, 16 and 16A R helpers and completed Stage 13, 16 and 16A outputs. Use digest, matrixStats, knitr and rmarkdown. Windows uses serial execution. On Unix set workers to one for serial execution. Caches are optional. The exported R helper recalculates scores from the saved panel. Run the following from the project root.
+
+```{r usage,eval=FALSE}
+id <- "v1"
+source(file.path("R",paste0("17_robustness_",id,".R")))
+db <- readRDS(file.path("data","interim","17_simulation_robustness",id,"robustness.rds"))
+metrics17(recalc17(db$panel,"S17_002",5,"regularized"))
+```
+
+```{r checks}
+tab(tables$run_summary)
+```
+
+First and last replicate checks use the original patient-level generator. Perturbing future measurements leaves training data unchanged. The matched Stage 16 replay checks five common rules for three horizons and two targets. The saved panel reproduces all score rows with a maximum absolute difference of `r signif(max(err),3)`. Table files include paired changes from control, the independent rule and equal weights. In each paired table, score columns give differences. MCSE describes repeated simulation conditional on these scenarios and covariance banks.

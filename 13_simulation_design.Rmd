@@ -1,0 +1,951 @@
+---
+title: "DURA-GT | Simulation design and synthetic cohorts"
+subtitle: "Stage 13 | Generator qualification for Stages 14 to 17"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+    self_contained: true
+params:
+  snapshot: "v1"
+  seed: 130421
+  pilot: 4
+  fast: 2000
+  bayes: 1000
+  check_n: 100000
+  workers: 3
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+## 1. Prediction question and evidence boundary
+
+How accurately do early aggregate reports predict a future trial mean? The primary
+task learns from years 1 through 3 and predicts the reference assay mean at year 5.
+The median and proportion at or above 5 IU/dL are separate distribution targets.
+Other thresholds are 3, 10 and 40 IU/dL. Year 10 is an extrapolation stress test.
+
+The following early measurements provide scale checks. Synthetic values use IU/dL.
+The generator reads no late clinical measurements, previous posterior draws or
+estimated stacking weights. The report includes pilot checks. Performance estimates
+require the production studies in Stages 14 to 17. Run from the project Rmd folder
+after Stage 12. The notebook requires R, digest, knitr, rmarkdown and Pandoc.
+
+```{r setup,echo=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+input <- knitr::current_input(dir=TRUE)
+if (!length(input) || !nzchar(input)) {
+  active <- tryCatch(rstudioapi::getSourceEditorContext()$path,error=function(e) NULL)
+  candidates <- c(active,file.path(c(".","Rmd","../Rmd"),"13_simulation_design.Rmd"))
+  input <- candidates[file.exists(candidates) & grepl("^13_simulation.*[.]Rmd$",basename(candidates))][1]
+  if (is.na(input) && interactive()) input <- file.choose()
+  params <- rmarkdown::yaml_front_matter(input)$params
+}
+input <- normalizePath(input,mustWork=TRUE)
+root <- dirname(input)
+while (!dir.exists(file.path(root,"data","interim","12_predictive_stacking"))) {
+  if (root==dirname(root)) stop("Save the notebook in the project Rmd folder.")
+  root <- dirname(root)
+}
+path <- function(...) file.path(root,...)
+id <- params$snapshot
+stopifnot(id=="v1")
+sha <- function(f) digest::digest(file=f,algo="sha256")
+stage <- function(k) path("data","interim",k,id)
+out <- stage("13_simulation_design")
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+tab <- function(x)knitr::kable(x,format="html",digits=5,row.names=FALSE)
+verified <- function(key,name) {
+  d <- stage(key)
+  sums <- readLines(file.path(d,"SHA256SUMS"))
+  f <- file.path(d,name)
+  stopifnot(identical(sha(f),substr(sums[trimws(substring(sums,65))==name],1,64)))
+  f
+}
+s12 <- "12_predictive_stacking"
+meta_file <- verified(s12,"manifest.csv")
+status_file <- verified(s12,"run_summary.csv")
+m <- read.csv(meta_file)
+stat <- read.csv(status_file)
+v <- setNames(stat$value,stat$item)
+stopifnot(v["Refits"]==v["Passed"],v["Late outcomes scored"]==0)
+engines <- path("R",paste0(c("09_aggregate_likelihood","10_trajectory","11_hierarchical","12_stacking"),"_",id,".R"))
+stopifnot(all(vapply(engines,sha,"")==m$sha256[match(basename(engines),m$file)]))
+for (f in engines) source(f,local=TRUE)
+anchor_file <- verified("06A_validation_cohort_review","year3_inputs.csv")
+anchor <- subset(read.csv(anchor_file),scenario=="elapsed_screen")
+stopifnot(all(anchor$visit%in%c("M6","M12","M18","M24","W52")),all(anchor$mean>0))
+anchor$cv <- anchor$sd/anchor$mean
+tab(anchor[c("trial","visit","n","mean","cv")])
+stopifnot(params$pilot>=2,params$fast>=2000,params$fast<=5000,params$bayes>=1000,
+          params$check_n>=50000,params$workers>=1,params$seed>0)
+```
+
+## 2. Design and replication budget
+
+Each row below counts generative settings. Different methods and reporting masks
+use the same patients within each replicate. A replicate is the independent
+unit for performance comparisons. The number of model fits will exceed the number
+of datasets when fitting multiple candidates or rolling origins.
+
+```{r design}
+expand <- function(...) expand.grid(...,KEEP.OUT.ATTRS=FALSE,stringsAsFactors=FALSE)
+ns <- c(10L,30L,55L,132L)
+types <- c("FVIII","FIX")
+shapes <- paste0("M",0:3)
+cors <- c(0,.3,.6,.9)
+base <- data.frame(factor_type="FIX",n=55L,law="Lognormal",low=0,cv=.65,
+  start_mean=30,trajectory="M2",rho=.6,origin=3,schedule="dense",
+  assay="fixed",overlap=1,noise=.30,missing="complete",report="raw",
+  donor="similar",stress="none",stringsAsFactors=FALSE)
+block <- function(a,stage,tier) {
+  b <- base[rep(1L,nrow(a)),,drop=FALSE]
+  stopifnot(all(names(a)%in%names(b)))
+  b[names(a)] <- a
+  data.frame(stage,tier,b,row.names=NULL)
+}
+# Four distribution settings crossed with three high-component CVs.
+a <- expand(n=ns,law=c("Lognormal","Gamma","Mix10","Mix25"),cv=c(.35,.75,1.4),
+            start_mean=c(8,30),schedule="single",origin=1,assay="reference")
+a$low <- ifelse(a$law=="Mix10",.10,ifelse(a$law=="Mix25",.25,0))
+a$law[a$low>0] <- "Mixture"
+b <- expand(factor_type=types,n=ns,assay=c("null","fixed","heterogeneous"),
+            overlap=c(0,.5,1),noise=c(.15,.55),schedule="single",origin=1)
+core <- expand(factor_type=types,trajectory=shapes,origin=c(2,3,5),schedule=c("sparse","dense"))
+core <- subset(core,factor_type=="FIX" | origin==3)
+fast <- subset(expand(factor_type=types,trajectory=shapes,n=ns,rho=cors),
+               !(n==base$n & rho==base$rho))
+stress <- c("flexible","late_drop","heavy_tail","gamma","low_mass","true_zero",
+            "lloq","MCAR","MAR","MNAR","LOCF","restart","unequal_n",
+            "donor_conflict","nonlinear","annual")
+special <- base[rep(1,length(stress)),]
+special$stress <- stress
+edit <- function(key,field,value) special[special$stress==key,field] <<- value
+edit("flexible","trajectory","M4")
+edit("late_drop","trajectory","Delayed")
+edit("heavy_tail","cv",1.6)
+edit("gamma","law","Gamma")
+edit("low_mass","law","Mixture")
+edit("low_mass","low",.25)
+edit("true_zero","law","Zero")
+edit("true_zero","low",.10)
+edit("lloq","report","half_limit")
+for (q in c("MCAR","MAR","MNAR","LOCF","restart","unequal_n")) edit(q,"missing",q)
+edit("donor_conflict","donor","opposed")
+edit("nonlinear","assay","nonlinear")
+edit("annual","schedule","quarterly")
+sc <- rbind(block(a,14,"fast"),block(b,15,"fast"),block(fast,16,"fast"),
+            block(core,16,"bayes"),block(special,17,"bayes"))
+sc$start_mean[sc$factor_type=="FVIII"] <- 24
+sc$cv[sc$factor_type=="FVIII"] <- 1.1
+sc$id <- sprintf("S%d_%03d",sc$stage,ave(seq_len(nrow(sc)),sc$stage,FUN=seq_along))
+sc$target <- ifelse(sc$tier=="fast",params$fast,params$bayes)
+sc$horizon <- ifelse(sc$stage<=15,1,ifelse(sc$origin==5,7,5))
+sc$assays <- ifelse(sc$stage==14,1L,2L)
+sc$cohorts <- ifelse(sc$stage==14,1L,ifelse(sc$stage==15,2L,3L))
+ctrl <- with(sc,which(stage==16 & tier=="bayes" & factor_type=="FIX" &
+                      origin==3 & schedule=="dense" & trajectory=="M2"))
+stopifnot(length(ctrl)==1L,!anyDuplicated(sc$id),!anyDuplicated(sc[names(base)]),
+          sum(sc$tier=="bayes")<=48,all(sc$origin[sc$stage>=16]<sc$horizon[sc$stage>=16]))
+sc$control <- ifelse(sc$stage==17,sc$id[ctrl],NA_character_)
+sc$stream <- ifelse(sc$stage==17,ctrl,seq_len(nrow(sc)))
+sc$coverage_mcse <- sqrt(.95*.05/sc$target)
+cfg <- list(cuts=c(3,5,10,40),limit=3,low_cap=3,rate=.18,plateau=.45,gap=.65,
+  slope=-.08,change=-.15,knot=1,late_rate=.38,fixed_ratio=1.5,dropout=.25,
+  restart_value=1,product_level=c(1,.8,1.15),product_rate=c(1,1.12,.85),
+  visit=list(single=1,sparse=c(1,2,3,4,5,6,7,10),
+             dense=c(1,1.25,1.5,1.75,2,2.5,3,4,5,6,7,10),
+             quarterly=c(seq(1,7,.25),10)),bands=c(0,3,5,10,40,Inf))
+budget <- aggregate(cbind(scenarios=rep(1,nrow(sc)),datasets=sc$target)~stage+tier,sc,sum)
+tab(budget)
+```
+
+### Stage 14. Reconstruction and partial identification
+
+The 96 settings cross four sample sizes (10, 30, 55 and 132), two arithmetic means
+(8 and 30), three high-component coefficients of variation (0.35, 0.75 and 1.40)
+and four shapes (lognormal, Gamma, 10% and 25% low-component mixtures).
+A reference sample has five summaries, four cumulative counts and five disjoint
+bands. Means with SD, quartiles, joint summaries and counts are separate views.
+Apply unrounded, one-decimal and integer views to the same summaries.
+Check bounds against the matching finite-sample proportions. Evaluate population
+probabilities against their own truth. Keep same-sample counts outside the
+likelihood when used for evaluation.
+
+### Stage 15. Assay transport
+
+The 144 settings cross two factor classes, four sample sizes per method, three
+assay patterns, three overlaps and two noise levels. A1 and B1 represent distinct
+products. The reference measurement uses CSA for FVIII and OSA for FIX. The test
+method is a synthetic OSA channel. The null ratio is 1, the fixed ratio 1.5.
+Heterogeneous ratios are 1.35 for FVIII or 1.8 for FIX on product A and 0.85 on B.
+The overlap is the nearest integer to 0%, 50% or 100% of the assay sample size.
+Hold out both measurements of a product from calibration when assessing transport.
+
+### Stage 16. Trajectory prediction
+
+The fast block varies sample size and annual latent correlation within each
+factor and M0 to M3. The eight shared baseline settings are evaluated in the
+Bayesian block, leaving 120 additional fast settings. The 32 Bayesian settings
+cover both schedules and all four trajectories at the primary origin in both
+factors, plus FIX at years 2 and 5. Use matched subsets for contrasts.
+The origin 5 analysis is a separate simulated exercise for year 7.
+
+A1 is the recipient, A2 a second cohort on product A and B1 a cohort on product B.
+Compare independent estimation, same-product borrowing and within-factor
+cross-product borrowing. Do not share weights across factors. Keep M0 once.
+Estimate weights on earlier inner folds only. If no internal scores exist,
+report a prespecified equal-weight fallback, identifying the lack of learned
+weights. Use the same outer test data for all strategies. Monitor negative
+transfer and compare including versus excluding M4.
+
+### Stage 17. Robustness and IPD benchmark
+
+Sixteen scenarios vary one aspect of the FIX plateau control. They cover M4,
+a delayed decline, high dispersion, Gamma, a low component, true zeros, a reporting
+floor, three dropout mechanisms, last observation carried forward, replacement
+after restart, unequal assay denominators, a conflicting donor, nonlinear assay
+drift and annual summaries. The scenarios reuse the control random stream.
+Annual windows use a different time grid and require a separate comparison.
+Compare IPD and aggregate fits with the same reported measurements. Keep the
+unobserved complete values for an explicitly labeled oracle analysis.
+
+```{r engine,include=FALSE}
+# Each scenario has separate pilot, production and replacement streams.
+with_seed13 <- function(seed,expr) {
+  old <- RNGkind()
+  saved <- get0(".Random.seed",envir=.GlobalEnv,inherits=FALSE)
+  on.exit({
+    do.call(RNGkind,as.list(old))
+    if (is.null(saved)) rm(".Random.seed",envir=.GlobalEnv)
+    else assign(".Random.seed",saved,envir=.GlobalEnv)
+  })
+  RNGkind("L'Ecuyer-CMRG","Inversion","Rejection")
+  if (length(seed)==1L) set.seed(seed) else assign(".Random.seed",seed,envir=.GlobalEnv)
+  force(expr)
+}
+streams13 <- function(seed,n) with_seed13(seed,{
+  x <- get(".Random.seed",envir=.GlobalEnv)
+  v <- matrix(0L,7L,n*3L)
+  for (i in seq_len(ncol(v))) {
+    v[,i] <- x
+    x <- parallel::nextRNGStream(x)
+  }
+  array(v,c(7L,n,3L),dimnames=list(NULL,NULL,c("pilot","production","reserve")))
+})
+seed13 <- function(plan,id,replicate,phase="production") {
+  j <- match(id,plan$scenarios$id)
+  stopifnot(length(j)==1,!is.na(j),length(phase)==1,phase%in%dimnames(plan$streams)[[3]],
+            length(replicate)==1,is.finite(replicate),replicate>=1,replicate==floor(replicate))
+  limit <- if (phase=="pilot") plan$pilot else plan$scenarios$target[j]
+  stopifnot(replicate<=limit)
+  u <- plan$streams[,plan$scenarios$stream[j],phase]
+  for (k in seq_len(replicate-1L)) u <- parallel::nextRNGSubStream(u)
+  u
+}
+# Annual elapsed time starts at the first post-infusion year.
+curve13 <- function(s,g,year,cohort=1L) {
+  t <- year-1
+  rate <- g$rate*g$product_rate[cohort]
+  m <- g$product_level[cohort]*s$start_mean
+  p <- g$plateau
+  if (cohort==3 && s$donor=="opposed") return(m*exp(.16*t))
+  plateau <- p+(1-p)*exp(-rate*t)
+  m*switch(s$trajectory,M0=rep(1,length(t)),M1=exp(-rate*t),M2=plateau,
+    M3=exp(-rate*t)*(p+(1-p)*exp(-g$gap*t)),
+    M4=exp(g$slope*t+g$change*pmax(0,t-g$knot)),
+    Delayed=plateau*exp(-g$late_rate*pmax(0,year-3)),stop("Unknown trajectory"))
+}
+# Parameterize each distribution by its full arithmetic mean.
+law13 <- function(s,g,mu) {
+  cap <- if (s$law=="Mixture") pmin(g$low_cap,.6*mu) else 0*mu
+  active <- (mu-s$low*cap/2)/(1-s$low)
+  v <- log1p(s$cv^2)
+  list(p=s$low,cap=cap,high=active,logmean=log(active)-v/2,logsd=sqrt(v),
+       shape=1/s$cv^2,gamma=s$law=="Gamma")
+}
+cdf13 <- function(x,d) {
+  high <- if (d$gamma) pgamma(x,d$shape,scale=d$high/d$shape) else plnorm(x,d$logmean,d$logsd)
+  low <- ifelse(d$cap+0*x>0,pmin(1,pmax(0,x/pmax(d$cap,1e-99))),as.numeric(x>=0))
+  (1-d$p)*high+d$p*low
+}
+quant13 <- function(u,d) {
+  u <- pmin(1-1e-14,pmax(1e-14,u))
+  q <- pmax(0,(u-d$p)/(1-d$p))
+  x <- if (d$gamma) qgamma(q,d$shape,scale=d$high/d$shape) else qlnorm(q,d$logmean,d$logsd)
+  if (any(d$cap>0)) {
+    a <- 0*x
+    b <- d$cap+0*x
+    for (i in 1:36) {
+      mid <- (a+b)/2
+      lt <- cdf13(mid,d)<u
+      a[lt] <- mid[lt]
+      b[!lt] <- mid[!lt]
+    }
+    x <- ifelse(x<d$cap,(a+b)/2,x)
+  }
+  x
+}
+moment13 <- function(d,k) {
+  high <- if (d$gamma) exp(lgamma(d$shape+k)-lgamma(d$shape))*(d$high/d$shape)^k else
+    exp(k*d$logmean+(k*d$logsd)^2/2)
+  (1-d$p)*high+d$p*d$cap^k/(k+1)
+}
+assay13 <- function(s,g,j,method,year) {
+  b <- if (method==1) 1 else switch(s$assay,null=1,fixed=g$fixed_ratio,
+    heterogeneous=if (j==3) .85 else if (s$factor_type=="FIX") 1.8 else 1.35,
+    nonlinear=1.35*exp(.035*(year-1)),stop("Unknown assay"))
+  power <- if (s$assay=="nonlinear" && method==2) .75 else 1
+  list(scale=b*10^(1-power),power=power)
+}
+truth13 <- function(s,g,j,m,year) {
+  mu <- curve13(s,g,year,j)
+  d <- law13(s,g,mu)
+  a <- assay13(s,g,j,m,year)
+  avg <- a$scale*moment13(d,a$power)
+  med <- a$scale*quant13(.5,d)^a$power
+  sd <- sqrt(pmax(0,a$scale^2*moment13(d,2*a$power)-avg^2))
+  out <- data.frame(year,latent_mean=mu,mean=avg,sd,median=med,ratio=avg/mu)
+  for (cut in g$cuts) out[[paste0("ge",cut)]] <- 1-cdf13((cut/a$scale)^(1/a$power),d)
+  out
+}
+# Irregular-time Gaussian copula. Independent assay processes share the biological path.
+ar13 <- function(n,time,rho) {
+  x <- matrix(rnorm(n*length(time)),n)
+  for (i in seq_along(time)[-1]) {
+    r <- rho^(time[i]-time[i-1])
+    x[,i] <- r*x[,i-1]+sqrt(1-r^2)*x[,i]
+  }
+  x
+}
+bind13 <- function(x) {
+  out <- do.call(rbind,unname(x))
+  rownames(out) <- NULL
+  out
+}
+```
+
+
+```{r plan,include=FALSE}
+plan <- list(version=id,scenarios=sc,config=cfg,seed=params$seed,pilot=params$pilot,
+             streams=streams13(params$seed,nrow(sc)))
+stopifnot(identical(seed13(plan,sc$id[ctrl],1),seed13(plan,sc$id[sc$stress=="late_drop"],1)))
+```
+
+
+```{r generate,include=FALSE}
+cohort13 <- function(s,g,j) {
+  time <- g$visit[[s$schedule]]
+  nt <- length(time)
+  paired <- round(s$n*s$overlap)
+  n <- if (s$assays==1) s$n else 2*s$n-paired
+  ids <- seq_len(n)
+  cohort <- c("A1","A2","B1")[j]
+  product <- substr(cohort,1,1)
+  methods <- if (s$factor_type=="FVIII") c("CSA/reference","OSA/test") else
+    c("OSA/reference","OSA/test")
+  bio <- ar13(n,time,s$rho)
+  law <- law13(s,g,rep(curve13(s,g,time,j),each=n))
+  latent <- matrix(quant13(pnorm(c(bio)),law),n)
+  y <- lapply(seq_len(s$assays),function(m) {
+    err <- ar13(n,time,s$rho)
+    u <- pnorm(c(sqrt(1-s$noise^2)*bio+s$noise*err))
+    a <- assay13(s,g,j,m,rep(time,each=n))
+    matrix(a$scale*quant13(u,law)^a$power,n)
+  })
+  # Dropout is monotone. MAR depends on the last observed reference.
+  # MNAR depends on current latent activity. Restart is a distinct event.
+  uniforms <- matrix(runif(n*nt),n)
+  stopped <- matrix(FALSE,n,nt)
+  for (k in seq_len(nt)[-1]) {
+    gap <- time[k]-time[k-1L]
+    z <- switch(s$missing,MAR=log(15/pmax(.1,y[[1]][,k-1L])),
+                MNAR=log(15/pmax(.1,latent[,k])),0)
+    hazard <- plogis(qlogis(1-(1-g$dropout)^.25)+z)
+    if (s$missing=="restart") hazard <- ifelse(y[[1]][,k-1L]<10,.60,.03)
+    if (s$missing%in%c("complete","unequal_n")) hazard <- 0
+    stopped[,k] <- stopped[,k-1L] | uniforms[,k]<1-(1-hazard)^gap
+  }
+  pieces <- lapply(seq_len(s$assays),function(m) {
+    eligible <- if (m==1) ids<=s$n else ids>n-s$n
+    measured <- matrix(eligible,n,nt) & !stopped
+    if (s$missing=="unequal_n" && m==2) measured <- measured & uniforms>.2
+    raw <- y[[m]]
+    blq <- g$limit>raw & s$report=="half_limit" & measured
+    value <- raw
+    value[!measured] <- NA_real_
+    value[blq] <- g$limit/2
+    if (s$missing=="LOCF") for (k in seq_len(nt)[-1]) {
+      ix <- stopped[,k] & eligible
+      value[ix,k] <- value[ix,k-1L]
+    }
+    if (s$missing=="restart") value[stopped & eligible] <- g$restart_value
+    key <- paste(cohort,m,seq_len(nt),sep="_")
+    ipd <- data.frame(record=rep(key,each=n),person=rep(paste0(cohort,"_",ids),nt),
+      year=rep(time,each=n),cohort,product,method=methods[m],eligible=rep(eligible,nt),
+      latent=c(latent),complete=c(raw),measured=c(measured),blq=c(blq),
+      stopped=c(stopped),imputed=c(!measured & is.finite(value)),value=c(value))
+    truth <- data.frame(record=key,cohort,product,method=methods[m],truth13(s,g,j,m,time))
+    list(ipd=ipd,truth=truth)
+  })
+  list(ipd=bind13(lapply(pieces,"[[","ipd")),truth=bind13(lapply(pieces,"[[","truth")))
+}
+# Threshold numerators and disjoint bands are stored separately from fit summaries.
+summarize13 <- function(ipd,g) {
+  index <- split(seq_len(nrow(ipd)),factor(ipd$record,levels=unique(ipd$record)))
+  meta <- ipd[match(names(index),ipd$record),c("record","cohort","product","year","method")]
+  fields <- c("n","mean","sd","q1","median","q3","measured","imputed","blq",
+              paste0("ge",g$cuts),paste0("band",seq_len(length(g$bands)-1)))
+  values <- vapply(index,function(i) {
+    v <- ipd$value[i]
+    x <- v[is.finite(v)]
+    c(length(x),if (length(x)) mean(x) else NA_real_,sd(x),
+      quantile(x,c(.25,.5,.75),type=7,names=FALSE),sum(ipd$measured[i]),
+      sum(ipd$imputed[i]),sum(ipd$blq[i]),vapply(g$cuts,function(t)sum(x>=t),0),
+      tabulate(findInterval(x,g$bands),nbins=length(g$bands)-1))
+  },numeric(length(fields)))
+  colnames(values) <- NULL
+  z <- cbind(meta,setNames(as.data.frame(t(values)),fields))
+  rownames(z) <- NULL
+  z$trial <- paste0("Synthetic_",z$product)
+  z$family <- z$cohort
+  z$block <- z$cohort
+  z$unit <- "IU_dL"
+  z$source <- "Simulation"
+  z$annual <- FALSE
+  eligible <- is.finite(ipd$value)
+  pairs <- duplicated(ipd[c("person","year")]) & eligible
+  first <- match(paste(ipd$person,ipd$year),paste(ipd$person,ipd$year))
+  both <- pairs & eligible[first]
+  k <- paste(z$cohort,z$year)
+  overlap <- table(paste(ipd$cohort[both],ipd$year[both]))
+  z$paired <- as.integer(overlap[k])
+  z$paired[is.na(z$paired)] <- 0L
+  z
+}
+# Quarterly values form within-person geometric means over (year-1,year].
+annual13 <- function(ipd,g) {
+  a <- subset(ipd,year>1 & year<=7)
+  a$year <- ceiling(a$year)
+  v <- aggregate(value~cohort+product+person+method+year,a,function(x) {
+    stopifnot(length(x)==4,all(x>0))
+    exp(mean(log(x)))
+  })
+  v$record <- paste(v$cohort,v$method,v$year,"annual",sep="_")
+  v$measured <- TRUE
+  v$imputed <- v$blq <- FALSE
+  z <- summarize13(v,g)
+  z$annual <- TRUE
+  z$window_start <- z$year-1
+  z$window_end <- z$year
+  z
+}
+simulate13 <- function(plan,id,replicate=1L,phase="production") {
+  seed <- seed13(plan,id,replicate,phase)
+  s <- plan$scenarios[match(id,plan$scenarios$id),]
+  g <- plan$config
+  sides <- switch(as.character(s$cohorts),"1"=1L,"2"=c(1L,3L),"3"=1:3)
+  x <- with_seed13(seed,lapply(sides,function(j)cohort13(s,g,j)))
+  ipd <- bind13(lapply(x,"[[","ipd"))
+  truth <- bind13(lapply(x,"[[","truth"))
+  z <- summarize13(ipd,g)
+  stopifnot(identical(truth$record,z$record))
+  list(id=id,replicate=replicate,phase=phase,seed=seed,design=s,ipd=ipd,
+       truth=truth,summary=z,annual=if (s$schedule=="quarterly") annual13(ipd,g))
+}
+```
+
+
+```{r interface,include=FALSE}
+# Publish one summary view at a time. The full data stay with the evaluator.
+report13 <- function(x,view="joint",digits=NULL,annual=FALSE) {
+  z <- if (annual) x$annual else x$summary
+  stopifnot(is.data.frame(z),view%in%c("mean","quartiles","joint","counts"))
+  ids <- c("record","trial","family","cohort","product","source","year","method",
+           "unit","n","block","annual")
+  if (annual) ids <- c(ids,"window_start","window_end")
+  if (view=="counts") return(z[c(ids,grep("^band",names(z),value=TRUE))])
+  cols <- c("mean","sd","q1","median","q3")
+  if (view=="mean") z[c("q1","median","q3")] <- NA_real_
+  if (view=="quartiles") z[c("mean","sd")] <- NA_real_
+  if (!is.null(digits)) z[cols] <- lapply(z[cols],round,digits=digits)
+  z[c(ids,cols)]
+}
+# The adapter returns data available to the fitting procedure only.
+train13 <- function(x,origin=x$design$origin,horizon=x$design$horizon,
+                    view="joint",digits=NULL,exclude_product=NULL,exclude_method=NULL,
+                    annual=FALSE,ipd=FALSE) {
+  stopifnot(length(origin)==1,length(horizon)==1,is.finite(origin),is.finite(horizon),
+            origin<horizon,origin<=x$design$origin,x$design$stage>=16)
+  keep <- function(z) z$year<=origin & !z$product%in%exclude_product & !z$method%in%exclude_method
+  if (ipd) {
+    stopifnot(!annual)
+    a <- x$ipd
+    return(a[keep(a) & a$eligible,c("record","person","year","cohort","product","method",
+                                   "measured","blq","imputed","value")])
+  }
+  z <- report13(x,view,digits,annual)
+  z <- z[keep(z),]
+  stopifnot(nrow(z)>0,all(z$year<=origin),!anyDuplicated(z$record))
+  if (view=="counts") return(z)
+  split_z <- split(z,z$cohort)
+  lapply(split_z,function(a) {
+    ref <- unique(a$method[endsWith(a$method,"/reference")])
+    ok <- length(ref)==1 && length(unique(a$year))>=2 && all(a$n>=2)
+    q <- as.matrix(a[c("mean","sd","q1","median","q3")])
+    positive <- all(rowSums(is.finite(q))>=1) && all(q[is.finite(q)]>0)
+    list(z=a,origin=origin,horizon=horizon,anchor=min(a$year),reference=ref,
+         source_reviewed=ok && positive && !annual,calendar=FALSE,
+         needs_special_likelihood=!positive || annual)
+  })
+}
+# Retain actual subject overlap for the oracle covariance comparator.
+ids13 <- function(x,records) {
+  person <- match(x$ipd$person,unique(x$ipd$person))
+  idx <- split(person[is.finite(x$ipd$value)],x$ipd$record[is.finite(x$ipd$value)])
+  stopifnot(all(records%in%names(idx)))
+  unname(idx[records])
+}
+target13 <- function(x,year=x$design$horizon) {
+  stopifnot(all(year%in%x$summary$year))
+  if (x$design$stage>=16) stopifnot(all(year>x$design$origin))
+  list(population=x$truth[x$truth$year%in%year,],
+       reported=x$summary[x$summary$year%in%year,])
+}
+# Inner LFO uses two or more earlier visits. An empty history means no learned weights.
+folds13 <- function(x) {
+  stopifnot(x$design$stage>=16)
+  time <- sort(unique(x$summary$year[x$summary$year<=x$design$origin]))
+  i <- which(seq_along(time)>=3L)
+  data.frame(origin=time[i-1L],year=time[i],history=i-3L)
+}
+```
+
+
+```{r metrics,include=FALSE}
+# One independent replicate per row. Keep failed attempts in the input.
+metrics13 <- function(estimate,target,lower,upper,valid=rep(TRUE,length(estimate)),alpha=.05) {
+  stopifnot(length(unique(lengths(list(estimate,target,lower,upper,valid))))==1,
+            alpha>0,alpha<1,is.logical(valid))
+  ok <- !is.na(valid) & valid & is.finite(estimate) & is.finite(target) &
+    is.finite(lower) & is.finite(upper) & lower<=upper
+  n <- sum(ok)
+  if (n<2) stop("Insufficient valid replicates. Retain the failure log.")
+  e <- (estimate-target)[ok]
+  covered <- (target>=lower & target<=upper)[ok]
+  width <- (upper-lower)[ok]
+  interval <- width+2/alpha*(pmax(lower-target,0)+pmax(target-upper,0))[ok]
+  rmse <- sqrt(mean(e^2))
+  m <- cbind(bias=e,mae=abs(e),coverage=as.numeric(covered),width=width,interval_score=interval)
+  data.frame(metric=c(colnames(m),"rmse"),estimate=c(colMeans(m),rmse),
+             mcse=c(apply(m,2,sd)/sqrt(n),if (rmse==0) 0 else sd(e^2)/(2*rmse*sqrt(n))),
+             attempted=length(ok),valid=n,failed=sum(!ok),row.names=NULL)
+}
+# Empirical CRPS for predictive draws on the scale of the observed target.
+crps13 <- function(draws,y) {
+  stopifnot(length(draws)>0,all(is.finite(draws)),length(y)==1,is.finite(y))
+  n <- length(draws)
+  mean(abs(draws-y))-sum((2*seq_len(n)-n-1)*sort(draws))/n^2
+}
+```
+
+## 3. Population truth and observation process
+
+Time is measured from year 1. The reference mean starts at 24 for FVIII and 30
+for FIX in the longitudinal design. The high-component CV is 1.10 or 0.65.
+Factor-specific values are illustrative. Comparison across factor strata
+combines these design differences. The level multipliers for A1, A2 and B1
+are 1, 0.8 and 1.15. Their exponential rates equal 0.18 times 1, 1.12 and 0.85.
+
+M0 is stable. M1 decays exponentially. M2 approaches 45% of the initial mean.
+M3 combines two exponential rates separated by 0.65 with 45% slow mass.
+M4 changes log slope from -0.08 to -0.23 after one elapsed year.
+The delayed trajectory follows M2 through year 3, then incurs an additional
+log decline of 0.38 per year. A conflicting donor instead grows at log rate 0.16.
+
+The low component is uniform from zero to the smaller of 3 and 60% of the
+current mean. A separate zero scenario puts 10% probability at zero.
+The high-component mean preserves the specified full mean. Inverse CDF
+sampling couples repeated measurements through Gaussian ranks. The shared
+biological process and independent measurement processes have correlation
+rho raised to elapsed lag. Each assay rank combines the shared Gaussian
+process with weight sqrt(1 - e^2) and assay noise with weight e. The resulting
+same-time latent correlation is 1 - e^2. The noise loading is 0.15 or 0.55
+in Stage 15 and 0.30 by default elsewhere. These correlations refer to latent
+normals. A monotone power shift with exponent 0.75 and drift in the nonlinear
+scenario has its own analytic moments and threshold probabilities.
+
+MCAR uses 25% cumulative loss over four years. MAR changes the hazard with
+the preceding observed reference. MNAR uses current unobserved activity.
+The LOCF scenario carries the last observed value after dropout. The restart
+scenario substitutes 1 IU/dL from the simulated event. Values below 3 in the
+floor scenario are recorded as 1.5. The annual arm first averages log values
+within each patient over four quarters and then summarizes geometric means
+across patients. It supplies empirical targets only. Never assign a point
+visit truth to an annual summary.
+
+These numeric settings are simulation design choices. They are not estimates
+of a treatment effect or a calibrated probability of clinical events.
+
+## 4. Generator qualification
+
+The pilot checks all settings for matched records, reconciled denominators,
+threshold nesting and valid probabilities. Replacing future summaries by missing
+values must leave training inputs unchanged. Totals below count simulated
+measurements or summaries, not unique patients.
+
+```{r qa}
+check13 <- function(x) {
+  a <- x$ipd
+  z <- x$summary
+  u <- x$truth
+  s <- x$design
+  counts <- as.matrix(z[grep("^band",names(z))])
+  ge <- as.matrix(z[grep("^ge",names(z))])
+  estimates <- as.matrix(u[grep("^ge",names(u))])
+  nr <- ncol(ge)
+  stopifnot(!anyDuplicated(z$record),!anyDuplicated(a[c("person","year","method")]),
+            all(a$complete>=0),all(a$latent>=0),all(a$value>=0,na.rm=TRUE),
+            all(a$measured+a$imputed==is.finite(a$value)),all(z$measured+z$imputed==z$n),
+            all(z$paired<=z$n),all(rowSums(counts)==z$n),all(ge[,1]==z$n-counts[,1]),
+            all(ge[,nr]==counts[,nr+1]),all(ge[,-nr]-ge[,-1]==counts[,2:nr]),
+            all(is.finite(estimates)),all(estimates>=0 & estimates<=1),
+            all(estimates[,-nr]>=estimates[,-1]),all(u$mean>0),all(u$sd>0))
+  ix <- endsWith(u$method,"/reference")
+  stopifnot(max(abs(u$mean[ix]-u$latent_mean[ix]))<1e-9)
+  # Recompute sample sizes and means independently from released values.
+  total <- rowsum(ifelse(is.na(a$value),0,a$value),a$record,reorder=FALSE)
+  stopifnot(all(abs(z$mean[z$n>0]-total[z$n>0,1]/z$n[z$n>0])<1e-9))
+  if (s$stage==15) stopifnot(all(z$paired==round(s$n*s$overlap)),all(z$n==s$n))
+  if (s$stage>=16) {
+    fit <- train13(x)
+    altered <- x
+    altered$summary[altered$summary$year>s$origin,c("mean","sd","n","median","q1","q3")] <- NA
+    altered$truth <- NULL
+    stopifnot(identical(fit,train13(altered)),
+              all(target13(x)$reported$year>s$origin),
+              !any(vapply(fit,function(d)any(grepl("^(ge[0-9]|band)",names(d$z))),TRUE)))
+    if (s$schedule=="quarterly") stopifnot(all(x$annual$window_end==x$annual$year))
+  }
+  c(records=nrow(z),person_assays=nrow(a),reported=sum(z$n),blq=sum(z$blq),
+    imputed=sum(z$imputed),zeros=sum(a$complete==0),empty=sum(z$n==0),
+    withheld=sum(z$year>s$origin))
+}
+pilot13 <- function(i) {
+  key <- sc$id[i]
+  v <- t(vapply(seq_len(plan$pilot),function(k) {
+    z <- simulate13(plan,key,k,"pilot")
+    check13(z)
+  },numeric(8)))
+  data.frame(id=key,replicate=seq_len(nrow(v)),v,row.names=NULL)
+}
+workers <- if (.Platform$OS.type=="windows") 1L else as.integer(params$workers)
+checked <- parallel::mclapply(seq_len(nrow(sc)),pilot13,mc.cores=workers,mc.set.seed=FALSE)
+ok <- vapply(checked,is.data.frame,TRUE)
+if (!all(ok)) stop("Pilot failure: ",checked[[which(!ok)[1]]])
+pilot <- bind13(checked)
+stopifnot(nrow(pilot)==nrow(sc)*params$pilot)
+tab(data.frame(metric=names(pilot)[-(1:2)],total=colSums(pilot[-(1:2)])))
+```
+
+### Independent checks of analytic truth
+
+For each selected case, a direct component sampler generates `r format(params$check_n,big.mark=",")`
+observations independently of the inverse CDF algorithm. Standardized
+differences for the mean, threshold probabilities and median CDF must stay below
+six Monte Carlo standard errors. CDF inversion is checked away from any zero atom.
+Separate Gaussian draws verify half-year, one-year and cross-assay dependence.
+
+```{r validation}
+# Independent numerical checks of the population formulae under multiple laws.
+verify_truth <- function(i,j=1L,m=1L,year=1) {
+  s <- sc[i,]
+  truth <- truth13(s,cfg,j,m,year)
+  d <- law13(s,cfg,truth$latent_mean)
+  a <- assay13(s,cfg,j,m,year)
+  n <- params$check_n
+  # Direct sampling of mixture membership is independent of the inverse CDF implementation.
+  active <- if (d$gamma) rgamma(n,d$shape,scale=d$high/d$shape) else rlnorm(n,d$logmean,d$logsd)
+  low <- runif(n)<d$p
+  active[low] <- runif(sum(low),0,d$cap)
+  y <- a$scale*active^a$power
+  cuts <- cfg$cuts
+  prob <- unlist(truth[paste0("ge",cuts)])
+  obs <- vapply(cuts,function(t)mean(y>=t),0)
+  p <- seq(.001,.999,by=.001)
+  q <- quant13(p,d)
+  keep <- q>0
+  err <- max(abs(cdf13(q[keep],d)-p[keep]))
+  z_mean <- abs(mean(y)-truth$mean)*sqrt(n)/truth$sd
+  z_p <- max(abs(prob-obs)/sqrt(prob*(1-prob)/n+1/n^2))
+  z_med <- abs(mean(y<=truth$median)-.5)*sqrt(4*n)
+  stopifnot(err<1e-7,z_mean<6,z_p<6,z_med<6,all(diff(q)>=0))
+  data.frame(id=s$id,law=s$law,low=s$low,method=m,year,
+             max_inverse_error=err,z_mean,z_p,z_med)
+}
+validation <- with_seed13(parallel::nextRNGStream(plan$streams[,nrow(sc),"reserve"]),{
+  take <- which(sc$stage==14 & sc$n==ns[1] & sc$start_mean==8)
+  tests <- lapply(take,verify_truth)
+  stress_tests <- lapply(c("true_zero","nonlinear","heavy_tail","low_mass"),
+    function(k)verify_truth(which(sc$stress==k),3,2,5))
+  bind13(c(tests,stress_tests))
+})
+tab(validation)
+dependence <- with_seed13(parallel::nextRNGStream(parallel::nextRNGStream(
+  plan$streams[,nrow(sc),"reserve"])),{
+  bind13(lapply(cors,function(r) {
+    n <- params$check_n
+    t <- c(1,1.5,2)
+    z <- ar13(n,t,r)
+    e <- .55
+    x <- sqrt(1-e^2)*z+e*ar13(n,t,r)
+    y <- sqrt(1-e^2)*z+e*ar13(n,t,r)
+    data.frame(rho=r,lag_half=cor(x[,1],x[,2]),lag_one=cor(x[,1],x[,3]),
+               same_visit=cor(x[,1],y[,1]),expected=1-e^2,
+               cross_lag=cor(x[,1],y[,3]))
+  }))
+})
+stopifnot(with(dependence,max(abs(c(lag_half-sqrt(rho),lag_one-rho,same_visit-expected,
+                                     cross_lag-rho*expected))))<6/sqrt(params$check_n))
+tab(dependence)
+```
+
+## 5. Extrapolation and compatibility checks
+
+The plateau and delayed-decline scenarios share identical training IPD and
+identical aggregate summaries through year 3. They differ after the cutoff.
+Their separation tests how a predictive procedure communicates uncertainty
+when the early record cannot identify future changes. The table reports
+synthetic population quantities. The final table verifies the assay overlap
+used by the Stage 09 covariance engine.
+
+```{r bridge}
+example <- simulate13(plan,sc$id[ctrl],1,"pilot")
+twin <- simulate13(plan,sc$id[sc$stress=="late_drop"],1,"pilot")
+stopifnot(identical(train13(example),train13(twin)),
+          identical(train13(example,ipd=TRUE),train13(twin,ipd=TRUE)),
+          !identical(target13(example),target13(twin)),
+          identical(names(train13(example,exclude_product="A")),"B1"),
+          !any(c("latent","complete")%in%names(train13(example,ipd=TRUE))))
+for (view in c("mean","quartiles","joint","counts")) {
+  r <- report13(example,view,digits=1)
+  if (view=="counts") stopifnot(!"mean"%in%names(r)) else stopifnot(!any(grepl("^band",names(r))))
+}
+pair_truth <- bind13(lapply(list(example,twin),function(x) {
+  a <- subset(x$truth,cohort=="A1" & endsWith(method,"/reference") & year%in%c(1,2,3,5,7,10))
+  data.frame(trajectory=x$design$trajectory,a[c("year","mean","median","ge5")])
+}))
+tab(pair_truth)
+# Pass genuine simulated inputs through the Stage 09 to 12 helper interfaces.
+trial_sets <- train13(example,origin=2,horizon=3,view="mean")[c("A1","B1")]
+map <- setNames(rep("FIX",length(trial_sets)),names(trial_sets))
+audit11(trial_sets,"FIX",map)
+grid <- grid10(cv=c(.55,.9))
+link <- with_seed13(params$seed,{
+  lapply(trial_sets,function(s) {
+    stopifnot(s$source_reviewed)
+    ids <- ids13(example,s$z$record)
+    check <- ag_design(s$z,.6,.91,ids)
+    stopifnot(all(check$overlap==s$z$n[1]))
+    list(set=s,bank=bank10(s$z,grid,300L,params$seed,.6,.91))
+  })
+})
+for (i in seq_len(nrow(model10))) {
+  u <- data10(link[[1]]$set,link[[1]]$bank,model10[i,])
+  stopifnot(u$N==nrow(trial_sets[[1]]$z))
+  if (i>1) {
+    joint <- pair_data11(link,model10[i,],prior10,c(0,.35,.70),c(.5,.25,.25))
+    stopifnot(joint$N==2*u$N)
+  }
+}
+test_x <- rbind(c(-1,-2),c(-2,-1))
+colnames(test_x) <- c("I0","I1")
+stopifnot(max(abs(stack12(test_x)-.5))<1e-8,
+          abs(crps13(c(0,2),1)-.5)<1e-9,
+          metrics13(1:3,1:3,0:2,2:4)$estimate[3]==1)
+inner <- folds13(example)
+stopifnot(nrow(inner)>0,all(inner$year<=example$design$origin))
+for (i in seq_len(nrow(inner))) {
+  f <- train13(example,inner$origin[i],inner$year[i])
+  stopifnot(all(vapply(f,function(a)max(a$z$year)<inner$year[i],TRUE)))
+}
+# Verify partial-overlap IDs against the Stage 09 covariance design.
+overlap_checks <- bind13(lapply(c(0,.5,1),function(h) {
+  k <- which(sc$stage==15 & sc$n==55 & sc$overlap==h)[1]
+  x <- simulate13(plan,sc$id[k],1,"pilot")
+  z <- subset(report13(x),cohort=="A1")
+  overlap <- ag_design(z,.6,.91,ids13(x,z$record))$overlap[1,2]
+  stopifnot(overlap==round(h*sc$n[k]))
+  data.frame(requested=h,n=sc$n[k],paired=overlap)
+}))
+tab(overlap_checks)
+```
+
+
+```{r plot,fig.width=9,fig.height=4.4,fig.retina=2,fig.cap="Synthetic reference measurements. Shading covers training. Symbols mark the year 5 targets."}
+draw13 <- function() {
+  old <- par(no.readonly=TRUE)
+  on.exit(par(old))
+  cols <- c("#17695F","#AF492D")
+  par(mfrow=c(1,2),mar=c(3.5,4,3.5,1),las=1,bty="n",fg="#344558",col.axis="#344558")
+  t <- seq(1,10,by=.05)
+  for (metric in c("mean","ge5")) {
+    y <- sapply(list(example,twin),function(x) truth13(x$design,cfg,1,1,t)[[metric]])
+    if (metric=="ge5") y <- y*100
+    top <- if (metric=="mean") 35 else 105
+    plot(NA,xlim=c(1,10),ylim=c(0,top),axes=FALSE,xlab="",ylab="",xaxs="i",yaxs="i")
+    rect(1,0,3,top,col="#ECF2F6",border=NA)
+    axis(1,at=c(1,2,3,5,7,10))
+    axis(2)
+    title(main=if (metric=="mean") "Mean activity (IU/dL)" else "At or above 5 IU/dL (%)",
+          adj=0,line=1.5,col.main="#14415A",cex.main=1.06)
+    mtext("Year after infusion",1,line=2.25,cex=.85)
+    abline(v=3,lty=3,col="#65768B")
+    lines(t,y[,1],lwd=2.5,col=cols[1])
+    lines(t[t>=3],y[t>=3,2],lwd=2.5,col=cols[2],lty=2)
+    points(rep(5,2),y[t==5,],pch=c(16,17),col=cols)
+    if (metric=="mean") legend("topright",inset=.01,legend=c("Plateau","Delayed decline"),
+                                col=cols,lty=1:2,lwd=2,bty="n",cex=.82)
+  }
+}
+draw13()
+```
+
+## 6. Analysis rules and output checks
+
+Each rapid setting targets `r params$fast` replicates. Each Bayesian setting
+targets `r params$bayes` valid replicates. At 95% coverage the planned Monte
+Carlo standard errors are `r round(100*sqrt(.95*.05/params$fast),3)` and
+`r round(100*sqrt(.95*.05/params$bayes),3)` percentage points respectively.
+Estimate actual uncertainty from independent replicates and use paired
+differences for method comparisons. Report attempts, failure reasons and
+joint success counts. Reserve streams allow prelogged retries. Keep the
+first attempts for failure-rate and sensitivity summaries.
+
+Compare latent estimates to their population targets. Score predictions for
+reported future means against future observations on the matching assay.
+The population truth precedes missingness, censoring and imputation. Report
+both estimands separately whenever these mechanisms change the target.
+For probability errors multiply both estimates and targets by 100 to obtain
+percentage points. Sample coverage, distributional bounds and predictive
+coverage address different questions. Evaluate width alongside coverage.
+
+The interface checks construct five independent and four paired Stan input
+designs using a small likelihood grid. They perform no production sampling.
+Use the positive-summary likelihood only on compatible inputs. Route
+nonpositive summaries and annual windows to separate models. The helper
+does not implement those alternative likelihoods.
+
+```{r export}
+# The saved helper requires only base R, stats and parallel.
+api <- path("R",paste0("13_simulation_",id,".R"))
+functions13 <- c("with_seed13","streams13","seed13","curve13","law13","cdf13","quant13",
+                 "moment13","assay13","truth13","ar13","bind13","cohort13","summarize13",
+                 "annual13","simulate13","report13","train13","target13","ids13",
+                 "metrics13","crps13","check13","folds13")
+dump(functions13,file=api,control=c("keepInteger","keepNA","showAttributes","hexNumeric"),
+     envir=environment())
+clean <- new.env(parent=as.environment("package:stats"))
+sys.source(api,envir=clean)
+replay <- unique(c(1L,which(sc$stage==15)[1],ctrl,which(sc$stage==17)))
+replays <- vapply(replay,function(i) {
+  key <- sc$id[i]
+  a <- clean$simulate13(plan,key,2,"pilot")
+  b <- simulate13(plan,key,2,"pilot")
+  other <- clean$simulate13(plan,key,2,"production")
+  identical(a,b) && !identical(a$seed,other$seed) &&
+    identical(clean$check13(a),check13(b))
+},TRUE)
+stopifnot(all(replays),identical(clean$train13(example),train13(example)))
+roles <- data.frame(stage=14:17,
+  question=c("Recover threshold probabilities and joint uncertainty.",
+             "Separate assay shifts from error, overlap and transport.",
+             "Predict later means and threshold attainment from earlier visits.",
+             "Assess misspecification, missingness, borrowing and information loss."),
+  compare=c("Lognormal, Gamma, low mixture, bounds, joint vs diagonal covariance",
+            "Paired, partial overlap, unpaired, uncalibrated and oracle",
+            "M0 to M4, separate and paired, equal, ordinary and regularized stacking, no M4",
+            "Same patients as aggregates and IPD, alternative priors, own and other product"),
+  primary=c("Probability at 5 IU/dL. Use counts as a held check.",
+            "Log ratio of test to reference population means.",
+            "Year 5 reference mean from years 1 to 3, A1.",
+            "Paired changes from the baseline and corresponding observed-data estimand."),
+  metrics=c("Bias in percentage points, RMSE, interval width, set inclusion, coverage",
+            "Log-ratio bias, RMSE, coverage, loss on unseen products",
+            "Bias, RMSE, 95% coverage, width, log score, CRPS, interval score",
+            "Paired error, coverage, negative transfer, tail ratio, prior sensitivity"))
+reports <- data.frame(view=c("mean","quartiles","joint","counts"),
+  contents=c("Arithmetic mean and sample SD","Q1, median and Q3","All five summaries",
+             "Counts in disjoint intervals beginning at 0, 3, 5, 10, 40"),
+  rounding=c("None, one decimal, integer","None, one decimal, integer",
+             "None, one decimal, integer","Exact integer counts only"),
+  use=c("Fit","Fit","Fit","Held check or separate count model"))
+windows <- data.frame(origin=c(2,2,3,3,5,3),year=c(3,5,5,7,7,10),
+  role=c("short","short","primary","secondary","secondary","stress only"))
+fields <- data.frame(element=c("summary","ipd","truth","annual","train13","target13","ids13"),
+  definition=c("Empirical summaries, >= counts and bands after reporting.",
+    "One potential patient, visit and assay per row. Filter eligible before counting.",
+    "Unselected population, after assay transformation, before missingness or replacement.",
+    "Means of individual geometric means in completed annual windows, separate from visits.",
+    "Cutoff-specific training views. IPD excludes the latent and complete variables.",
+    "Separate population and reported targets, never passed to the fitting procedure.",
+    "Subject IDs ordered by record, for known-overlap covariance sensitivity only."))
+summary13 <- data.frame(item=c("Scenarios","Fast scenarios","Bayesian scenarios","Planned fast replicates",
+  "Planned Bayesian replicates","Pilot datasets","Pilot visit-assay summaries",
+  "Eligible reported measurements","Held future summaries","Empty groups","Population truth checks",
+  "Dependence checks","Reload checks","Independent input models","Paired input models",
+  "Real late outcomes read for simulation","Production fits completed"),
+  value=c(nrow(sc),sum(sc$tier=="fast"),sum(sc$tier=="bayes"),sum(sc$target[sc$tier=="fast"]),
+          sum(sc$target[sc$tier=="bayes"]),nrow(pilot),sum(pilot$records),sum(pilot$reported),
+          sum(pilot$withheld),sum(pilot$empty),nrow(validation),nrow(dependence),sum(replays),
+          nrow(model10),sum(model10$id>0),0,0))
+files <- c(input,api,anchor_file,meta_file,status_file,engines)
+manifest <- data.frame(file=basename(files),sha256=unname(vapply(files,sha,"")))
+tables <- list(run_summary=summary13,budget=budget,scenarios=sc,comparisons=roles,
+               reports=reports,windows=windows,fields=fields,truth_checks=validation,
+               dependence=dependence,overlap_checks=overlap_checks,inner_example=inner,twin_truth=pair_truth,pilot=pilot,manifest=manifest)
+plan$tables <- tables
+for (name in names(tables)) write.csv(tables[[name]],file.path(out,paste0(name,".csv")),row.names=FALSE)
+saveRDS(plan,file.path(out,"simulation_design.rds"))
+examples <- c(reconstruction=which(sc$law=="Mixture" & sc$n==30 & sc$cv==.75)[1],
+              assay=which(sc$stage==15 & sc$assay=="heterogeneous" & sc$overlap==.5 & sc$n==55)[1],
+              prediction=ctrl,late_drop=which(sc$stress=="late_drop"),
+              dropout=which(sc$stress=="MNAR"),annual=which(sc$stress=="annual"))
+saveRDS(lapply(examples,function(i)simulate13(plan,sc$id[i],1,"pilot")),file.path(out,"pilot_examples.rds"))
+writeLines(capture.output(sessionInfo()),file.path(out,"session.txt"))
+results <- list.files(out,pattern="[.](csv|rds|txt)$",full.names=TRUE)
+writeLines(paste(vapply(results,sha,""),basename(results),sep="  "),file.path(out,"SHA256SUMS"))
+tab(summary13)
+```
+
+## 7. Reproducible handoff
+
+The compact design object contains settings and random streams. The pilot
+example bundle contains six datasets with evaluation fields. Never pass an
+entire example to a fitter. Regenerate a specified scenario and replicate
+using its phase. Stages 14 and 15 use report13. Longitudinal stages use
+train13 and isolate target13 for scoring. This code runs from the project root.
+```{r use,eval=FALSE,echo=TRUE}
+id <- "v1"
+source(file.path("R",paste0("13_simulation_",id,".R")))
+p <- readRDS(file.path("data","interim","13_simulation_design",id,"simulation_design.rds"))
+p$tables$run_summary
+key <- subset(p$scenarios,stress=="late_drop")$control
+x <- simulate13(p,key,replicate=1,phase="pilot")
+folds13(x)
+training <- train13(x)
+training$A1$z
+held <- target13(x)
+key14 <- subset(p$scenarios,stage==14)$id[1]
+a <- simulate13(p,key14,1,"pilot")
+report13(a,"joint",digits=1)
+report13(a,"counts")
+```
