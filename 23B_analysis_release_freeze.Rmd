@@ -1,0 +1,697 @@
+---
+title: "DURA-GT | Analysis release freeze"
+subtitle: "Stage 23B | Local lineage, independent scoring and publication inputs"
+output:
+  html_document:
+    toc: true
+    self_contained: true
+    theme: null
+    highlight: null
+    mathjax: null
+params:
+  snapshot: "v1"
+  release: "v1.0"
+  publish_local: true
+---
+
+<style>
+body{max-width:1060px;margin:auto;padding:26px;color:#183344;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3,a{color:#09685e;line-height:1.24}h2{margin-top:32px;border-top:1px solid #c4ded9;padding-top:16px}
+table{display:block;overflow:auto;border-collapse:collapse;font-size:14px;margin:16px 0}th{background:#e3f2ee}
+td,th{padding:5px 10px;border-bottom:1px solid #d6e2e3}code{overflow-wrap:anywhere}
+blockquote,pre{margin:16px 0;background:#eff6f4;padding:12px 20px;border-left:4px solid #19776e;overflow:auto}
+</style>
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+stage <- "23B_analysis_release_freeze"
+book <- knitr::current_input(dir=TRUE)
+if (!length(book) || !nzchar(book)) {
+  f <- file.path(c("Rmd","."),paste0(stage,".Rmd"))
+  book <- f[file.exists(f)][1]
+  if (is.na(book)) stop("Place this notebook in the project Rmd directory.")
+  params <- rmarkdown::yaml_front_matter(book)$params
+}
+book <- normalizePath(book,winslash="/",mustWork=TRUE)
+root <- dirname(book)
+while (!file.exists(file.path(root,"config","project.rds"))) {
+  if (root==dirname(root)) stop("Project configuration not found.")
+  root <- dirname(root)
+}
+id <- params$snapshot
+version <- params$release
+stopifnot(all(grepl("^[a-zA-Z0-9][a-zA-Z0-9._-]*$",c(id,version))),
+          is.logical(params$publish_local),requireNamespace("digest",quietly=TRUE))
+path <- function(...) file.path(root,...,fsep="/")
+sha <- function(f) digest::digest(file=f,algo="sha256")
+read_table <- function(f) read.csv(f,stringsAsFactors=FALSE,check.names=FALSE,fileEncoding="UTF-8")
+tab <- function(x,digits=5) knitr::kable(x,digits=digits,row.names=FALSE)
+bind <- function(x) {
+  y <- do.call(rbind,x)
+  rownames(y) <- NULL
+  y
+}
+one <- function(x,label) {
+  if (length(x)!=1L || is.na(x)) stop("Expected one match for ",label,". Found ",length(x))
+  unname(x)
+}
+require_ok <- function(x,label) if (!length(x) || !isTRUE(all(x))) stop(label,call.=FALSE)
+eq <- function(x,y,tol=1e-9) length(x)==length(y) &&
+  isTRUE(all(is.finite(x) & is.finite(y) & abs(x-y)<=tol*pmax(1,abs(y))))
+dest <- path("data","release",version)
+base <- file.path("data","interim")
+codes <- c("00","01","02","03","04","05","05A","06","06A","07","08","08A",
+           "09","10","11","11A","11B","12","13","14","14A","15","16","16A",
+           "17","17A","18A","18","19","20","21","22","23","23A")
+active <- codes[-(1:2)]
+dirs <- list.dirs(path(base),full.names=FALSE,recursive=FALSE)
+loc <- setNames(vapply(active,function(s) file.path(base,
+  one(dirs[startsWith(dirs,paste0(s,"_"))],s),id),""),active)
+loc <- c("00"="config","01"=file.path("data","frozen",id),loc)
+at <- function(s,f) file.path(unname(loc[s]),f)
+csv <- function(s,name) read_table(path(at(s,paste0(name,".csv"))))
+# Resolve the revisions actually used by sensitivity analyses.
+parents <- csv("22","inputs")
+for (s in c("18A","18","20")) {
+  paths <- parents$path[startsWith(parents$path,paste0(loc[s],"/"))]
+  used <- one(unique(dirname(paths)),paste("Stage 22 parent",s))
+  if (used!=loc[s] && !(dirname(used)==loc[s] && grepl("^r[0-9]+$",basename(used))))
+    stop("Unexpected revision directory: ",used)
+  loc[s] <- used
+}
+validate_path <- function(p) {
+  require_ok(!is.na(p) & nzchar(p) & !grepl("^/|:|(^|/)[.][.](/|$)|[[:cntrl:]]",p) &
+             !grepl("\\",p,fixed=TRUE),"Invalid relative path in manifest.")
+  if (any(!file.exists(path(p)))) stop("Missing input: ",paste(p[!file.exists(path(p))],collapse=", "))
+  require_ok(startsWith(normalizePath(path(p),winslash="/",mustWork=TRUE),paste0(root,"/")),
+             "Input outside project.")
+}
+hist <- new.env(parent=emptyenv())
+edges <- list()
+register <- function(s,p,role="output") {
+  validate_path(p)
+  for (i in p) if (is.null(hist[[i]])) {
+    hist[[i]] <- data.frame(stage=s,path=i,role=role,bytes=file.size(path(i)),sha256=sha(path(i)))
+  }
+  invisible(p)
+}
+check <- function(consumer,p,expected,kind="input") {
+  require_ok(length(p)>0 && length(p)==length(expected) &&
+             all(grepl("^[[:xdigit:]]{64}$",expected)),"Invalid SHA-256 field.")
+  validate_path(p)
+  for (i in seq_along(p)) {
+    f <- p[i]
+    if (is.null(hist[[f]])) stop("Unselected input for stage ",consumer,": ",f)
+    row <- hist[[f]]
+    pass <- row$sha256==tolower(expected[i])
+    edges[[length(edges)+1L]] <<- data.frame(consumer,producer=row$stage,kind,path=f,
+                                             expected=expected[i],actual=row$sha256,pass)
+    if (!pass) stop("Stage ",consumer," ",kind," mismatch: ",f,
+                    ". Restore the exact source version or rebuild its dependents.")
+  }
+  invisible(TRUE)
+}
+# Older notebooks may be stored under a revision suffix. Resolve by content.
+notebooks <- c(list.files(root,pattern="[.]Rmd$",ignore.case=TRUE),
+  paste0("Rmd/",list.files(path("Rmd"),pattern="[.]Rmd$",recursive=TRUE,ignore.case=TRUE)))
+notebooks <- notebooks[grepl("[.]Rmd$",notebooks,ignore.case=TRUE)]
+early_scripts <- c(list.files(root,pattern="[.]R$",ignore.case=TRUE),
+  paste0("R/",list.files(path("R"),pattern="[.]R$",ignore.case=TRUE)),
+  paste0("Rmd/",list.files(path("Rmd"),pattern="[.]R$",recursive=TRUE,ignore.case=TRUE)))
+early_scripts <- early_scripts[grepl("[.]R$",early_scripts,ignore.case=TRUE)]
+find_book <- function(s,h=NULL) {
+  early_stage <- s %in% c("00","01","02","03")
+  candidates <- notebooks
+  if (early_stage && !length(h)) candidates <- c(candidates,early_scripts)
+  prefix <- if (early_stage) paste0("0?",substring(s,2)) else s
+  a <- candidates[grepl(paste0("^",prefix,"[_. -]"),basename(candidates),ignore.case=TRUE)]
+  if (length(h)) {
+    matches <- function(x) x[vapply(path(x),sha,"")==tolower(h)]
+    a <- if (length(a)) matches(a) else character()
+    if (!length(a) && length(notebooks)) a <- matches(notebooks)
+    if (!length(a)) stop("Missing Stage ",s," notebook with SHA-256 ",h)
+  } else {
+    if (early_stage && !length(a)) return(NA_character_)
+    if (!length(a)) stop("No Stage ",s," notebook found in Rmd or the project root.")
+    if (length(unique(vapply(path(a),sha,"")))>1L)
+      stop("Multiple unverified Stage ",s," files. Resolve before freezing: ",paste(a,collapse=", "))
+  }
+  sort(a)[1L]
+}
+book_hash <- setNames(rep(NA_character_,length(codes)),codes)
+```
+
+```{r inventory,include=FALSE}
+register("00","config/project.rds","configuration")
+if (file.exists(path("renv.lock"))) register("00","renv.lock","environment")
+stopifnot(!is.null(readRDS(path("config/project.rds"))$seed))
+fr <- csv("01","manifest")
+require_ok(!anyDuplicated(fr$path) && nrow(fr)>0,"Invalid source inventory.")
+register("01",at("01","manifest.csv"),"inventory")
+register("01",at("01",fr$path),"source")
+check("01",at("01",fr$path),fr$sha256,"frozen")
+reg <- csv("01","source_registry")
+stopifnot(!anyDuplicated(reg$source_id),!anyDuplicated(reg$frozen_path),
+          setequal(reg$frozen_path,fr$path[startsWith(fr$path,"files/")]))
+check("01",at("01",reg$frozen_path),reg$sha256,"registry")
+xlsx <- file.path("data","extraction",basename(csv("02","input_manifest")$workbook))
+archive <- file.path("data","extraction",paste0("DURA_GT_Extraction_Audit_",id,".zip"))
+register("02",xlsx,"extraction")
+if (file.exists(path(archive))) register("02",archive,"extraction")
+primary <- list()
+early <- c("02","03","04","05")
+for (s in active) {
+  index <- at(s,"SHA256SUMS")
+  if (s %in% early) {
+    files <- list.files(path(loc[s]),pattern="[.](csv|rds)$")
+  } else files <- character()
+  if (!s %in% c("02","03")) {
+    register(s,index,"index")
+    lines <- readLines(path(index),warn=FALSE)
+    require_ok(grepl("^[[:xdigit:]]{64}  [^/]+$",lines),paste("Invalid output index",s))
+    named <- substring(lines,67)
+    stopifnot(length(named)>0,!anyDuplicated(named))
+    files <- union(files,named)
+  }
+  if (!"run_summary.csv"%in%files) stop("Missing run summary at ",s)
+  register(s,at(s,files))
+  if (!s %in% c("02","03")) check(s,at(s,named),substr(lines,1,64),"output")
+  db <- grep("[.]rds$",files,value=TRUE)
+  db <- setdiff(db,c("pilot_examples.rds","environment_baseline.rds"))
+  primary[[s]] <- at(s,one(db,paste("analysis object",s)))
+}
+# Check the pre-index CSV exports against their parent objects.
+exports <- bind(lapply(early,function(s) {
+  a <- readRDS(path(primary[[s]]))
+  names_csv <- list.files(path(loc[s]),pattern="[.]csv$")
+  bind(lapply(names_csv,function(nm) {
+    key <- sub("[.]csv$","",nm)
+    if (is.null(a[[key]])) stop("Unmapped early table: ",nm)
+    tmp <- tempfile()
+    on.exit(unlink(tmp))
+    write.csv(a[[key]],tmp,row.names=FALSE,na="",fileEncoding="UTF-8")
+    same <- identical(readLines(tmp,warn=FALSE,encoding="UTF-8"),
+                      readLines(path(at(s,nm)),warn=FALSE,encoding="UTF-8"))
+    if (!same) stop("CSV and RDS disagree at ",s,"/",nm)
+    data.frame(stage=s,table=nm,pass=same)
+  }))
+}))
+```
+
+```{r dependencies,include=FALSE}
+# A notebook is selected by its recorded digest when available.
+wide <- c("02","03","04","05","05A","06","06A","07","08","08A","09","10","11","11A","11B")
+meta <- setNames(lapply(wide,function(s)
+  csv(s,if (s %in% c("11A","11B")) "manifest" else "input_manifest")),wide)
+get_db <- function(s) readRDS(path(primary[[s]]))
+for (s in wide) {
+  a <- meta[[s]]
+  stopifnot(nrow(a)==1L,a$snapshot==id)
+  k <- intersect(c("code_sha256","notebook_sha256","notebook"),names(a))
+  if (length(k)) book_hash[s] <- a[[k]]
+}
+pro <- csv("18","provenance")
+stopifnot(pro$snapshot==id,pro$readiness==basename(loc["18A"]))
+book_hash["18"] <- pro$code
+check("18",at("18A","SHA256SUMS"),pro$lock,"readiness")
+ad <- get_db("20")
+stopifnot(ad$snapshot==id,ad$revision==basename(loc["20"]))
+book_hash["20"] <- ad$code
+for (s in c("21","22","23")) {
+  z <- get_db(s)
+  book_hash[s] <- if (s=="21") z$notebook_sha256 else z$notebook
+}
+long <- c("12","13","14","14A","15","16A","17","17A","18A","19","20","21","22","23","23A")
+man <- setNames(lapply(long,function(s) {
+  key <- if (s %in% c("12","13","14","14A","15")) "manifest" else
+         if (s %in% c("16A","17","17A")) "input_hashes" else
+         if (s=="19") "provenance" else "inputs"
+  a <- csv(s,key)
+  p <- if ("path"%in%names(a)) a$path else a$file
+  stopifnot(nrow(a)>0,length(p)==nrow(a),length(a$sha256)==length(p))
+  data.frame(path=p,sha256=a$sha256)
+}),long)
+for (s in long) {
+  a <- man[[s]]
+  k <- grep(paste0("^",s,"_.*[.]Rmd$"),basename(a$path))
+  if (length(k)) book_hash[s] <- one(a$sha256[k],s)
+}
+books <- setNames(vapply(codes,function(s) {
+  h <- unname(book_hash[s])
+  b <- find_book(s,if (!is.na(h)) h)
+  if (is.na(b)) return(NA_character_)
+  register(s,b,"notebook")
+  if (!is.na(h)) check(s,b,h,"notebook")
+  b
+},""),codes)
+register("23B",substring(book,nchar(root)+2),"notebook")
+# Only select helpers for the current snapshot. Revised helpers in the
+# stage output folders have already passed their own release checks.
+rfiles <- list.files(path("R"),pattern="[.]R$")
+helper <- function(s) file.path("R",one(rfiles[startsWith(rfiles,paste0(s,"_")) &
+                                     endsWith(rfiles,paste0("_",id,".R"))],paste("helper",s)))
+for (s in c("09","10","11","11B","12","13","14","14A","15","16","16A","17","17A",
+             "21","22","23","23A")) register(s,helper(s),"helper")
+for (s in c("10","11")) register(s,file.path("stan",one(list.files(path("stan"),
+                     pattern=paste0("^",s,"_.*[.]stan$")),s)),"stan")
+for (s in wide) {
+  a <- meta[[s]]
+  for (k in grep("^stage[0-9]",names(a),value=TRUE)) {
+    up <- toupper(sub("_sha256$","",substring(k,6)))
+    check(s,primary[[up]],a[[k]])
+  }
+  map <- list(workbook_sha256=xlsx,manifest_sha256=at("01","manifest.csv"),
+              mapping_sha256=primary[["02"]],harmonized_sha256=primary[["03"]],
+              input_sha256=primary[["04"]],source_sha256=primary[["10"]],
+              audit_archive_sha256=archive,engine_sha256=helper("09"),
+              trajectory_sha256=helper("10"))
+  if (s %in% c("10","11","11B")) map$helper_sha256 <- map$helper <- helper(s)
+  if (s %in% c("10","11")) map$stan_sha256 <- file.path("stan",list.files(path("stan"),
+                                                        pattern=paste0("^",s,"_.*[.]stan$")))
+  for (k in intersect(names(map),names(a)))
+    if (!is.na(a[[k]]) && nzchar(a[[k]])) check(s,map[[k]],a[[k]])
+}
+stopifnot(digest::digest(lapply(get_db("03")$raw,names),algo="sha256")==meta[["04"]]$schema_sha256)
+for (s in c("21","22","23")) {
+  z <- get_db(s)
+  check(s,helper(s),if (s=="21") z$helper_sha256 else z$helper,"helper")
+}
+session <- readLines(path(at("23A","session.txt")),warn=FALSE)
+h <- strsplit(one(grep("^Helper ",session,value=TRUE),"23A helper record")," +")[[1]]
+check("23A",helper("23A"),tail(h,1),"helper")
+# A basename from an early manifest must resolve uniquely by both name and hash.
+resolve <- function(p,h) {
+  if (grepl("[.]Rmd$",p,ignore.case=TRUE)) return(find_book(sub("_.*","",basename(p)),h))
+  if (grepl("/",p,fixed=TRUE)) return(p)
+  f <- ls(hist,all.names=TRUE)
+  f <- f[basename(f)==p]
+  one(f[vapply(f,function(i)hist[[i]]$sha256==h,TRUE)],paste("manifest input",p,h))
+}
+for (s in long) {
+  a <- man[[s]]
+  files <- unname(mapply(resolve,a$path,a$sha256))
+  check(s,files,a$sha256)
+}
+# Stage 16 preserved a copy of the Stage 13 manifest, not a standalone digest of the design.
+z16 <- get_db("16")
+stopifnot(identical(z16$inputs,csv("13","manifest")))
+check("16",at("13","manifest.csv"),hist[[at("13","manifest.csv")]]$sha256,"embedded table")
+lineage <- bind(edges)
+require_edge <- function(s,up,file) {
+  ok <- lineage$consumer==s & lineage$producer==up & basename(lineage$path)==file
+  if (!any(ok)) stop("Missing edge: ",up," -> ",s," / ",file)
+}
+require_edge("12","11B","refined_models.rds")
+require_edge("18A","12","stacking.rds")
+require_edge("18A","12","weights.csv")
+require_edge("18A","11B","refined_models.rds")
+require_edge("19","18","SHA256SUMS")
+require_edge("20","18","lead_forecasts.csv")
+require_edge("22","18","reported_scores.csv")
+require_edge("23","22","inputs.csv")
+require_edge("23A","23","profiles.csv")
+require_edge("23A","18A","weights.csv")
+require_edge("23A","11B","refined_models.rds")
+manifest <- bind(lapply(sort(ls(hist,all.names=TRUE)),function(n)hist[[n]]))
+manifest$verified_against_prior <- manifest$path %in% lineage$path[lineage$kind!="embedded table"]
+manifest$copy <- file.path("snapshot",manifest$path)
+stopifnot(!anyDuplicated(manifest$path),all(lineage$pass))
+```
+
+```{r weight-lineage,include=FALSE}
+a <- get_db("18A")
+v <- get_db("18")
+st <- get_db("12")
+e <- new.env(parent=asNamespace("stats"))
+sys.source(path(helper("12")),envir=e)
+main <- subset(a$tables$eligibility,tier=="Main")
+stopifnot(nrow(main)==1L,main$eligible,main$lead,main$last_year<=main$origin,
+          main$origin<main$horizon,is.null(a$late_scores),
+          identical(a$tables$weights,v$tables$weights),
+          identical(a$tables$model_checks,v$tables$model_checks),
+          identical(a$reported_draws,v$reported_draws[[main$split]]))
+w <- a$tables$weights
+models <- w$model[w$split==main$split]
+w12 <- e$weights12(st,main$last_year,design="standard")
+saved <- subset(csv("12","weights"),design=="standard" & origin==main$last_year &
+                  label=="regularized")
+candidates <- sub("^M","I",models)
+stopifnot(identical(candidates,names(w12)),identical(candidates,saved$candidate),
+          eq(saved$weight,as.numeric(w12)),!anyDuplicated(w[c("split","model")]))
+for (s in c("18A","18")) {
+  f <- csv(s,"weights")
+  stopifnot(identical(f$split,w$split),identical(f$model,w$model))
+  for (k in c("primary","equal","stable","omit_M4")) stopifnot(eq(f[[k]],w[[k]]))
+}
+weight_audit <- data.frame(model=models,recomputed=as.numeric(w12),stage12=saved$weight,
+                           stage18A=w$primary[w$split==main$split],
+                           stage18=csv("18","weights")$primary[w$split==main$split])
+stopifnot(eq(weight_audit$recomputed,weight_audit$stage18A))
+# Validate the fitting and audit links without rerunning the original chains.
+gates <- csv("11A","gates")
+require_ok(gates$pass,"The original reproducibility gates did not all pass.")
+mc <- a$tables$model_checks
+links <- csv("11B","independent_links")
+flags <- csv("11B","forecast")
+key <- function(x) paste(x$split,x$model)
+ix <- match(key(mc),key(links))
+iy <- match(paste(mc$audit_key,mc$side,mc$year),paste(flags$key,flags$side,flags$year))
+stopifnot(!anyNA(ix),!anyNA(iy),all(links$pass[ix]),all(mc$pass_fit & mc$pass_link),
+          all(links$audit_key[ix]==mc$audit_key),all(flags$pass[iy]),
+          all(flags$shape_review[iy]==mc$shape_review),all(flags$shift_review[iy]==mc$shift_review))
+alerts <- subset(mc,shape_review|gap_review|shift_review|tail_review|center_review)
+```
+
+```{r independent-replay,include=FALSE}
+# Integrate the empirical predictive CDF on knots including the observed value.
+# Recompute the continuous mixture density separately using the lognormal kernels.
+replay <- function(draws,mass,y) {
+  sizes <- vapply(draws,nrow,1L)
+  stopifnot(all(sizes>0),all(mass>=0),eq(sum(mass),1),is.finite(y),y>0)
+  p <- rep(mass/sizes,sizes)
+  z <- bind(draws)
+  j <- order(z$replicate_mean)
+  x <- z$replicate_mean[j]
+  stopifnot(all(is.finite(x)),min(x)>0,all(z$log_sd>0))
+  F <- cumsum(p[j])
+  q <- x[vapply(c(.025,.5,.975),function(b) which(F>=b)[1],1L)]
+  knots <- sort(c(x,y))
+  l <- head(knots,-1)
+  prob <- c(0,F)[1L+findInterval(l,x)]
+  crps <- sum(diff(knots)*(prob-as.numeric(l>=y))^2)
+  dens <- dnorm((log(y)-z$log_location)/z$log_sd)/(y*z$log_sd)
+  width <- q[3]-q[1]
+  c(lower=q[1],median=q[2],upper=q[3],error=q[2]-y,ae=abs(q[2]-y),
+    crps=crps,logp=log(sum(p*dens)),hit=as.numeric(q[1]<=y && y<=q[3]),
+    width=width,interval_score=width+40*max(q[1]-y,y-q[3],0))
+}
+unit <- data.frame(replicate_mean=c(1,3),log_location=0,log_sd=1)
+stopifnot(eq(replay(list(unit),1,2)["crps"],.5),
+          eq(replay(list(unit),1,4)["crps"],1.5))
+scores <- v$tables$reported_scores
+published <- csv("18","reported_scores")
+ledger <- csv("18","endpoint_ledger")
+score_key <- function(z) paste(z$split,z$mode,z$strategy)
+stopifnot(!anyDuplicated(score_key(scores)),identical(score_key(scores),score_key(published)),
+          all(scores$chain==0),setequal(unique(scores$split),names(v$reported_draws)))
+wf <- a$tables$reported_forecasts
+redone <- list()
+for (s in names(v$reported_draws)) {
+  ww <- w[w$split==s,]
+  stopifnot(identical(ww$model,models))
+  A <- cbind(as.matrix(ww[c("primary","equal","stable","omit_M4")]),diag(length(models)))
+  colnames(A) <- c("primary","equal","stable","omit_M4",models)
+  stopifnot(eq(ww$equal,rep(1/nrow(ww),nrow(ww))),eq(ww$stable,as.numeric(models=="M0")),
+            eq(ww$omit_M4,ww$primary*(models!="M4")/sum(ww$primary[models!="M4"])))
+  r <- subset(a$tables$eligibility,split==s)
+  stopifnot(nrow(r)==1L,r$eligible)
+  y <- one(ledger$observed[ledger$record==r$record],r$record)
+  stopifnot(setequal(names(v$reported_draws[[s]]),c("design","conditional")))
+  for (mode in c("design","conditional")) {
+    d <- v$reported_draws[[s]][[mode]]
+    stopifnot(identical(names(d),models))
+    n <- if (mode=="design") r$n_design else r$n_reported
+    for (k in colnames(A)) {
+      tag <- paste(s,mode,k)
+      i <- one(which(score_key(scores)==tag),tag)
+      stopifnot(eq(scores$observed[i],y),eq(published$observed[i],y),
+                scores$record[i]==r$record,scores$n[i]==n,published$n[i]==n)
+      res <- replay(d,A[,k],y)
+      extract <- function(t) as.numeric(t[i,names(res),drop=TRUE])
+      x <- extract(scores)
+      z <- extract(published)
+      require_ok(eq(res,x) && eq(res,z),paste("Independent scoring failed at",tag))
+      if (s==main$split) {
+        q <- wf[wf$mode==mode & wf$strategy==k,c("lower","median","upper")]
+        stopifnot(nrow(q)==1,eq(as.numeric(q[1,]),res[1:3]))
+      }
+      redone[[tag]] <- data.frame(split=s,mode,strategy=k,n,observed=y,
+            as.data.frame(as.list(res)),crps_gap=abs(res["crps"]-scores$crps[i]),
+            max_gap=max(abs(res-x),abs(res-z)),row.names=NULL)
+    }
+  }
+}
+replayed <- bind(redone)
+stopifnot(nrow(replayed)==nrow(scores))
+principal <- subset(replayed,split==main$split & mode=="design")
+```
+
+
+```{r downstream,include=FALSE}
+# Preserve numeric precision and the original table row for each result.
+sums <- setNames(lapply(active,function(s) csv(s,"run_summary")),active)
+index_rows <- bind(lapply(active,function(s) {
+  t <- sums[[s]]
+  stopifnot(nrow(t)>0,all(c("item","value")%in%names(t)))
+  data.frame(stage=s,metric=t$item,value=as.character(t$value),
+             path=at(s,"run_summary.csv"),row=seq_len(nrow(t)),field="value")
+}))
+metric <- function(s,k) {
+  z <- sums[[s]]
+  as.numeric(one(z$value[z$item==k],paste(s,k)))
+}
+tests <- list()
+compare <- function(s,k,y) {
+  x <- metric(s,k)
+  tag <- paste(s,k)
+  tests[[tag]] <<- data.frame(stage=s,item=k,saved=x,recomputed=y,pass=eq(x,y))
+  if (!eq(x,y)) stop("Summary conflict: ",tag)
+}
+compare("02","Source files",nrow(reg))
+compare("04","Frozen source files",nrow(reg))
+compare("11B","Final sampling screens passed",metric("11B","Unique fitted tasks"))
+compare("12","Passed",metric("12","Refits"))
+compare("18A","Late outcomes scored",0)
+compare("18","Blocked plans scored",0)
+compare("18","Upper tail review links",sum(mc$shape_review))
+compare("18","Shift review links",sum(mc$shift_review))
+compare("18","Eligible plans evaluated",sum(a$tables$eligibility$eligible))
+compare("18","Lead endpoints",nrow(v$tables$lead_forecasts))
+for (k in c("primary","equal","stable")) {
+  label <- switch(k,primary="Main CRPS",equal="Equal CRPS",stable="Stable CRPS")
+  compare("18",label,one(principal$crps[principal$strategy==k],k))
+}
+core <- csv("19","core_predictions")
+compare("19","Core FVIII visits",nrow(core))
+compare("19","Core mean absolute log error before",mean(core$raw_abs_log))
+compare("19","Core mean absolute log error after",mean(core$abs_log))
+compare("19","Visit weighted reduction percent",100*(1-mean(core$abs_log)/mean(core$raw_abs_log)))
+compare("19","Prior score replay max gap",max(abs(csv("19","replay")$score_gap),na.rm=TRUE))
+ctx <- csv("20","stage18_context")
+lead <- csv("18","lead_forecasts")
+j <- match(ctx$split,lead$split)
+stopifnot(nrow(ctx)>0,!anyNA(j),eq(ctx$stage18,lead$median[j]),eq(ctx$observed,lead$observed[j]))
+compare("20","Error ratio",metric("20","Mismatched mean MAE")/metric("20","Matched mean MAE"))
+compare("21","Candidate bleeding rows",metric("05","Candidate bleeding outcomes"))
+compare("21","ABR rows",metric("05","ABR estimates"))
+compare("22","Eligible plans",metric("18","Eligible plans evaluated"))
+compare("22","Distinct lead endpoints",metric("18","Lead endpoints"))
+compare("22","Strict historical matches",metric("20","Strict matching calendar tests"))
+for (k in c("Core FVIII visits","Core gains versus identity","Mismatched FIX losses",
+            "Eligible FIX product holdouts")) {
+  compare("22",k,metric("19",sub("versus","vs",k)))
+}
+compare("22","Stage 18 model links flagged",nrow(csv("22","review_links")))
+compare("23","Stage 22 links under review",nrow(csv("22","review_links")))
+compare("23","Unique production fits",metric("11B","Unique fitted tasks"))
+compare("23","Rolling refits",metric("12","Refits"))
+compare("23","Side screens passed",metric("23","Refreshed side checks"))
+compare("23","Persistent sampler reviews",0)
+compare("23","Year 5 descriptive coverage percent",
+        100*metric("23","Year 5 intervals containing truth")/metric("23","Year 5 intervals"))
+rr <- subset(csv("23A","reference"),method=="direct")
+dc <- subset(csv("23A","decomposition"),rule=="full_rate")
+jobs <- csv("23A","jobs")
+stopifnot(!anyDuplicated(jobs$stream),!anyDuplicated(rr$cell),nrow(dc)==1)
+compare("23A","New histories",sum(jobs$B))
+compare("23A","Calibration histories",sum(jobs$B[jobs$phase=="calibration"]))
+compare("23A","Library test histories",sum(rr$n[!rr$off_grid]))
+compare("23A","Off-grid test histories",sum(rr$n[rr$off_grid]))
+compare("23A","Library simultaneous coverage percent",mean(rr$simultaneous[!rr$off_grid]))
+compare("23A","Minimum cell coverage percent",min(rr$simultaneous[!rr$off_grid]))
+compare("23A","Off-grid simultaneous coverage percent",mean(rr$simultaneous[rr$off_grid]))
+compare("23A","Net width reduction percent",100*(1-dc$width_path/dc$box_net))
+compare("23A","Clinical projections",length(unique(csv("23A","clinical")$split)))
+compare("23A","Observed ratio scores",0)
+checks <- bind(tests)
+score_index <- bind(lapply(c("median","lower","upper","ae","crps","logp","width"),function(k)
+  data.frame(stage="18",metric=paste(scores$split,scores$mode,scores$strategy,k,sep="/"),
+             value=as.character(scores[[k]]),path=at("18","reported_scores.csv"),
+             row=seq_len(nrow(scores)),field=k)))
+key_results <- rbind(index_rows,score_index)
+key_results$sha256 <- manifest$sha256[match(key_results$path,manifest$path)]
+key_results$result_id <- paste(key_results$stage,key_results$metric,sep="/")
+stopifnot(!anyNA(key_results$sha256),!anyDuplicated(key_results$result_id))
+stages <- data.frame(stage=codes,directory=unname(loc[codes]),notebook=unname(books),
+                     code_status=ifelse(is.na(books),"Output only",
+                       ifelse(is.na(book_hash[codes]),"Local baseline","Digest verified")),
+                     notebook_digest_recorded=!is.na(book_hash[codes]),
+                     files=vapply(codes,function(s)sum(manifest$stage==s),1L),
+                     rows=vapply(codes,function(s)sum(lineage$consumer==s),1L),row.names=NULL)
+```
+
+
+```{r freeze,include=FALSE}
+# Publish only after a complete check. Never edit a prior release.
+result_tables <- list(release_manifest=manifest,dependency_audit=lineage,stage_index=stages,
+                      key_results=key_results,score_replay=replayed,weight_audit=weight_audit,
+                      review_links=alerts,summary_checks=checks,early_exports=exports)
+run_summary <- data.frame(
+  item=c("Stages indexed","Frozen sources","Files selected","Payload MiB","Digest checks",
+         "Embedded manifest comparisons","CSV and object checks","Summary comparisons",
+         "Model links","Upper tail reviews","Shift reviews","Scores replayed",
+         "Maximum CRPS gap","Key result entries","Blocking conflicts"),
+  value=c(nrow(stages),nrow(reg),nrow(manifest),sum(manifest$bytes)/2^20,
+          sum(lineage$kind!="embedded table"),sum(lineage$kind=="embedded table"),
+          nrow(exports),nrow(checks),nrow(mc),sum(mc$shape_review),sum(mc$shift_review),
+          nrow(replayed),max(replayed$crps_gap),nrow(key_results),0))
+run_summary <- rbind(run_summary,data.frame(item="Output-only early stages",value=sum(is.na(books))))
+result_tables$run_summary <- run_summary
+release <- list(version=version,snapshot=id,tables=result_tables)
+# The caller supplies the release directory. Every lookup verifies its own file.
+read23B <- function(directory,stage,file) {
+  db <- readRDS(file.path(directory,"release.rds"))
+  t <- db$tables$release_manifest
+  row <- t[t$stage==stage & basename(t$path)==file & t$role=="output",]
+  if (nrow(row)!=1L) stop("No unique output: ",stage," / ",file)
+  p <- file.path(directory,row$copy)
+  stopifnot(identical(digest::digest(file=p,algo="sha256"),row$sha256))
+  switch(tolower(tools::file_ext(file)),csv=read.csv(p,stringsAsFactors=FALSE,check.names=FALSE,
+         fileEncoding="UTF-8"),rds=readRDS(p),p)
+}
+verify_release <- function(d,expected) {
+  sums <- readLines(file.path(d,"SHA256SUMS"),warn=FALSE)
+  p <- substring(sums,67)
+  want <- c(expected$tables$release_manifest$copy,paste0(names(expected$tables),".csv"),
+            "release.rds","session.txt","read23B.R","README.txt")
+  actual <- setdiff(list.files(d,recursive=TRUE),"SHA256SUMS")
+  if (anyDuplicated(p) || !setequal(p,want) || !setequal(actual,want))
+    stop("Release inventory conflict. Preserve the old release and inspect its manifest.")
+  hashes <- unname(vapply(file.path(d,p),sha,""))
+  if (!identical(hashes,substr(sums,1L,64L)))
+    stop("Release checksum mismatch: ",paste(p[hashes!=substr(sums,1,64)],collapse=", "))
+  m <- expected$tables$release_manifest
+  if (!identical(hashes[match(m$copy,p)],m$sha256) ||
+      !identical(readRDS(file.path(d,"release.rds")),expected))
+    stop("Different analysis under this release ID. Keep the old release and use a new release ID.")
+  e <- new.env(parent=asNamespace("utils"))
+  sys.source(file.path(d,"read23B.R"),envir=e)
+  stopifnot(identical(e$read23B(d,"18","reported_scores.csv"),published))
+  sha(file.path(d,"SHA256SUMS"))
+}
+publish <- function(dest,release) {
+  if (file.exists(dest))
+    return(list(action="Existing release verified",hash=verify_release(dest,release)))
+  dir.create(dirname(dest),recursive=TRUE,showWarnings=FALSE)
+  tmp <- tempfile(pattern=".building-",tmpdir=dirname(dest))
+  stopifnot(dir.create(tmp))
+  on.exit(if (dir.exists(tmp)) unlink(tmp,recursive=TRUE))
+  m <- release$tables$release_manifest
+  target <- file.path(tmp,m$copy)
+  for (d in unique(dirname(target))) dir.create(d,recursive=TRUE,showWarnings=FALSE)
+  require_ok(file.copy(path(m$path),target,overwrite=FALSE),"Incomplete copy. Check disk space.")
+  for (nm in names(release$tables)) write.csv(release$tables[[nm]],file.path(tmp,paste0(nm,".csv")),
+                                             row.names=FALSE,na="",fileEncoding="UTF-8")
+  saveRDS(release,file.path(tmp,"release.rds"),version=3)
+  dump("read23B",file=file.path(tmp,"read23B.R"),envir=environment(read23B))
+  writeLines(capture.output(sessionInfo()),file.path(tmp,"session.txt"))
+  writeLines(c("DURA-GT | Local analysis release",release$version,
+               "Private working snapshot. Source redistribution rights have not been evaluated.",
+               "Use release.rds for the index and read23B.R for checked data access.",
+               "All snapshot paths are relative to this directory. Do not edit the release.",
+               "Retain the SHA256SUMS digest separately. Checksums do not authenticate origin.",
+               "The stage 25 clean rebuild and manuscript review are separate checks."),
+             file.path(tmp,"README.txt"))
+  extra <- setdiff(list.files(tmp,recursive=TRUE),m$copy)
+  writeLines(paste(c(m$sha256,unname(vapply(file.path(tmp,extra),sha,""))),
+                   c(m$copy,extra),sep="  "),file.path(tmp,"SHA256SUMS"))
+  checksum <- verify_release(tmp,release)
+  if (file.exists(dest) || !file.rename(tmp,dest)) stop("Release path conflict or rename failure.")
+  list(action="New local release verified",hash=checksum)
+}
+status <- if (params$publish_local) publish(dest,release) else
+          list(action="Audit only. No release written",hash="Not applicable")
+```
+
+## Release decision
+
+> **`r status$action`**  
+> Project snapshot `r id` | Analysis release `r version`
+
+The primary record uses the local Stage 18 design denominator. The conditional
+score uses the reported denominator and stays separate. Reference values
+from another installation never enter the release. No sampling, fitting,
+data acquisition or remote publication occurs in this audit.
+
+**Digest of SHA256SUMS**
+
+`r status$hash`
+
+```{r decision}
+tab(run_summary,8)
+if (anyNA(books)) cat("\n\n**Code archive incomplete.** Output-only stages: ",
+  paste(names(books)[is.na(books)],collapse=", "),
+  ". Restore original scripts for the Stage 25 rebuild. No historical code verification is claimed for these stages.\n")
+```
+
+Maximum absolute CRPS replay error was `r format(max(replayed$crps_gap),digits=5,scientific=TRUE)`.
+All comparisons use unrounded scores with an absolute or relative tolerance
+of 1e-9. Presentation rounding never changes saved scores.
+
+## Primary retrospective test
+
+```{r primary}
+tab(principal[c("strategy","n","observed","median","lower","upper","ae","crps","logp","hit")],6)
+tab(weight_audit,8)
+```
+
+Weights were recovered from the standard Stage 12 rolling-origin matrix at
+the last actual training year. The main trajectory draws were checked against
+the Stage 18A archive. All reported-mean scores were recomputed by exact
+integration of the empirical CDF over sorted knots and separate mixture
+density evaluation. Point-only outcomes do not enter the CRPS replay.
+
+## Reviews retained
+
+```{r alerts}
+if (nrow(alerts)) {
+  tab(alerts[c("split","year","model","shape_review","gap_review","shift_review")])
+} else cat("No review links in the selected validation plans.")
+```
+
+Review flags are preserved for disclosure. They do not silently change the
+selected models, fitting rules or weights.
+
+## Coverage and limitations
+
+```{r stages}
+tab(stages)
+tab(checks,7)
+```
+
+The source snapshot, local outputs, recorded input hashes and selected
+notebooks are indexed. Files without historical digests receive a first
+baseline here. For Stages 02 to 05 the original CSV exports are checked
+against the corresponding saved objects. Stage 16 contains a copy of the
+Stage 13 input manifest. This link is weaker than a contemporaneous hash
+of the design object. Citations to documents outside the frozen source
+inventory are retained as metadata. Raw external documents are not
+downloaded. Caches, compiled programs and earlier revisions are excluded.
+This audit checks consistency of available artifacts. It does not certify
+chronological prediction, establish an independent timestamp or replace
+a clean end-to-end rebuild in Stage 25.
+
+## Stage 24 access
+
+Run from the project root after a successful local freeze. Use the exact
+release ID and keep its checksum with the analysis records.
+
+```{r access,eval=FALSE,echo=TRUE}
+d <- file.path("data","release","v1.0")
+source(file.path(d,"read23B.R"))
+release <- readRDS(file.path(d,"release.rds"))
+scores <- read23B(d,"18","reported_scores.csv")
+subset(scores,tier=="Main" & mode=="design")
+release$tables$key_results
+```
+

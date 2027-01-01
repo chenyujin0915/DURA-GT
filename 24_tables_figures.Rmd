@@ -1,0 +1,1187 @@
+---
+title: "DURA-GT | Statistical exhibits"
+subtitle: "Statistics in Medicine   /   Production proofs and source audit"
+output:
+  html_document:
+    self_contained: true
+    toc: true
+    theme: null
+    highlight: null
+    mathjax: null
+params:
+  release: "v1.0"
+  author: "Jin"
+  dpi: 800
+  preview_only: false
+---
+
+<style>
+body{max-width:980px;margin:30px auto;padding:2%;font:16px/1.55 system-ui,sans-serif;color:#182e40}
+h1,h2,h3,a{color:#005e60}h2{border-top:1px solid #c9d9df;padding-top:20px}img{max-width:100%}
+table{border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px;display:block;overflow:auto}td,th{padding:6px 9px;border-bottom:1px solid #d8e1e5}th{background:#eaf2f3}
+</style>
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,message=FALSE,error=FALSE)
+library(grid)
+name <- "24_tables_figures"
+book <- knitr::current_input(dir=TRUE)
+if (!length(book) || !nzchar(book)) {
+  paths <- file.path(c("Rmd","."),paste0(name,".Rmd"))
+  book <- paths[file.exists(paths)][1]
+  if (is.na(book)) stop("Place the notebook in the project Rmd directory.")
+  params <- rmarkdown::yaml_front_matter(book)$params
+}
+book <- normalizePath(book,winslash="/")
+root <- dirname(book)
+while (!dir.exists(file.path(root,"data","release"))) {
+  if (dirname(root)==root) stop("Release directory missing.")
+  root <- dirname(root)
+}
+id <- params$release
+stopifnot(grepl("^[A-Za-z0-9][A-Za-z0-9._-]*$",id))
+d <- file.path(root,"data","release",id)
+sha <- function(p) digest::digest(file=p,algo="sha256")
+sums <- readLines(file.path(d,"SHA256SUMS"),warn=FALSE)
+frozen <- setNames(substr(sums,1,64),substring(sums,67))
+stopifnot(!anyDuplicated(names(frozen)))
+for (f in c("release.rds","read23B.R"))
+  stopifnot(identical(sha(file.path(d,f)),frozen[[f]]))
+source(file.path(d,"read23B.R"),local=TRUE)
+db <- readRDS(file.path(d,"release.rds"))
+m <- db$tables$release_manifest
+summary23 <- db$tables$run_summary
+stopifnot(identical(db$version,id),all(db$tables$summary_checks$pass),
+          identical(as.numeric(summary23$value[summary23$item=="Blocking conflicts"]),0))
+bind <- function(x) do.call(rbind,x)
+tab <- function(x,k=3) knitr::kable(x,digits=k,row.names=FALSE)
+fmt <- function(x,k=2) formatC(x,format="f",digits=k)
+one <- function(x) { stopifnot(length(x)==1L,!is.na(x)); unname(x) }
+link <- function(panel,stage,files,selection) {
+  files <- paste0(strsplit(files," ",fixed=TRUE)[[1]],".csv")
+  rows <- vapply(files,function(f)
+    one(which(m$stage==stage & m$role=="output" & basename(m$path)==f)),1L)
+  data.frame(panel,stage,file=files,selection,path=m$path[rows],sha256=m$sha256[rows],
+             row.names=NULL)
+}
+sources <- bind(list(
+  link("F1A","13","twin_truth","Both trajectories, all scheduled years"),
+  link("F1A","17A","twins","Match future years to both means"),
+  link("F1B","23A","worlds stress_comparison","Two half jumps, step_only"),
+  link("T1","23A","decomposition rules contrasts","Y7_Y5 shared, all five rules"),
+  link("F2A","23A","reference grid","Direct, separate off-grid"),
+  link("F2B","23A","reference_summary","All estimable methods by domain"),
+  link("T2","23A","worlds stress_summary","All worlds and methods, library only"),
+  link("T3","18","reported_scores","Lead design reported means, four strategies"),
+  link("F3","23A","clinical eligibility","Included splits, primary, Y7_Y5, full_rate and shared reference"),
+  link("S1","02","study_map cohort_map","Study and cohort keys for included examples"),
+  link("S1","18A","eligibility dates denominators","Report all plan dispositions and time origins"),
+  link("S2","23A","structural lp","Proof checks, all signed contrasts and structural offsets"),
+  link("S3","09","block_plan projection_pilot","Summary dependence and likelihood approximation"),
+  link("S3","10","models priors","Candidate definitions and priors"),
+  link("S3","12","folds totals","Inner folds and development scores"),
+  link("S3","18A","weights","Final weights by split, separate from development"),
+  link("S4","23A","calibration jobs reference performance","Cell cutoffs, sample sizes and all 45 settings"),
+  link("S5","23A","contrasts decisions stress","Inclusion, declaration rates, and cell-level stress checks"),
+  link("S6","18","lead_forecasts reported_scores","All leads plus conditional and individual-model scores"),
+  link("S6","23A","clinical","All rules, flags and omit_M4"),
+  link("S7","19","core_product fixed_summary vs_fixed rolling_summary","FVIII identity and fixed comparators, FIX mismatch"),
+  link("S7","22","transport leave_study","Transfer sensitivity and study deletion"),
+  link("S8","23","convergence sbc predictive_summary","Sampler, simulation-based calibration and predictive checks"),
+  link("S8","11B","precision","Monte Carlo precision before and after refinement"),
+  link("S9","16","main numerics","Reference prediction performance and approximation"),
+  link("S9","17","comparison drift","Reference robustness to misspecification and drift"),
+  link("S9","17A","origin_scores","Origins in the matched-history experiment")
+))
+keys <- paste(sources$stage,sources$file,sep="/")
+files <- unique(keys)
+inputs <- setNames(lapply(files,function(key) {
+  i <- match(key,keys)
+  read23B(d,sources$stage[i],sources$file[i])
+}),files)
+get_csv <- function(file,stage="23A") inputs[[paste0(stage,"/",file,".csv")]]
+g <- get_csv
+snap <- sha(file.path(d,"SHA256SUMS"))
+blueprint <- file.path(root,"results","24A_manuscript_blueprint",id,"plan.rds")
+if (file.exists(blueprint)) {
+  bp <- readRDS(blueprint)
+  stopifnot(identical(bp$release_hash,snap),identical(bp$sources$sha256,sources$sha256))
+}
+dpi <- params$dpi
+stopifnot(dpi>=600,dpi<=1600,grepl("^[A-Za-z0-9_-]+$",params$author))
+final <- !params$preview_only
+out <- file.path(root,"results",name,id,if (final) "production" else "preview")
+out <- file.path(out,substr(snap,1,12))
+for (folder in c("proof","tables","data","figures","audit"))
+  dir.create(file.path(out,folder),recursive=TRUE,showWarnings=FALSE)
+dest <- function(...) file.path(out,...)
+csv <- function(x,f) write.csv(x,f,row.names=FALSE,na="",fileEncoding="UTF-8")
+code <- sha(book)
+csv(sources,dest("audit","sources.csv"))
+writeLines(c(id,snap,code),dest("audit","release_and_code.txt"))
+saveRDS(inputs,dest("audit","exhibit_inputs.rds"))
+# Export detailed numerical results as machine-readable companion tables.
+detail <- c("23A/performance","23A/stress","23A/structural","23A/contrasts","23A/reference",
+            "23A/lp","23A/jobs","23A/clinical","18/reported_scores","18A/weights",
+            "09/projection_pilot","12/folds","12/totals","16/main","16/numerics",
+  "17/drift","17A/origin_scores","19/vs_fixed","22/leave_study","23/sbc",
+  "18A/denominators","10/priors","11B/precision","19/core_product","19/fixed_summary")
+for (key in detail) {
+  a <- inputs[[paste0(key,".csv")]]
+  stopifnot(is.data.frame(a),nrow(a)>0)
+  csv(a,dest("data",paste0(sub("/","_",key),".csv")))
+}
+sel <- function(a,field,values) {
+  ix <- match(values,a[[field]])
+  stopifnot(!anyNA(ix),!anyDuplicated(a[[field]]))
+  a[ix,,drop=FALSE]
+}
+ord <- c("model","half_rate","full_rate","step_only","combined")
+loss <- c("No loss","Half rate","Full rate","Jump only","Rate + jump")
+assays <- c("shared","drift","separate")
+alab <- c("Shared shift","Linear drift","Separate shifts")
+pairs <- c("Y7_Y5","Y10_Y5","Y10_Y7")
+plab <- c("Year 7 / 5","Year 10 / 5","Year 10 / 7")
+strategies <- c("primary","equal","stable","omit_M4")
+strategy <- c("Primary","Equal","Stable","Omit M4")
+rules <- sel(g("decomposition"),"rule",ord)
+focus <- rules[3,]
+refs <- subset(g("reference"),method=="direct")
+cl <- subset(g("clinical"),pair==pairs[1] & strategy=="primary" & rule=="full_rate")
+trials <- unique(cl$trial[order(cl$tier!="Main",cl$trial)])
+score <- g("reported_scores","18")
+obs <- subset(score,lead & mode=="design" & scope=="Reported mean" & strategy %in% strategies)
+obs <- obs[order(obs$tier!="Main",obs$trial,obs$horizon,match(obs$strategy,strategies)),]
+stopifnot(nrow(obs)==12,all(obs$n==obs$n_design),nrow(cl)==6,length(trials)==2,
+          setequal(cl$split,subset(g("eligibility"),include)$split),all(cl$lo>0),
+          all(cl$hi>=cl$lo),all(abs(rules$box_net-rules$width_path-rules$time_saved)<1e-8),
+          all(abs(100*(1-rules$width_path/rules$box_net)-rules$net_reduction)<1e-8),
+          all(table(obs$record,obs$strategy)==1),sum(refs$off_grid)==1,
+          all(abs(obs$ae-abs(obs$observed-obs$median))<1e-7))
+if (file.exists(blueprint)) {
+  stopifnot(isTRUE(all.equal(bp$selected$T3,obs)),isTRUE(all.equal(bp$selected$T1,rules)),
+            isTRUE(all.equal(bp$selected$F2A,refs)))
+}
+```
+
+## Production record
+
+This build uses release `r id`. The reader verified `r length(inputs)` original files plus four frozen inputs.
+The source plan was `r if(file.exists(blueprint)) "checked against the local 24A archive" else "reconstructed from the embedded 24A source map"`.
+Plots use physical coordinates at 7 inches wide. Files are written outside the release.
+The captions and tables below are for review. Use the separate figure files and editable Word documents for submission.
+
+```{r graphics,include=FALSE}
+# Native grid coordinates are physical PDF points, measured from the top left.
+width_mm <- 177.8
+W <- round(width_mm*72/25.4)
+ink <- "#20272D"
+muted <- "#53606A"
+grey <- "#818B93"
+hair <- "#A5ADB3"
+blue <- "#12638A"
+warm <- "#A04B27"
+pal <- c(blue,ink,warm)
+pat <- c("solid","52","22")
+marks <- c(21,24,23)
+tx <- function(x,y,label,size=8,col=ink,align="left",bold=FALSE,angle=0) {
+  grid.text(label,x,y,default.units="native",just=c(align,"centre"),rot=angle,
+            gp=gpar(fontsize=size,fontface=if (bold) "bold" else "plain",col=col,lineheight=1.1))
+}
+ln <- function(x,y,x2,y2,col=hair,lwd=.85,lty=1)
+  grid.segments(x,y,x2,y2,default.units="native",gp=gpar(col=col,lwd=lwd,lty=lty,lineend="butt"))
+dot <- function(x,y,col=blue,pch=21,size=5,fill=col)
+  grid.points(x,y,pch=pch,size=unit(size,"bigpts"),gp=gpar(col=col,fill=fill,lwd=1))
+path <- function(x,y,col=blue,lwd=1.55,lty=1) {
+  stopifnot(length(x)==length(y),all(is.finite(c(x,y))))
+  grid.lines(x,y,default.units="native",gp=gpar(col=col,lwd=lwd,lty=lty,linejoin="round",lineend="butt"))
+}
+area <- function(x,y,u,fill)
+  grid.polygon(c(x,rev(x)),c(y,rev(u)),default.units="native",gp=gpar(fill=fill,col=NA))
+scale_to <- function(a,b,r) {
+  force(a); force(b); force(r)
+  function(v) a+(b-a)*(v-r[1])/diff(r)
+}
+key <- function(x,y,label,col=blue,lty=1,sym=NA,fill=col) {
+  ln(x,y,x+16,y,col,1.5,lty)
+  if(!is.na(sym)) dot(x+8,y,col,sym,5,fill)
+  tx(x+21,y,label,7.8)
+}
+ci_line <- function(x,u,v,col=blue) {
+  ln(x,u,x,v,col,1)
+  ln(x-2,u,x+2,u,col,1)
+  ln(x-2,v,x+2,v,col,1)
+}
+# Record final device-space rectangles and panel labels for geometric preflight.
+layout_log <- new.env(parent=emptyenv())
+axes <- function(id,title,L,R,T,B,xlim,ylim,xt,yt,xlab="",ylab="",xl=xt,yl=yt,
+                 headgap=20,margin=37,axis_y=TRUE) {
+  X <- scale_to(L,R,xlim)
+  Y <- scale_to(B,T,ylim)
+  letter <- letters[id]
+  h <- T-headgap
+  tx(L-margin,h,letter,11,ink,bold=TRUE)
+  tx(L-margin+15,h,title,9,ink,bold=TRUE)
+  p <- deviceLoc(unit(c(L,R,L-margin),"native"),unit(c(B,T,h),"native"),valueOnly=TRUE)
+  layout_log$panels[[letter]] <- list(id=letter,bbox_pt=72*c(p$x[1],p$y[1],p$x[2],p$y[2]),
+       panel_label_anchor_pt=72*c(p$x[3],p$y[3]))
+  ln(L,B,R,B,ink)
+  for(k in seq_along(xt)) {
+    ln(X(xt[k]),B,X(xt[k]),B+3,ink)
+    tx(X(xt[k]),B+11,xl[k],7.6,ink,"centre")
+  }
+  if(nzchar(xlab)) tx((L+R)/2,B+25,xlab,8.3,ink,"centre")
+  if(axis_y) {
+    ln(L,T,L,B,ink)
+    for(k in seq_along(yt)) {
+      ln(L-3,Y(yt[k]),L,Y(yt[k]),ink)
+      tx(L-6,Y(yt[k]),yl[k],7.6,ink,"right")
+    }
+    if(nzchar(ylab)) tx(L-margin+5,(T+B)/2,ylab,8.3,ink,"centre",angle=90)
+  }
+  list(x=X,y=Y)
+}
+charts <- list()
+fig <- function(no,height,title,legend,draw) {
+  charts[[no]] <<- list(height=height,title=title,legend=legend,draw=draw)
+}
+source_plot <- function(no,x) csv(x,dest("data",paste0("Figure_",no,".csv")))
+# Additional frozen sources are checked separately so the original 24A map stays intact.
+add_src <- function(st,file,kind="output") {
+  a <- subset(m,m$stage==st & m$role==kind & basename(m$path)==file)
+  stopifnot(nrow(a)==1)
+  a[c("stage","role","path","copy","sha256")]
+}
+extra <- bind(list(add_src("11B","refined_models.rds"),add_src("10","10_trajectory_v1.R","helper"),
+                   add_src("16","scores.csv"),add_src("17A","run_summary.csv")))
+extra$figure <- c("S2","S2","S5","S6")
+csv(extra,dest("audit","additional_sources.csv"))
+```
+```{r main-figures,include=FALSE}
+tw <- g("twin_truth","13")
+ref <- subset(tw,trajectory=="M2")
+alt <- sel(subset(tw,trajectory=="Delayed"),"year",ref$year)
+cutoff <- max(ref$year[ref$mean==alt$mean])
+j <- ref$year>=cutoff
+twin <- g("twins","17A")
+stopifnot(max(abs(twin$hi-ref$mean[match(twin$year,ref$year)]))<1e-8,
+          max(abs(twin$lo-alt$mean[match(twin$year,alt$year)]))<1e-8)
+half <- subset(g("worlds"),world=="Two half jumps")
+K <- -log(rules$retention[4])
+hvals <- -as.numeric(half[1,grep("^offset_",names(half))])/K
+stopifnot(max(abs(hvals-c(0,.5,1)))<1e-8,!half$valid)
+jump <- subset(g("worlds"),world=="Late jump")
+single <- -as.numeric(jump[1,grep("^offset_",names(jump))])/K
+stopifnot(jump$valid,all(abs(single-c(0,1,1))<1e-9),one(subset(g("stress_comparison"),world==half$world)$inside))
+source_plot("1a",tw)
+source_plot("1b",data.frame(year=twin$year,one_jump=K*single,two_jumps=K*hvals))
+fig("1",219,"Matching early activity and the timing of later loss",
+    paste("a, Simulated population means coincide through year",cutoff,
+          "and diverge thereafter. Lines join scheduled means. Labels give year 10 activity in IU/dL.",
+          "b, Both paths lose K = log(2) between years 5 and 10 without continuous decay.",
+          "A single jump at year 7 satisfies the joint restriction. Two half jumps satisfy",
+          "each pairwise bound and violate the one-jump restriction. Both panels show deterministic values."),function(){
+  p <- axes(1,"Mean factor activity",43,237,34,184,c(.7,10.35),c(0,32),ref$year,seq(0,30,10),
+            "Years after infusion","Mean activity (IU/dL)")
+  x <- p$x; y <- p$y
+  ln(x(cutoff),34,x(cutoff),184,grey,.85,"33")
+  tx(x(cutoff)+6,40,"Training cutoff",7.5,muted)
+  path(x(ref$year[j]),y(ref$mean[j]),blue,1.9)
+  path(x(alt$year[j]),y(alt$mean[j]),warm,1.8,"53")
+  ii <- ref$year<=cutoff
+  path(x(ref$year[ii]),y(ref$mean[ii]),ink,1.9)
+  dot(x(ref$year[ii]),y(ref$mean[ii]),ink,21,5.5)
+  for(b in list(ref,alt)) {
+    a <- b[b$year>cutoff,]
+    first <- identical(b,ref)
+    col <- if(first) blue else warm
+    dot(x(a$year),y(a$mean),col,if(first) 21 else 24,5.6,if(first) col else "white")
+    h <- if(first) 69 else 131
+    tx(234,h,if(first) "Plateau" else "Delayed decline",8,col,"right",TRUE)
+    tx(234,h+11,paste("Year 10 =",fmt(tail(a$mean,1))),8,col,"right")
+  }
+  p <- axes(2,"Timing of cumulative loss",300,494,34,184,c(4.7,10.3),c(-.09,1.15),twin$year,c(0,.5,1),
+       "Years after infusion","Cumulative log loss",yl=c("0","K/2","K"))
+  x <- p$x; y <- p$y
+  times <- rep(twin$year,c(1,2,2))
+  for(i in 1:2) {
+    v <- list(single,hvals)[[i]]
+    co <- c(blue,warm)[i]
+    path(x(times),y(rep(v,c(2,2,1))),co,1.8,c("solid","43")[i])
+    dot(x(twin$year),y(v),co,c(21,24)[i],c(5.4,6.2)[i],if(i==1) co else "white")
+  }
+  tx(x(8.45),y(1)-10,"One jump",8,blue,"centre",TRUE)
+  tx(x(8.45),y(.5)+12,"Two half jumps",8,warm,"centre",TRUE)
+})
+# Wilson intervals retain one-sided uncertainty even for perfect observed coverage.
+wilson <- function(p,n) {
+  z <- qnorm(.975)
+  a <- p/100
+  h <- z*sqrt(a*(1-a)/n+z^2/(4*n^2))
+  b <- a+z^2/(2*n)
+  100*cbind(b-h,b+h)/(1+z^2/n)
+}
+r2 <- g("reference")
+m2 <- c("direct","tolerance","level_box","oracle")
+ref2 <- refs
+ref2$cutoff <- g("calibration")$direct[match(ref2$cell,g("calibration")$cell)]
+ref2 <- ref2[order(ref2$cutoff),]
+ref2$rank <- rank(ref2$cutoff,na.last="keep")
+ref2[c("lower","upper")] <- as.data.frame(wilson(ref2$simultaneous,ref2$n))
+stopifnot(nrow(ref2)==13,all(ref2$n==2000),identical(is.na(ref2$cutoff),ref2$off_grid),
+          all(table(r2$method[!r2$off_grid])==12))
+w2 <- subset(r2,!off_grid)
+w2$rank <- ave(w2$width,w2$method,FUN=function(v) rank(v,ties.method="first"))
+summary2 <- g("reference_summary")
+means2 <- function(flag) sel(subset(summary2,off_grid==flag),"method",m2[seq_len(4-flag)])$width
+source_plot("2a",ref2)
+source_plot("2b",w2)
+source_plot("2_summary",summary2)
+fig("2",246,"Simultaneous coverage and the width of calibrated intervals",
+    paste("a, Simultaneous coverage of the year 7/5, 10/5 and 10/7 log ratios under direct calibration.",
+          "The 12 library settings appear in ascending order of their calibration cutoffs.",
+          "Points and whiskers show coverage and pointwise 95% Wilson intervals for 2,000 test histories per setting,",
+          "conditional on calibration. The separate M4 setting also changes variation and correlation.",
+          "b, Each curve orders the 12 cell means independently by year 7/5 log width.",
+          "The legend gives equally weighted library means. Outside the library, mean widths for direct,",
+          "tolerance and level-box calibration were",paste0(paste(fmt(means2(TRUE),3),collapse=", "),","),
+          "respectively. The oracle requires the generating cell."),function(){
+  p <- axes(1,"Joint coverage",43,237,60,210,c(.45,15.1),c(85,101),c(1,4,8,12,14.2),seq(85,100,5),
+            "Rank of calibration cutoff","Simultaneous coverage (%)",xl=c(1,4,8,12,"M4"),headgap=48)
+  x <- p$x; y <- p$y
+  key(43,35,"Library",blue,1,21)
+  key(118,35,"Outside library",warm,1,24,"white")
+  ln(43,y(95),237,y(95),grey,1,"43")
+  ln(x(13.1),60,x(13.1),210,hair,.8,"22")
+  a <- ref2[!ref2$off_grid,]
+  path(x(a$rank),y(a$simultaneous),blue,1.45)
+  for(k in 1:2) {
+    b <- if(k==1) a else subset(ref2,off_grid)
+    u <- x(if(k==1) b$rank else 14.2)
+    col <- c(blue,warm)[k]
+    ci_line(u,y(b$lower),y(b$upper),col)
+    dot(u,y(b$simultaneous),col,c(21,24)[k],5,if(k==1)col else "white")
+  }
+  tx(x(12),y(min(a$simultaneous))+18,paste0(fmt(min(a$simultaneous),1),"%"),8,blue,"right",TRUE)
+  tx(x(12),y(b$simultaneous),paste0(fmt(b$simultaneous,1),"%"),8,warm,"right",TRUE)
+  p <- axes(2,"Interval width across settings",300,494,60,210,c(.65,12.35),c(0,7),c(1,4,8,12),0:3*2,
+            "Rank within method","Mean log width",headgap=48)
+  x <- p$x; y <- p$y
+  colors <- c(blue,warm,ink,grey)
+  types <- c("solid","22","53","42")
+  names2 <- c("Direct","Tolerance","Level box","Oracle")
+  for(k in c(3,4,1,2)) {
+    a <- sel(subset(w2,method==m2[k]),"rank",1:12)
+    key(c(297,392,297,392)[k],c(29,29,43,43)[k],
+        paste(names2[k],fmt(means2(FALSE)[k],3),sep="  "),colors[k],types[k],if(k==2)24 else NA,"white")
+    path(x(a$rank),y(a$width),colors[k],c(2.1,1.35,1.45,1.5)[k],types[k])
+    if(k==2) dot(x(a$rank),y(a$width),warm,24,4.7,"white")
+  }
+})
+# The structural log shift widens both ends. The loss rate affects the lower end.
+clin3 <- subset(g("clinical"),pair==pairs[1] & strategy=="primary" & rule %in% c("model","full_rate"))
+s3 <- subset(g("structural"),pair==pairs[1] & rule=="model")
+shift <- sel(s3,"assay",assays)$hi
+stopifnot(all(diff(shift)>0),shift[1]==0,all(abs(s3$hi+s3$lo)<1e-9))
+cind <- lapply(trials,function(tr) {
+  a <- sel(subset(clin3,trial==tr & rule=="full_rate"),"assay",assays)
+  b <- sel(subset(clin3,trial==tr & rule=="model"),"assay",assays)
+  stopifnot(all(abs(a$hi-b$hi)<1e-8),max(abs(log(a$lo/b$lo)+2*focus$rate))<1e-8,
+            max(abs(log(b$lo[1]/b$lo)-shift))<1e-8,max(abs(log(b$hi/b$hi[1])-shift))<1e-8)
+  data.frame(a,delta=shift,lower_no_loss=b$lo)
+})
+source_plot("3",bind(cind))
+fig("3",252,"Projected year 7 to year 5 activity ratios under assay uncertainty",
+    paste("a, HOPE-B, one-stage assay. b, ALTA, chromogenic assay. N gives the last training count.",
+          "The horizontal axis measures the maximum absolute difference in residual log assay shifts.",
+          "From left to right, markers indicate a shared shift, linear drift and separate shifts.",
+          "The blue limits expand the central 95% paired posterior interval for assay uncertainty and",
+          "up to",fmt(focus$rate),"additional log loss per year. The dashed lower limit excludes additional loss.",
+          "The upper limit is common to both rules. The dotted line marks a ratio of one.",
+          "These projections use no observed year 7 outcomes or simulation calibration."),function(){
+  key(46,35,"Expanded limits",blue,1,21)
+  key(193,35,"Lower limit without loss",muted,"52",21,"white")
+  key(377,35,"No change",grey,"22")
+  for(i in 1:2) {
+    a <- cind[[i]]
+    L <- c(43,300)[i]; R <- L+194
+    title <- paste0(trials[i],"    N = ",a$training_n[1],"    Median = ",fmt(a$ref_median[1],3))
+    p <- axes(i,title,L,R,57,211,c(-.012,.442),c(0,2.25),shift,0:4/2,
+              "Bound on log assay difference","Year 7 / year 5 mean ratio",
+              xl=c("0",fmt(shift[-1],3)),headgap=45)
+    x <- p$x; y <- p$y
+    t <- seq(0,max(shift),length.out=121)
+    hi <- a$hi[1]*exp(t); lo <- a$lo[1]*exp(-t)
+    area(x(t),y(hi),y(lo),"#EDF4F7")
+    ln(L,y(1),R,y(1),grey,1,"22")
+    path(x(t),y(a$lower_no_loss[1]*exp(-t)),muted,1.3,"52")
+    dot(x(shift),y(a$lower_no_loss),muted,21,5,"white")
+    for(v in c("lo","hi")) {
+      path(x(t),y(if(v=="lo")lo else hi),blue,1.75)
+      dot(x(shift),y(a[[v]]),blue,21,5.5)
+      tx(x(max(shift))+6,y(a[[v]][3]),fmt(a[[v]][3],3),7.5,blue,bold=TRUE)
+    }
+  }
+})
+```
+```{r supplementary-figures,include=FALSE}
+# Use paired log means at both years. Retain the exact point mass at ratio one.
+projection <- function() {
+  core <- new.env(parent=baseenv())
+  parent.env(core) <- asNamespace("stats")
+  helper <- file.path(d,extra$copy[2])
+  stopifnot(sha(helper)==extra$sha256[2])
+  sys.source(helper,envir=core)
+  fit <- read23B(d,"11B","refined_models.rds")$independent
+  w <- g("weights","18A")
+  a <- subset(g("clinical"),pair==pairs[1] & assay=="shared")
+  grid_p <- seq(.025,.975,by=.0025)
+  bind(lapply(trials,function(tr) {
+    b <- subset(a,trial==tr)
+    sp <- one(unique(b$split))
+    wt <- subset(w,split==sp)
+    stopifnot(nrow(wt)==5,!anyDuplicated(wt$model))
+    draws <- lapply(wt$model,function(md) {
+      obj <- core$resolve10(fit,sp,md)
+      f <- function(t) core$curve10(obj$fit$draws,md,t-obj$set$anchor,obj$prior)
+      f(7)-f(5)
+    })
+    z <- unlist(draws,use.names=FALSE)
+    bad <- strsplit(one(unique(b$flagged))," / ",fixed=TRUE)[[1]]
+    wt$exclude_flagged <- wt$primary*(!wt$model %in% bad)
+    bind(lapply(unique(b$strategy),function(s) {
+      a0 <- subset(b,strategy==s & rule=="model")
+      ww <- wt[[s]]
+      n <- lengths(draws)
+      pr <- rep(ww/sum(ww)/n,times=n)
+      j <- order(z)
+      j <- j[pr[j]>0]
+      cp <- cumsum(pr[j])/sum(pr[j])
+      q <- exp(z[j[vapply(grid_p,function(v) which(cp>=v)[1],1L)]])
+      stopifnot(all(diff(q)>=0),nrow(a0)==1,all(is.finite(z)),abs(sum(pr)-1)<1e-9,
+                max(abs(q[c(1,which.min(abs(grid_p-.5)),length(q))]-c(a0$lo,a0$ref_median,a0$hi)))<1e-7,
+                abs(sum(pr[abs(z)<1e-12])-a0$no_change_mass)<1e-7)
+      data.frame(trial=tr,strategy=s,percentile=100*grid_p,ratio=q,draws=length(j))
+    }))
+  }))
+}
+q2 <- projection()
+s2 <- subset(g("clinical"),assay=="shared" & pair==pairs[1])
+s2$loss <- with(rules,2*rate-log(retention))[match(s2$rule,rules$rule)]
+stopifnot(nrow(s2)==25,nrow(q2)==1905)
+source_plot("S2_quantiles",q2)
+source_plot("S2_limits",s2)
+scored <- read23B(d,"16","scores.csv")
+meth5 <- c("base","no_curve","no_cal","no_shape","regularized","equal","ordinary","no_M4")
+s5 <- subset(scored,year==5 & origin==3 & target=="population" & method %in% meth5,
+             select=c(id,tier,method,width,coverage))
+s5avg <- subset(g("main","16"),year==5 & origin==3 & target=="population" & method %in% meth5)
+stopifnot(nrow(s5)==1088,all(s5$width>0),all(table(s5$id,s5$method)==1))
+for(i in seq_len(nrow(s5avg))) {
+  a <- s5avg[i,]
+  b <- subset(s5,tier==a$tier & method==a$method)
+  stopifnot(nrow(b)==if(a$tier=="fast") 120 else 16,
+            abs(mean(b$coverage)-a$coverage)<1e-8,abs(mean(b$width)-a$width)<1e-8)
+}
+source_plot("S5",s5)
+source_plot("S5_means",s5avg)
+orig_n <- read23B(d,"17A","run_summary.csv")
+n6 <- one(orig_n$value[orig_n$item=="Paired replicate indices"])
+stopifnot(n6==1000)
+s1 <- g("contrasts")
+s1$rate <- rules$rate[match(s1$rule,rules$rule)]
+s1$jump <- rules$retention[match(s1$rule,rules$rule)]<1
+stopifnot(nrow(s1)==45,all(abs(s1$reduction-100*(1-s1$width_path/s1$width_box))<1e-7),
+          all(s1$histories_path==24000),all(s1$histories_box==24000))
+source_plot("S1",s1)
+fig("S1",350,"Reduction in log width under joint path restrictions",
+    paste("a to c, Continuous loss alone. d to f, Continuous loss with one permitted jump",
+          "of up to log(2). The percentage reduction equals 100 times one minus the ratio",
+          "of mean path width to mean marginal-box width. Each comparison uses the same 24,000",
+          "test histories across 12 settings. The box retains marginal assay allowances.",
+          "Symbols mark the 45 evaluated settings. Lines follow the affine widths between rate limits.",
+          "Table 1 removes the common shift before calculating its net reduction."),function(){
+  for(k in 1:3) key(c(99,214,317)[k],13,alab[k],pal[k],pat[k],marks[k],if(k==1) blue else "white")
+  for(i in 1:6) {
+    j <- (i-1)%%3+1; row <- as.integer(i>3)
+    L <- 43+168*(j-1); T <- 55+153*row
+    p <- axes(i,paste0(plab[j],if(row) ", jump" else ", no jump"),L,L+119,T,T+107,
+              c(-.018,.398),c(-3,57),c(0,.19,.38),seq(0,50,10),
+              if(row)"Annual log loss limit" else "",if(j==1)"Width reduction (%)" else "",
+              xl=c("0","0.19","0.38"))
+    x <- p$x; y <- p$y
+    for(k in c(3,2,1)) {
+      b <- subset(s1,pair==pairs[j] & jump==row & assay==assays[k])
+      b <- b[order(b$rate),]
+      stopifnot(nrow(b)==3-row)
+      t <- seq(0,.38,length.out=101)
+      w <- function(v) approx(range(b$rate),v[c(1,nrow(b))],t)$y
+      u <- 100*(1-w(b$width_path)/w(b$width_box))
+      stopifnot(max(abs(approx(t,u,b$rate)$y-b$reduction))<1e-6)
+      path(x(t),y(u),pal[k],if(k==1)1.6 else 1.3,pat[k])
+      dot(x(b$rate),y(b$reduction),pal[k],marks[k],if(k==2)6 else 4.5,if(k==1)blue else "white")
+    }
+  }
+})
+mset <- c("primary","omit_M4","exclude_flagged")
+fig("S2",389,"Posterior quantiles and sensitivity to additional loss",
+    paste("a and b, Weighted posterior quantiles of the year 7/5 mean ratio from paired draws",
+          "under a shared assay shift. The curves span the 2.5th to 97.5th percentiles.",
+          "Flat segments at one reflect posterior mass at no change. c and d, The lower endpoint",
+          "equals the 2.5th percentile multiplied by the exponential of minus the maximum cumulative",
+          "log loss. Symbols mark no loss, half rate, jump only, full rate and combined loss.",
+          "The upper endpoint stays at the 97.5th percentile. ALTA excludes M3 and M4 in the",
+          "flagged-model analysis. HOPE-B has no flagged models. No observed year 7 ratio enters these curves."),function(){
+  for(k in 1:3) key(c(73,186,302)[k],13,c("Primary","Omit M4","Exclude flagged models")[k],
+                     pal[k],pat[k],marks[k],if(k==1)blue else "white")
+  for(i in 1:4) {
+    j <- (i-1)%%2+1; top <- i<=2
+    L <- c(43,300)[j]; T <- if(top)55 else 237
+    title <- paste(trials[j],if(top)"posterior distribution" else "lower endpoint")
+    p <- if(top) axes(i,title,L,L+194,T,T+115,c(0,100),c(.25,1.52),c(2.5,25,50,75,97.5),c(.5,1,1.5),
+                "Posterior percentile","Year 7 / year 5 mean ratio",xl=c("2.5","25","50","75","97.5")) else
+         axes(i,title,L,L+194,T,T+115,c(-.05,1.51),c(0,.71),0:3/2,c(0,.2,.4,.6),
+                "Maximum cumulative log loss","Lower ratio limit")
+    x <- p$x; y <- p$y
+    if(top) ln(L,y(1),L+194,y(1),hair,.85,"33")
+    for(k in 1:(j+1)) {
+      if(top) {
+        b <- subset(q2,trial==trials[j] & strategy==mset[k])
+        path(x(b$percentile),y(b$ratio),pal[k],if(k==1)1.8 else 1.35,pat[k])
+        ix <- which.min(abs(b$percentile-50))
+        dot(x(50),y(b$ratio[ix]),pal[k],marks[k],5,if(k==1)blue else "white")
+      } else {
+        b <- subset(s2,trial==trials[j] & strategy==mset[k])
+        v <- one(b$lo[b$loss==0])
+        stopifnot(max(abs(b$lo-v*exp(-b$loss)))<1e-7,diff(range(b$hi))<1e-8)
+        t <- seq(0,max(b$loss),length.out=101)
+        path(x(t),y(v*exp(-t)),pal[k],if(k==1)1.8 else 1.2,pat[k])
+        dot(x(b$loss),y(b$lo),pal[k],marks[k],4,if(k==1)blue else "white")
+      }
+    }
+  }
+})
+a3 <- sel(subset(g("transport","22"),rule=="balanced"),"omit",c("None","AFFINE","ALTA"))
+b3 <- subset(g("rolling_summary","19"),design=="FIX" & rule %in% c("Specific","Mismatched"))
+source_plot("S3a",a3)
+source_plot("S3b",b3)
+fig("S3",242,"Assay transfer and reagent choice",
+    paste("a, Factor VIII transfer across products using balanced calibration, with all 11 visits,",
+          "7 after excluding AFFINE and 6 after excluding ALTA. Fixed conversion uses a factor of 1.6.",
+          "b, Rolling factor IX calibration uses earlier visits for each product, with a chromogenic",
+          "reference and three comparisons per reagent. Bars give mean absolute log errors across",
+          "visits. The summaries describe repeated visits without assuming independent participants."),function(){
+  for(i in 1:2) {
+    L <- c(43,300)[i]
+    labs <- if(i==1)c("All visits","No AFFINE","No ALTA") else c("Actin FSL","SynthASil")
+    groups <- if(i==1)c("Identity","Transfer","Fixed 1.6") else c("Identity","Specific","Mismatch")
+    p <- axes(i,c("Factor VIII transfer","Factor IX calibration")[i],L,L+194,59,210,
+         c(.5,length(labs)+.5),c(0,.8),seq_along(labs),0:4/5,ylab="Mean absolute log error",xl=labs,headgap=46)
+    x <- p$x; y <- p$y
+    fill <- c("white","#6599B0","#D4D9DD")
+    edge <- c(muted,blue,muted)
+    for(k in 1:3) {
+      l <- L+65*(k-1)
+      grid.rect(l+4,35,8,7,default.units="native",gp=gpar(col=edge[k],fill=fill[k],lwd=.85))
+      tx(l+8+4,35,groups[k],7.7)
+    }
+    for(j in seq_along(labs)) {
+      if(i==2) f <- sel(b3[startsWith(b3$contrast,labs[j]),],"rule",c("Specific","Mismatched"))
+      v <- if(i==1) c(a3$mae_raw[j],a3$mae_cal[j],a3$mae_fixed[j]) else c(f$raw_mae[1],f$mae)
+      stopifnot(all(v>=0 & v<=.8))
+      u <- x(j)+c(-1,0,1)*if(i==1)18 else 25
+      for(k in 1:3) {
+        grid.rect(u[k],(y(v[k])+y(0))/2,11,y(0)-y(v[k]),default.units="native",
+                  gp=gpar(col=edge[k],fill=fill[k],lwd=.85))
+        tx(u[k],y(v[k])-8.5,fmt(v[k],2),6.8,ink,"centre")
+      }
+    }
+  }
+})
+sbc <- subset(g("sbc","23"),parameter=="log_year5")
+sbc <- sbc[order(sbc$fit,sbc$side,sbc$model),]
+stopifnot(nrow(sbc)==13,all(sbc$n==100))
+source_plot("S4",sbc)
+fig("S4",310,"Rank frequencies and coverage for year 5 log activity",
+    paste("a, Independent fits. b and c, The two sides of joint fits share simulated data.",
+          "Each profile gives rank frequencies from four terminal draws in 100 simulations per model",
+          "and side. The horizontal reference marks the uniform expectation of 20%.",
+          "Below each profile, coverage of nominal 95% intervals appears with exact 95% binomial limits.",
+          "These checks assess the reference sampler."),function(){
+  colors <- c(muted,blue,ink,warm,"#717C86")
+  styles <- c("13","solid","62","32","6212")
+  for(i in 1:3) {
+    a <- sbc[ifelse(sbc$fit=="Independent",1,1+sbc$side)==i,]
+    L <- 43+168*(i-1)
+    p <- axes(i,c("Independent","Joint, side 1","Joint, side 2")[i],L,L+119,36,166,
+          c(-.13,4.13),c(10,30),0:4,seq(10,30,5),"Rank",if(i==1)"Rank frequency (%)" else "")
+    x <- p$x; y <- p$y
+    ln(L,y(20),L+119,y(20),hair,1,"42")
+    tx(L-29,210,"Model",7.5,ink,bold=TRUE)
+    tx(L+118,210,"Coverage (95% CI), %",7.5,muted,"right",TRUE)
+    for(j in seq_len(nrow(a))) {
+      k <- match(a$model[j],paste0("M",0:4))
+      v <- 100*as.numeric(a[j,paste0("r",0:4)])/a$n[j]
+      u <- 225+(k-1)*16
+      path(x(0:4),y(v),colors[k],1.3,styles[k])
+      dot(x(0:4),y(v),colors[k],c(21,21,24,23,25)[k],4.3,if(k==2)blue else "white")
+      key(L-28,u,a$model[j],colors[k],styles[k],c(21,21,24,23,25)[k],if(k==2)blue else "white")
+      tx(L+118,u,sprintf("%.0f  (%.1f to %.1f)",100*a$coverage[j],100*a$lo[j],100*a$hi[j]),7.7,ink,"right")
+    }
+  }
+})
+# A common bandwidth on the log scale keeps all positive interval widths in view.
+bw5 <- .19
+fig("S5",369,"Distribution of interval widths and mean coverage across simulation settings",
+    paste("Year 5 population mean forecasts use data through year 3.",
+          "a, Rapid simulation, 120 settings. b, Bayesian approximation, 16 settings.",
+          "Each ridge shows the distribution of setting-specific mean widths on the natural log scale",
+          "with a Gaussian kernel and bandwidth 0.19. Curves have equal peak height. Ticks mark settings.",
+          "Circles show arithmetic means on the original scale. The percentages give mean coverage",
+          "across settings, with a nominal target of 95%. Comparisons are within design."),function(){
+  labs <- c("Level only","Omit trajectory","Omit assay","Omit shape","Regularized","Equal","Ordinary","Omit M4")
+  for(i in 1:2) {
+    L <- c(72,327)[i]; R <- L+134
+    ticks <- c(.5,1,2,5,10,20,50,100)
+    p <- axes(i,c("Rapid simulation","Bayesian approximation")[i],L,R,49,333,log(c(.4,125)),c(0,1),
+       log(ticks),numeric(),"Mean width (IU/dL, log scale)",xl=ticks,margin=66,axis_y=FALSE,headgap=36)
+    x <- function(v) p$x(log(v))
+    tx(R+38,34,"Coverage",7.5,ink,"right",TRUE)
+    tx(L-65,34,"Forecast",7.5,muted,bold=TRUE)
+    for(k in 1:8) {
+      a <- subset(s5,tier==c("fast","bayes")[i] & method==meth5[k])
+      v <- a$width
+      stopifnot(length(unique(v))>=8,all(v>.4 & v<125))
+      d0 <- density(log(v),bw=bw5,from=log(.4),to=log(125),n=256)
+      h <- 72+35*(k-1)
+      sig <- k==5
+      col <- if(sig) blue else muted
+      u <- p$x(d0$x)
+      z <- h-23*d0$y/max(d0$y)
+      tx(L-7,h-7,labs[k],7.5,if(sig)blue else ink,"right",sig)
+      area(u,z,rep(h,length(z)),if(sig)"#D2E7F0" else "#EEF0F1")
+      path(u,z,col,if(sig)1.65 else 1.1)
+      ln(L,h,R,h,hair,.55)
+      ln(x(v),h+1,x(v),h+4,if(sig)blue else grey,.55)
+      dot(x(mean(v)),h,col,21,5)
+      tx(R+38,h-7,paste0(fmt(mean(a$coverage),1),"%"),7.8,if(sig)blue else ink,"right",sig)
+    }
+  }
+})
+s6 <- subset(g("origin_scores","17A"),method=="regularized")
+s6[c("lower","upper")] <- as.data.frame(wilson(s6$cover,n6))
+stopifnot(nrow(s6)==33,all(s6$origin<s6$year),all(s6$cover>=0 & s6$cover<=100),
+          max(abs(s6$cover_se-sqrt(s6$cover*(100-s6$cover)/(n6-1))))<1e-5)
+source_plot("S6",s6)
+fig("S6",241,"Forecast origin and coverage under late departures",
+    paste("a to c, Coverage of regularized population mean forecasts at years 5, 7 and 10.",
+          "Points represent 1,000 paired replicates per setting. Whiskers give pointwise 95% Wilson",
+          "intervals and sometimes fall within the symbols. The horizontal line marks 95%.",
+          "Origins precede the target year. Symbols are offset horizontally to separate trajectories."),function(){
+  for(k in 1:3) key(c(99,192,331)[k],14,c("Plateau","Delayed decline","Step loss")[k],
+             pal[k],pat[k],marks[k],if(k==1)blue else "white")
+  for(i in 1:3) {
+    L <- 43+168*(i-1)
+    yr <- twin$year[i]
+    ori <- sort(unique(s6$origin[s6$year==yr]))
+    p <- axes(i,paste("Target year",yr),L,L+119,55,205,range(ori)+c(-.16,.16),c(-4,105),
+              ori,seq(0,100,25),"Last training year",if(i==1)"Coverage (%)" else "")
+    x <- p$x; y <- p$y
+    ln(L,y(95),L+119,y(95),grey,.85,"43")
+    for(k in 1:3) {
+      a <- sel(subset(s6,year==yr & world==c("plateau","delayed","step")[k]),"origin",ori)
+      xx <- x(ori)+(k-2)*3.3
+      path(xx,y(a$cover),pal[k],1.5,pat[k])
+      ci_line(xx,y(a$lower),y(a$upper),pal[k])
+      dot(xx,y(a$cover),pal[k],marks[k],5,if(k==1)blue else "white")
+    }
+  }
+})
+```
+```{r export-figures,include=FALSE}
+# Probe the device because some macOS installations report an unavailable Cairo library.
+probe <- function(open) {
+  f <- tempfile()
+  before <- dev.cur()
+  on.exit({
+    if(dev.cur()!=before) dev.off()
+    unlink(f)
+  })
+  tryCatch({
+    suppressWarnings(open(f))
+    dev.cur()!=before
+  },error=function(e) FALSE)
+}
+cairo_ok <- capabilities("cairo") && probe(cairo_pdf) && probe(cairo_ps)
+if (!cairo_ok && !capabilities("aqua") && !requireNamespace("ragg",quietly=TRUE))
+  stop("Install ragg for raster output.")
+raster_device <- function(file,w,h,res,tif) {
+  if (cairo_ok && capabilities(if(tif) "tiff" else "png")) {
+    if(tif) tiff(file,w,h,units="in",res=res,type="cairo",compression="lzw",bg="white")
+    else png(file,w,h,units="in",res=res,type="cairo",bg="white")
+  } else if (requireNamespace("ragg",quietly=TRUE)) {
+    if(tif) ragg::agg_tiff(file,w,h,units="in",res=res,compression="lzw",background="white")
+    else ragg::agg_png(file,w,h,units="in",res=res,background="white")
+  } else if (capabilities("aqua")) {
+    if (tif) tiff(file,w,h,units="in",res=res,type="quartz",compression="lzw")
+    else png(file,w,h,units="in",res=res,type="quartz")
+  } else stop("Install ragg for raster output.")
+}
+record_geometry <- function(no,a) {
+  boxes <- layout_log$panels
+  stopifnot(length(boxes)>=2)
+  groups <- function(j) {
+    val <- vapply(boxes,function(b) round(b$bbox_pt[j],4),0)
+    unname(Filter(function(z) length(z)>1,split(names(boxes),val)))
+  }
+  doc <- list(schema_version=1L,backend="r-grid",figure=list(width_pt=W,height_pt=a$height),
+              panels=unname(boxes),row_groups=groups(4),column_groups=groups(1))
+  manifest <- dest("audit",paste0("Figure_",no,".layout.json"))
+  jsonlite::write_json(doc,manifest,auto_unbox=TRUE,pretty=TRUE,digits=8)
+  if(nzchar(qa_dir)) {
+    audit <- file.path(qa_dir,"audit_panel_alignment.py")
+    check <- suppressWarnings(system2(Sys.which("python"),c(shQuote(audit),shQuote(manifest),
+          "--strict","--require-panel-labels","--json-out",shQuote(sub("layout.json","alignment.json",manifest))),
+          stdout=TRUE,stderr=TRUE))
+    if(!is.null(attr(check,"status"))) stop(paste(check,collapse="\n"))
+  }
+}
+qa_dir <- Sys.getenv("NATURE_FIGURE_QA",unset="")
+if(nzchar(qa_dir)) source(file.path(qa_dir,"panel_alignment.R"),local=TRUE)
+render_one <- function(no,format) {
+  a <- charts[[no]]
+  w <- W/72
+  h <- a$height/72
+  file <- dest(if(format=="png") "proof" else "figures",
+               paste0(params$author,"_Figure_",no,"_Top.",format))
+  switch(format,
+    svg=svglite::svglite(file,width=w,height=h,bg="white"),
+    png=raster_device(file,w,h,180,FALSE),
+    tiff=raster_device(file,w,h,dpi,TRUE),
+    pdf=if(cairo_ok) cairo_pdf(file,w,h,bg="white") else
+        pdf(file,w,h,family="Helvetica",useDingbats=FALSE,bg="white"),
+    eps=if(cairo_ok) cairo_ps(file,w,h,onefile=FALSE,bg="white") else
+        postscript(file,width=w,height=h,family="Helvetica",horizontal=FALSE,
+                   paper="special",onefile=FALSE))
+  on.exit(dev.off())
+  grid.newpage()
+  # An empty family inherits the native Helvetica mapping on base vector devices.
+  face <- if (!cairo_ok && format %in% c("eps","pdf")) "" else "sans"
+  pushViewport(viewport(xscale=c(0,W),yscale=c(a$height,0),gp=gpar(fontfamily=face,fontsize=8)))
+  layout_log$panels <- list()
+  a$draw()
+  if(format=="pdf") record_geometry(no,a)
+  popViewport()
+  file
+}
+# Use native data coordinates for every primitive.
+fmts <- if(final) c("png","pdf","eps","tiff") else c("png","pdf")
+if(final && requireNamespace("svglite",quietly=TRUE)) fmts <- c(fmts,"svg")
+plot_files <- lapply(names(charts),function(no)
+  setNames(vapply(fmts,function(f) render_one(no,f),""),fmts))
+names(plot_files) <- names(charts)
+stopifnot(all(file.size(unlist(plot_files))>1000))
+```
+```{r tables,include=FALSE}
+# Each table carries its own title, group labels, column widths and notes.
+tables <- list()
+put <- function(no,title,x,headers,widths,note,groups=NULL,left=1) {
+  stopifnot(length(headers)==ncol(x),length(widths)==ncol(x),nrow(x)>0,
+            is.null(groups) || length(groups)==nrow(x))
+  names(x) <- headers
+  x[] <- lapply(x,function(v) ifelse(is.na(v),"NA",as.character(v)))
+  tables[[no]] <<- list(title=title,x=x,widths=widths,note=note,groups=groups,left=left)
+  csv(if (is.null(groups)) x else data.frame(Group=groups,x,check.names=FALSE),
+      dest("tables",paste0("Table_",no,".csv")))
+}
+f3 <- function(x) fmt(x,3)
+yes <- function(x) ifelse(x,"Yes","No")
+nm <- function(a) tools::toTitleCase(gsub("_"," ",a))
+fmt_ci <- function(a,b,k=2) paste0(fmt(a,k)," to ",fmt(b,k))
+err <- function(x,se) paste0(fmt(x)," (",fmt(se),")")
+unit_name <- function(x) ifelse(x=="IU_dL","IU/dL","% normal")
+a <- rules
+put("1","Mean log width of the year 7 to year 5 ratio under persistent loss",
+    data.frame(loss,fmt(a$rate),fmt(a$retention),f3(a$box_net),f3(a$width_path),
+               f3(a$time_saved),fmt(a$net_reduction)),
+    c("Loss rule","Rate R","Retention J","Adjusted box","Path","Difference","Reduction (%)"),
+    c(19,10,13,15,12,14,17),
+    paste("Both constructions remove the shared assay multiplier and use the same reference uncertainty.",
+          "R bounds additional annual log loss. J is the minimum retained fraction after one jump.",
+          "Difference equals adjusted box width minus path width. Reduction uses the adjusted box as denominator.",
+          "Widths average the 12 library cells equally. Changes in width do not measure forecast error."))
+w <- g("worlds")
+p <- g("stress_summary")
+v <- sel(subset(p,method=="path"),"world",w$world)
+cell_score <- function(k) {
+  b <- sel(p[p$method==k,],"world",w$world)
+  stopifnot(all(b$valid==w$valid),all(b$histories==sum(refs$n[!refs$off_grid])))
+  err(b$simultaneous,b$mcse)
+}
+put("2","Simultaneous coverage of three true contrasts under future perturbations",
+    data.frame(w$world,yes(v$inside),cell_score("reference_only"),cell_score("box"),cell_score("path")),
+    c("Future mechanism","Inside","Reference only","Marginal box","Path"),
+    c(29,10,21,20,20),
+    paste("Values are percentages with Monte Carlo standard errors in percentage points in parentheses.",
+          "Inside indicates membership in all three scalar projections. The group label concerns the entire path.",
+          "The same library histories recur across mechanisms. Zero estimated Monte Carlo error at a boundary",
+          "does not imply certainty. The box uses separate marginal offsets."),
+    ifelse(w$valid,"Admissible path","Outside the assumed path class"))
+display_name <- function(x) {
+  i <- match(x,strategies)
+  ifelse(is.na(i),x,strategy[i])
+}
+block <- function(x) paste0(x$trial,"   |   Year ",x$horizon,"   |   ",unit_name(x$unit),
+                       "   |   Design n = ",x$n_design,", reported n = ",x$n_reported)
+put("3","Retrospective predictions of reported factor activity means",
+    data.frame(display_name(obs$strategy),fmt(obs$observed),fmt(obs$median),
+               fmt_ci(obs$lower,obs$upper),fmt(obs$ae),f3(obs$crps)),
+    c("Strategy","Observed","Median","95% interval","Absolute error","CRPS"),
+    c(17,15,14,24,17,13),
+    paste("Each predictive distribution uses the design sample size. HOPE-B provides the main retrospective test.",
+          "ALTA comparisons use nominal visits. CRPS denotes continuous ranked probability score.",
+          "Lower scores are preferable within the same outcome and unit. Stable is M0. Omit M4 excludes the spline.",
+          "The two ALTA visits share a cohort. The observations concern individual visit means, not ratios."),
+    block(obs))
+main_n <- length(tables)
+sup <- function(...) put(paste0("S",length(tables)-main_n+1L),...)
+elig <- g("eligibility","18A")
+leads <- g("lead_forecasts","18")
+co <- g("cohort_map","02")
+st <- g("study_map","02")
+a <- co[match(unique(elig$cohort),co$cohort_id),]
+b <- st[match(a$study_id,st$study_id),]
+stopifnot(!anyNA(a$cohort_id),!anyNA(b$study_id))
+sup("Trial and cohort identifiers for temporal comparisons",
+    data.frame(b$trial_name,b$nct_id,a$cohort_id,b$factor_type,b$product_name,a$n_cohort),
+    c("Trial","Registration","Cohort","Factor","Product","Size"),
+    c(17,19,11,10,32,11),
+    "Size refers to the mapped cohort. Visit-specific denominators appear separately. Repeat visits and alternative origins do not add independent cohorts.",
+    left=1:5)
+sup("Forecast eligibility, last training visits and time origins",
+    data.frame(elig$split,elig$last_year,elig$origin,elig$horizon,elig$n_design,elig$n_reported,
+      ifelse(!elig$eligible,"Blocked",ifelse(elig$lead,elig$scope,"Alternative"))),
+    c("Plan","Last year","Origin","Target","Design n","Report n","Role"),
+    c(29,10,10,10,11,11,19),
+    paste("Years refer to time since infusion. Last year is the final training observation. Origin is the planned cutoff.",
+          "An earlier document alone does not certify a historical forecast. No plan was calendar certified.",
+          "Check only indicates an intermediate record. NA denotes unavailable information."),left=c(1,7))
+a <- g("dates","18A")
+sup("Source dates for the retrospective comparisons",
+    data.frame(a$source,a$face,a$first_public,a$version_used,a$origin),
+    c("Source","Document date","First public","Version used","Origin"),
+    c(14,20,20,20,26),
+    "Source identifiers link to the temporal eligibility ledger. A document date and a public release date can differ. NA denotes an unavailable date.",left=c(1,5))
+a <- g("structural")
+a <- a[a$pair==pairs[1],]
+lp <- g("lp")
+sup("Structural offsets for the year 7 to year 5 log contrast",
+    data.frame(alab[match(a$assay,assays)],f3(a$lo),f3(a$hi),f3(a$box_lo),f3(a$box_hi)),
+    c("Assay","Path lower","Path upper","Box lower","Box upper"),c(26,18,18,19,19),
+    paste("Add offsets to the reference log contrast. Box bounds combine marginal extremes before cancellation.",
+          "The largest absolute difference in",nrow(lp),"linear programming checks was",
+          format(max(lp$error),scientific=TRUE,digits=3),". All three pairs appear in 23A_structural.csv."),
+    loss[match(a$rule,ord)])
+a <- g("block_plan","09")
+sup("Summary blocks for the aggregate likelihood",
+    data.frame(a$trial,a$block,a$rows,a$visits,a$methods,a$min_n,a$max_n,unit_name(a$unit)),
+    c("Trial","Block","Rows","Visits","Assays","Min n","Max n","Unit"),
+    c(17,19,9,9,10,10,10,16),
+    "Rows are aggregate records. Repeated visits and assays within a block may involve the same participants.",left=c(1,2,8))
+a <- g("projection_pilot","09")
+sup("Projection checks by generating law and fitted distribution grid",
+    data.frame(a$truth,a$grid,fmt(100*a$coverage),fmt(100*a$mcse),fmt(100*a$empty),f3(a$mean_span)),
+    c("Truth","Grid","Coverage (%)","MCSE (pp)","Empty (%)","Mean span"),c(19,19,17,15,15,15),
+    "The pilot uses simulated aggregate summaries. MCSE is the Monte Carlo standard error in percentage points. Empty is the percentage of empty projections. Mean span excludes missing spans.",
+    a$trial,1:2)
+models <- g("models","10")
+a <- g("weights","18A")
+b <- a[a$split %in% obs$split,]
+sup("Reference trajectories and primary weights for reported means",
+    data.frame(b$model,models$label[match(b$model,models$model)],f3(b$primary),f3(b$equal),f3(b$stable),f3(b$omit_M4)),
+    c("Model","Trajectory","Primary","Equal","Stable","Omit M4"),c(12,32,14,14,14,14),
+    "Weights are specific to each plan. Values use the pre-evaluation archive. The earlier development scores appear separately. Rounding may affect column totals.",
+    b$split,1:2)
+a <- g("totals","12")
+a <- a[order(a$role,a$strategy),]
+sup("Rolling-origin log scores during weight development",
+    data.frame(nm(a$strategy),f3(a$logp),f3(a$gain_equal),f3(a$gain_stable)),
+    c("Strategy","Log score","Gain vs equal","Gain vs stable"),c(32,22,23,23),
+    "Gains subtract the indicated comparator. Higher log scores are preferable within a design. Development designs reuse targets. Their weights do not replace the locked clinical weights.",
+    nm(a$role))
+a <- refs
+cc <- g("calibration")
+u <- cc[match(a$cell,cc$cell),]
+sup("Calibration library, held-out stress cell and joint reference coverage",
+    data.frame(a$cell,a$trajectory,a$law,fmt(a$cv),fmt(a$rho),f3(u$direct),a$n,err(a$simultaneous,a$mcse)),
+    c("Cell","Curve","Law","CV","Corr.","Cutoff","Test n","Coverage (%)"),
+    c(9,10,17,8,10,12,12,22),
+    paste("Cutoff is cell specific. Direct calibration uses the maximum library cutoff of",f3(max(cc$direct)),
+          "for all evaluations. No separate cutoff was fit to the outside cell.",
+          "CV denotes coefficient of variation. Corr. denotes the correlation parameter.",
+          "Parentheses contain conditional Monte Carlo standard errors in percentage points."),
+    ifelse(a$off_grid,"Outside library","Reference library"),c(1,2,3))
+a <- g("reference_summary")
+sup("Comparison of simultaneous calibration rules",
+    data.frame(nm(a$method),a$cells,a$histories,err(a$simultaneous,a$mcse),fmt(a$first),f3(a$width)),
+    c("Method","Cells","Histories","Joint (%)","First (%)","Log width"),c(19,10,15,23,15,18),
+    paste("Joint refers to simultaneous coverage of all three reference contrasts. Parentheses show conditional Monte Carlo standard errors.",
+          "First and log width refer to year 7 versus year 5. Oracle uses the true generating cell.",
+          "Level box calibrates marginal levels before subtraction. Tolerance uses a higher order statistic."),
+    ifelse(a$off_grid,"Outside library","Reference library"))
+for(k in seq_along(pairs)) {
+  a <- subset(g("contrasts"),pair==pairs[k])
+  a <- a[order(match(a$assay,assays),match(a$rule,ord)),]
+  sup(paste("Set inclusion, log width and decline declarations for",tolower(plab[k])),
+      data.frame(loss[match(a$rule,ord)],fmt(a$inclusion_path),fmt(a$inclusion_box),
+        f3(a$width_path),f3(a$width_box),fmt(a$decline_path),fmt(a$decline_box)),
+      c("Loss rule","Path incl.","Box incl.","Path width","Box width","Path dec.","Box dec."),
+      c(20,13,13,14,14,13,13),
+      "Incl. is the percentage covering the whole scalar set. Dec. is the percentage declaring a decline. Each cell has equal weight. Box retains marginal assay allowances. Detailed errors and false declarations appear in 23A_performance.csv.",
+      alab[match(a$assay,assays)])
+}
+a <- g("decisions")
+a <- a[order(a$trajectory,match(a$method,c("reference_only","box","path"))),]
+sup("Decline declarations by generating trajectory under the full rate bound",
+    data.frame(nm(a$method),a$histories,fmt(a$inclusion),f3(a$width),fmt(a$decline),fmt(a$false_decline)),
+    c("Method","Histories","Inclusion (%)","Log width","Decline (%)","False (%)"),
+    c(23,14,17,15,16,15),
+    "Year 7 versus year 5 with a shared assay shift. False is the unconditional percentage of erroneous decline declarations. A method making no declarations also makes no false declarations.",
+    a$trajectory)
+a <- leads[order(match(leads$scope,c("Reported mean","Point","Check only")),leads$horizon,leads$trial),]
+sup("Lead endpoints and point predictions by clinical target",
+    data.frame(a$trial,a$horizon,a$last_year,a$method,unit_name(a$unit),fmt(a$observed),fmt(a$median),fmt(a$ae)),
+    c("Trial","Year","Last","Assay","Unit","Observed","Median","AE"),
+    c(17,7,7,21,13,13,12,10),
+    "Last is the final year in the training data. AE is absolute error. Latent means are compared descriptively with published summaries. The intermediate endpoint serves as a check. Units are not pooled.",
+    ifelse(a$scope=="Reported mean",a$kind,paste(a$kind,a$scope,sep=" / ")),c(1,4,5))
+a <- subset(score,mode=="conditional" & lead & strategy %in% strategies)
+a <- a[order(a$tier!="Main",a$split,match(a$strategy,strategies)),]
+sup("Reported means conditional on the observed sample size",
+    data.frame(display_name(a$strategy),fmt(a$observed),fmt(a$median),fmt_ci(a$lower,a$upper),f3(a$crps),f3(a$logp)),
+    c("Strategy","Observed","Median","95% interval","CRPS","Log density"),c(18,15,13,25,12,17),
+    "Conditional comparisons use the reported sample size. Table 3 uses the design sample size. CRPS denotes continuous ranked probability score. The full individual-model scores appear in 18_reported_scores.csv.",
+    block(a))
+a <- subset(g("clinical"),rule=="full_rate")
+a <- a[order(a$trial,a$strategy,match(a$assay,assays)),]
+sup("Projected mean ratios under alternative assay and model assumptions",
+    data.frame(alab[match(a$assay,assays)],f3(a$ref_median),fmt_ci(a$lo,a$hi,3),fmt(a$certain_decline_mass*100),fmt(a$possible_decline_mass*100)),
+    c("Assay","Median","Ratio range","Certain (%)","Possible (%)"),c(22,14,26,19,19),
+    paste("Year 7 versus year 5. Percentages are reference posterior mass compatible with decline for every or for some admissible perturbation, respectively.",
+          "No probability law is assigned to future offsets. Flagged components in the paired projection check:",
+          paste(unique(ifelse(nzchar(cl$flagged),paste(cl$trial,cl$flagged),paste(cl$trial,"none"))),collapse=", ")),
+    paste(a$trial,nm(a$strategy),sep=" / "))
+a <- g("transport","22")
+a <- a[order(a$omit,a$rule),]
+sup("FVIII transfer versus identity and a fixed multiplier of 1.6",
+    data.frame(nm(a$rule),a$visits,f3(a$mae_raw),f3(a$mae_cal),f3(a$mae_fixed),a$gains,a$losses_fixed),
+    c("Rule","Visits","Identity","Transfer","Fixed","Gains","Losses"),c(20,11,15,15,13,12,14),
+    "Errors are visit-weighted mean absolute log errors. Gains count lower error than identity. Losses count higher error than the fixed multiplier. Multiple visits from a product share evidence.",
+    paste("Study omitted:",a$omit))
+a <- g("rolling_summary","19")
+sup("Within-product rolling assay comparisons",
+    data.frame(a$design,a$contrast,a$rule,a$n,f3(a$raw_mae),f3(a$mae),a$worse),
+    c("Factor","Contrast","Rule","Visits","Identity","Adjusted","Losses"),c(11,24,19,10,12,13,11),
+    "Errors are mean absolute log errors. Losses compare adjusted with identity. FIX contrasts use previous visits. They do not establish cross-product performance.",left=1:3)
+a <- g("convergence","23")
+sup("Sampling diagnostics across fitted and replayed models",
+    data.frame(a$source,a$fits,a$passed,fmt(a$max_rhat,4),floor(a$min_bulk),floor(a$min_tail),f3(a$min_bfmi),a$divergences,a$depth),
+    c("Fit group","Fits","Pass","R-hat","Bulk","Tail","BFMI","Div.","Depth"),c(25,9,9,12,10,10,10,7,8),
+    "R-hat is the maximum. Bulk and tail are minimum effective sample sizes rounded down. BFMI is the minimum Bayesian fraction of missing information. Div. and depth count divergences and depth hits. Groups overlap.")
+a <- g("predictive_summary","23")
+a <- a[order(a$type,a$model),]
+sup("Prior and posterior predictive checks by trajectory",
+    data.frame(a$model,a$profiles,a$entries,a$inside,fmt(a$pct),a$review),
+    c("Model","Profiles","Entries","Inside","Inside (%)","Review"),c(16,17,17,16,18,16),
+    "Entries refer to aggregate training summaries. Review counts concern profile checks. Marginal inclusion of training summaries does not measure forecast coverage.",a$type)
+a <- g("comparison","17")
+sup("Reference prediction performance across stress settings",
+    data.frame(nm(a$method),a$settings,f3(a$mean_rmse),f3(a$mean_crps),f3(a$mean_width),a$lower_crps,a$lower_rmse),
+    c("Method","Settings","RMSE","CRPS","Width","CRPS gains","RMSE gains"),c(19,13,12,12,12,16,16),
+    "Stress settings receive equal weight. Root mean squared error (RMSE), continuous ranked probability score (CRPS) and interval width use the activity scale. Gains count improvements over equal weights.")
+a <- g("drift","17")
+sup("Effect of time-varying assay drift on population mean prediction",
+    data.frame(nm(a$method),f3(a$flat_bias),f3(a$drift_bias),f3(a$flat_rmse),f3(a$drift_rmse),f3(a$delta_rmse),f3(a$delta_rmse_se)),
+    c("Method","Flat bias","Drift bias","Flat RMSE","Drift RMSE","Change","MCSE"),c(20,13,13,14,14,13,13),
+    "Change equals root mean squared error (RMSE) with drift minus RMSE without drift. Monte Carlo standard errors preserve pairing. The exponent in the assay mapping is fixed at 0.75.",
+    paste("Year",a$year))
+```
+```{r editable-documents,include=FALSE}
+# Generate native editable Word tables without an office installation.
+esc <- function(x) {
+  x <- gsub("&","&amp;",as.character(x),fixed=TRUE)
+  x <- gsub("<","&lt;",x,fixed=TRUE)
+  gsub(">","&gt;",x,fixed=TRUE)
+}
+join <- function(x) paste0(x,collapse="")
+para <- function(x,sz=20,bold=FALSE,color="172E40",align="left",before=0,after=60,
+                 start=FALSE,keep=FALSE) {
+  paste0('<w:p><w:pPr>',if(keep)'<w:keepNext/>' else '',
+    if(start)'<w:pageBreakBefore/>' else '',
+    '<w:spacing w:before="',before,'" w:after="',after,'"/><w:jc w:val="',align,
+    '"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/>',
+    if(bold)'<w:b/>' else '', '<w:color w:val="',color,'"/><w:sz w:val="',sz,
+    '"/></w:rPr><w:t xml:space="preserve">',esc(x),'</w:t></w:r></w:p>')
+}
+word_table <- function(no,newpage) {
+  a <- tables[[no]]
+  widths <- round(9800*a$widths/sum(a$widths))
+  tr <- function(values,head=FALSE,section=FALSE) {
+    cells <- vapply(seq_along(values),function(i) {
+      side <- if(i %in% a$left || section) "left" else "right"
+      border <- if(head) '<w:tcBorders><w:bottom w:val="single" w:sz="6" w:color="426775"/></w:tcBorders>' else ''
+      width <- if(section) sum(widths) else widths[i]
+      span <- if(section) paste0('<w:gridSpan w:val="',length(widths),'"/>') else ''
+      paste0('<w:tc><w:tcPr><w:tcW w:w="',width,'" w:type="dxa"/>',span,border,
+             '<w:vAlign w:val="center"/></w:tcPr>',
+             para(values[i],if(head)18 else 19,head||section,
+                  if(section)"00665E" else "162F42",side,if(section)112 else 58,58,keep=section),
+             '</w:tc>')
+    },"")
+    paste0('<w:tr><w:trPr><w:cantSplit/>',if(head)'<w:tblHeader/>' else '',
+           '</w:trPr>',join(cells),'</w:tr>')
+  }
+  rows <- vapply(seq_len(nrow(a$x)),function(i) {
+    group <- !is.null(a$groups) && (i==1 || a$groups[i]!=a$groups[i-1])
+    paste0(if(group)tr(a$groups[i],section=TRUE) else '',tr(unlist(a$x[i,],use.names=FALSE)))
+  },"")
+  paste0(para(paste("TABLE",no),19,TRUE,"00665E",after=75,start=newpage,keep=TRUE),
+    para(a$title,26,TRUE,after=180,keep=TRUE),
+    '<w:tbl><w:tblPr><w:tblW w:w="9800" w:type="dxa"/><w:tblBorders>',
+    '<w:top w:val="single" w:sz="10" w:color="16394A"/>',
+    '<w:bottom w:val="single" w:sz="9" w:color="16394A"/></w:tblBorders>',
+    '<w:tblLayout w:type="fixed"/><w:tblCellMar><w:left w:w="66" w:type="dxa"/>',
+    '<w:right w:w="66" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>',
+    join(paste0('<w:gridCol w:w="',widths,'"/>')),'</w:tblGrid>',
+    tr(names(a$x),TRUE),join(rows),'</w:tbl>',para(a$note,18,FALSE,"364F60",before=145))
+}
+docx <- function(filename,body) {
+  tmp <- tempfile()
+  dir.create(tmp)
+  old <- setwd(tmp)
+  on.exit({setwd(old);unlink(tmp,recursive=TRUE)})
+  dir.create("_rels")
+  dir.create("word")
+  xml <- function(f,s) writeLines(enc2utf8(paste0('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',s)),f,useBytes=TRUE)
+  xml("[Content_Types].xml",paste0(
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+    '<Default Extension="xml" ContentType="application/xml"/>',
+    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'))
+  xml("_rels/.rels",paste0('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'))
+  xml("word/document.xml",paste0('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>',
+    join(body),'<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>',
+    '<w:pgMar w:top="1150" w:bottom="1150" w:left="1053" w:right="1053" w:header="360" w:footer="360" w:gutter="0"/>',
+    '</w:sectPr></w:body></w:document>'))
+  files <- c("[Content_Types].xml","_rels/.rels","word/document.xml")
+  if(requireNamespace("xml2",quietly=TRUE)) invisible(lapply(files,xml2::read_xml))
+  if(nzchar(Sys.which("zip"))) {
+    stopifnot(utils::zip("tables.docx",files,flags="-qX")==0L)
+  } else if(requireNamespace("zip",quietly=TRUE)) {
+    zip::zip("tables.docx",files,mode="mirror")
+  } else stop("Install the R package zip for editable Word output.")
+  entries <- unzip("tables.docx",list=TRUE)$Name
+  stopifnot(setequal(entries[!endsWith(entries,"/")],files),
+            file.copy("tables.docx",dest(filename),overwrite=TRUE))
+}
+ids <- names(tables)
+for (supp in c(FALSE,TRUE)) {
+  numbers <- ids[startsWith(ids,"S")==supp]
+  docx(if(supp)"Supplementary_tables.docx" else "Main_tables.docx",
+       vapply(seq_along(numbers),function(j) word_table(numbers[j],j>1),""))
+}
+legends <- vapply(names(charts),function(i) {
+  a <- charts[[i]]
+  paste0(para(paste0("Figure ",i,". ",a$title),22,TRUE,"005E59",before=150,
+             start=i %in% c("S1","S4"),keep=TRUE),para(a$legend,20))
+},"")
+docx("Figure_legends.docx",legends)
+caption_rows <- bind(lapply(names(charts),function(i) {
+  a <- charts[[i]]
+  data.frame(figure=i,title=a$title,caption=a$legend,width_mm=width_mm,
+             height_mm=25.4*a$height/72,top="Top of page",author=params$author)
+}))
+csv(caption_rows,dest("audit","figure_index.csv"))
+csv(bind(lapply(ids,function(i) data.frame(table=i,title=tables[[i]]$title,
+    rows=nrow(tables[[i]]$x),notes=tables[[i]]$note))),dest("audit","table_index.csv"))
+# Supporting information map and numerical audit.
+supmap <- data.frame(
+  section=paste0("S",1:9),
+  topic=c("Cohorts and forecast origins","Structural bounds and numerical checks",
+          "Reference likelihood and weights","Calibration experiment","Sensitivity and declarations",
+          "Clinical comparisons","Transport and assay choice","Sampling and predictive checks",
+          "Robustness of the reference model"),
+  tables=c("S1 to S3","S4","S5 to S8","S9 to S10","S11 to S14","S15 to S17",
+           "S18 to S19","S20 to S21","S22 to S23"),
+  figures=c("","","","","S1","S2","S3","S4","S5 and S6"))
+csv(supmap,dest("audit","supplement_map.csv"))
+a <- subset(obs,tier=="Main")
+stopifnot(nrow(a)==length(strategies),all(vapply(c("primary","equal","stable"),function(k){
+  item <- paste(c(primary="Main",equal="Equal",stable="Stable")[[k]],"CRPS")
+  t <- db$tables$summary_checks
+  abs(one(t$saved[t$stage=="18" & t$item==item])-one(a$crps[a$strategy==k]))<1e-8
+},TRUE)))
+stopifnot(all(abs(rowSums(as.matrix(sbc[paste0("r",0:4)]))-sbc$n)<1e-8),
+          max(g("lp")$error)<1e-7,all(g("convergence","23")$passed==g("convergence","23")$fits),
+          identical(sha(file.path(d,"SHA256SUMS")),snap))
+stopifnot(file.copy(book,dest("audit",paste0(name,".Rmd")),overwrite=TRUE))
+writeLines(capture.output(sessionInfo()),dest("audit","session.txt"))
+saveRDS(list(tables=tables,figures=caption_rows,source=sources,code=code,release=snap),
+        dest("audit","publication.rds"))
+artifacts <- setdiff(list.files(out,recursive=TRUE),"SHA256SUMS")
+hash <- vapply(dest(artifacts),sha,"")
+writeLines(paste0(hash,"  ",artifacts),dest("SHA256SUMS"))
+```
+
+## Main exhibits
+
+```{r proofs,results='asis'}
+show_fig <- function(i) {
+  a <- charts[[i]]
+  cat("\n\n### Figure ",i,". ",a$title,"\n\n",sep="")
+  cat('<img width="940" alt="',esc(a$title),'" src="',
+      knitr::image_uri(plot_files[[i]][["png"]]),'">\n\n',a$legend,"\n\n",sep="")
+}
+show_tab <- function(i) {
+  a <- tables[[i]]
+  x <- a$x
+  if(!is.null(a$groups)) {
+    v <- a$groups
+    v[which(v[-1]==head(v,-1))+1] <- ""
+    x <- data.frame(Group=v,x,check.names=FALSE)
+  }
+  cat("\n\n### Table ",i,". ",a$title,"\n\n",sep="")
+  cat(knitr::kable(x,format="html",row.names=FALSE,align=c(if(!is.null(a$groups))"l",
+      ifelse(seq_along(a$x) %in% a$left,"l","r"))),sep="\n")
+  cat("\n\n",a$note,"\n\n")
+}
+show_fig("1")
+show_tab("1")
+show_fig("2")
+show_tab("2")
+show_tab("3")
+show_fig("3")
+```
+
+## Supporting information
+
+```{r supplements,results='asis'}
+print(tab(supmap))
+for (i in names(charts)[startsWith(names(charts),"S")]) show_fig(i)
+for (i in ids[startsWith(ids,"S")]) show_tab(i)
+```
+
+## Export checks
+
+```{r final-review}
+tab(data.frame(check=c("Release","Main figures","Supplementary figures","Main tables",
+  "Supplementary tables","Input links","TIFF resolution","Output files"),
+  result=c(id,3,length(charts)-3,main_n,length(tables)-main_n,nrow(sources),
+           if(final)paste(dpi,"dpi") else "Preview only",length(artifacts))))
+```
+
+The output directory is `r substring(out,nchar(root)+2L)`. For each figure submit one version only.
+The source map, figure index, supplementary section map, rendered table values and file checksums
+support the final manuscript audit. The audit folder is for internal use.
+

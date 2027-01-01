@@ -1,0 +1,832 @@
+---
+title: "DURA-GT | Cross-assay and cross-product validation"
+subtitle: "Stage 19 | Transport of assay ratios and prediction of later OSA means"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  revision: "r2"
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,message=FALSE,error=FALSE)
+stage <- "19_cross_assay_product_validation"
+book <- knitr::current_input(dir=TRUE)
+if (!length(book)) {
+  params <- list(snapshot="v1",revision="r2")
+  f <- file.path(c("Rmd","."),paste0(stage,".Rmd"))
+  book <- f[file.exists(f)][1]
+}
+id <- params$snapshot
+rev_id <- params$revision
+stopifnot(all(grepl("^[A-Za-z0-9_-]+$",c(id,rev_id))),file.exists(book))
+root <- dirname(normalizePath(book,winslash="/"))
+prior_stage <- "18A_temporal_validation_readiness"
+while (!dir.exists(file.path(root,"data","interim",prior_stage,id,rev_id))) {
+  if (root==dirname(root)) stop("Run 18A r2 locally and save this notebook in the project.")
+  root <- dirname(root)
+}
+path <- function(...) file.path(root,...)
+locked <- path("data","interim",prior_stage,id,rev_id)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+helper <- paste0("18A_readiness_",id,"_",rev_id,".R")
+sums <- readLines(file.path(locked,"SHA256SUMS"))
+stopifnot(paste(sha(path("R",helper)),helper,sep="  ") %in% sums)
+sys.source(path("R",helper),envir=environment())
+audit <- verify18A(root,id,rev_id)
+tab <- function(z) knitr::kable(z,digits=3,row.names=FALSE)
+T18 <- audit$tables
+getfile <- function(name) {
+  z <- T18$inputs$path
+  q <- z[basename(z)==name]
+  if (length(q)!=1L) stop("Missing or ambiguous locked input ",name)
+  path(q)
+}
+bind <- function(lst) {
+  z <- do.call(rbind,unname(lst))
+  rownames(z) <- NULL
+  z
+}
+folder <- function(stage) path("data","interim",stage,id)
+d18 <- file.path(folder("18_temporal_validation"),rev_id)
+d6 <- folder("06_assay_discrepancy")
+d15 <- folder("15_simulation_assay")
+verified <- function(d,file) {
+  f <- file.path(d,file)
+  sums <- readLines(file.path(d,"SHA256SUMS"))
+  if (!file.exists(f) || !paste(sha(f),file,sep="  ") %in% sums)
+    stop("Missing or changed input ",f)
+  f
+}
+read19 <- function(d,file) read.csv(verified(d,paste0(file,".csv")),stringsAsFactors=FALSE)
+for (nm in c("09_aggregate_likelihood","10_trajectory"))
+  sys.source(getfile(paste0(nm,"_",id,".R")),envir=environment())
+sys.source(verified(d18,paste0("18_validation_",id,"_",rev_id,".R")),envir=environment())
+prev <- readRDS(verified(d18,"validation.rds"))$tables
+lock <- sha(file.path(locked,"SHA256SUMS"))
+stopifnot(prev$provenance$lock==lock,identical(prev$weights,T18$weights))
+x <- readRDS(getfile("refined_models.rds"))$independent
+models <- x$models$model
+v <- read19(d6,"visit_contrasts")
+extra <- read19(d6,"other_contrasts")
+panels <- read19(d6,"calibration")
+se6 <- read19(d6,"se_scenarios")
+meta <- read19(d6,"input_manifest")
+sim <- read19(d15,"transfer_type")
+act <- read.csv(getfile("activity.csv"))
+bmn <- read.csv(getfile("bmn_endpoints.csv"))
+tasks <- subset(prev$eligibility,methods>1 & lead)
+stopifnot(!anyDuplicated(tasks$split),all(tasks$eligible),all(tasks$method=="CSA/unreported"))
+out <- folder(stage)
+cache <- file.path(out,"cache")
+dir.create(cache,recursive=TRUE,showWarnings=FALSE)
+RNGkind("Mersenne-Twister","Inversion","Rejection")
+```
+
+
+```{r bank, include=FALSE}
+# Reproduce the conditional observation operator from Stage 10.
+# Use its original training covariance to whiten the training residuals.
+build19 <- function(a,method,n) {
+  z <- a$set$z
+  b <- a$bank
+  add <- z[match(method,z$method),]
+  add$record <- "NEW"
+  add$year <- a$set$horizon
+  add$n <- n
+  add$mean <- 1
+  add$sd <- add$q1 <- add$median <- add$q3 <- NA_real_
+  aug <- rbind(z,add)
+  bind(lapply(seq_len(b$K),function(j) {
+    laws <- setNames(rep(list(law10(b$grid[j,])),nrow(aug)),aug$record)
+    joint <- ag_prepare(aug,laws,b$simulations,b$seed,b$rt,b$ra)
+    f <- b$kernels[[j]]
+    k <- length(f$y)
+    L <- t(chol(joint$cov))
+    stopifnot(nrow(L)==k+1,all(joint$map$index[seq_len(k)]==f$map$index))
+    coef <- backsolve(chol(f$cov),L[k+1,seq_len(k)])
+    h <- drop(crossprod(diag(nrow(z))[f$map$index,,drop=FALSE],coef))
+    c(offset=joint$center[k+1]+sum(coef*(f$y-f$center)),sigma=L[k+1,k+1],h)
+  }))
+}
+operator19 <- function(s,method,n) {
+  key <- digest::digest(list(lock,s,method,n,body(build19),R.version.string,RNGkind()),
+                        algo="sha256")
+  f <- file.path(cache,paste0(key,".rds"))
+  if (!file.exists(f)) {
+    b <- build19(resolve10(x,s,models[1]),method,n)
+    tmp <- tempfile(tmpdir=cache)
+    saveRDS(list(key=key,b=b,hash=digest::digest(b)),tmp)
+    stopifnot(file.rename(tmp,f))
+  }
+  obj <- readRDS(f)
+  stopifnot(identical(obj$key,key),identical(obj$hash,digest::digest(obj$b)))
+  obj$b
+}
+ops <- list()
+for (s in tasks$split) {
+  a <- x$sets[[s]]
+  z <- a$z
+  stopifnot(max(z$year)<=a$origin,a$origin<a$horizon)
+  if (tasks$scope[tasks$split==s]=="Reported mean") {
+    ops[[s]] <- setNames(lapply(unique(z$method),function(method) {
+      v0 <- z[z$method==method,]
+      operator19(s,method,v0$n[which.max(v0$year)])
+    }),unique(z$method))
+  }
+}
+```
+
+
+```{r data, include=FALSE}
+# The estimand is a ratio of published group means, never an individual factor.
+for (side in c("num","ref")) {
+  ids <- if (side=="num") v$numerator_id else v$reference_id
+  d <- act[match(ids,act$activity_id),]
+  stopifnot(!anyNA(d$activity_id),all(d$cohort_id==v$cohort_id),
+    all(d$unit_std==v$unit_std),all(d$source_id==v$source_id),
+    all(d$n_analyzed==v[[paste0("n_",side)]]),!any(d$blocked),
+    max(abs(d$mean_std-v[[side]]))<1e-8)
+  v[[paste0(side,"_method")]] <- paste(d$assay_std,d$reagent_std,sep="/")
+}
+stopifnot(!anyDuplicated(v[c("pair_id","contrast")]),all(v$num>0 & v$ref>0),
+          max(abs(log(v$num/v$ref)-v$log_ratio))<1e-10)
+v$uncertain_n <- v$numerator_id %in% bmn$record[bmn$assay=="OSA" & !bmn$score_density]
+v$core <- with(v,same_n & n_ref>1 & !at_blq_value & !uncertain_n & cohort_type!="subgroup")
+v$reason <- with(v,ifelse(uncertain_n,"Unverified OSA denominator",
+              ifelse(cohort_type=="subgroup","Overlapping subgroup",
+              ifelse(!same_n,"Unequal denominators",ifelse(n_ref<2,"Singleton",
+              ifelse(at_blq_value,"Reporting floor","Core"))))))
+fv <- subset(v,factor_type=="FVIII" & contrast=="OSA / CSA")
+fix <- subset(v,factor_type=="FIX")
+core <- subset(fv,core)
+stopifnot(length(unique(core$product_id))>=2,length(unique(fix$product_id))==1)
+# Build an exact forward OSA target list from the Stage 18 lead plans.
+targets <- bind(lapply(tasks$split,function(s) {
+  p <- tasks[tasks$split==s,]
+  z <- x$sets[[s]]$z
+  hold <- subset(v,reference_id==p$record & nominal_year==p$horizon)
+  stopifnot(nrow(hold)==p$methods-1,all(hold$cohort_id==p$cohort),
+    all(hold$ref_method==p$method),all(hold$unit_std==p$unit),
+    all(hold$ref==p$observed),all(hold$n_ref==p$n_reported),
+    setequal(hold$num_method,setdiff(z$method,p$method)),
+    !any(c(hold$reference_id,hold$numerator_id) %in% z$record),
+    max(z$year)<=p$origin,p$origin<p$horizon)
+  hold$split <- s
+  hold$scope <- p$scope
+  hold$design_n <- vapply(hold$num_method,function(k) {
+    h <- z[z$method==k,]
+    h$n[which.max(h$year)]
+  },0)
+  hold
+}))
+```
+
+
+```{r transfer, include=FALSE}
+# Equal weight to families and cohorts, then median log ratio across visits.
+center19 <- function(d) {
+  stopifnot(nrow(d)>0,all(is.finite(d$log_ratio)))
+  a <- aggregate(log_ratio~family_id+cohort_id,d,median)
+  mean(aggregate(log_ratio~family_id,a,mean)$log_ratio)
+}
+predict_ratio19 <- function(d,key) {
+  tr <- d[d$product_id!=key,]
+  stopifnot(nrow(tr)>0,!any(tr$product_id==key))
+  center19(tr)
+}
+compare19 <- function(d,log_ratio,rule,design) {
+  err <- log_ratio-d$log_ratio
+  baseline <- abs(d$log_ratio)
+  data.frame(design,rule,d[c("trial_name","product_id","family_id","cohort_id",
+    "pair_id","contrast","nominal_year","unit_std","n_num","n_ref","num","ref","ratio")],
+    predicted_ratio=exp(log_ratio),osa=d$ref*exp(log_ratio),csa=d$num*exp(-log_ratio),
+    abs_osa=abs(d$ref*exp(log_ratio)-d$num),abs_csa=abs(d$num*exp(-log_ratio)-d$ref),
+    signed_log=err,abs_log=abs(err),raw_abs_log=baseline,loss_change=abs(err)-baseline,
+    worse=abs(err)>baseline+1e-12,better=abs(err)<baseline-1e-12)
+}
+lopo19 <- function(d,label) bind(lapply(unique(d$product_id),function(key) {
+  tr <- d[d$product_id!=key,]
+  test <- d[d$product_id==key,]
+  stopifnot(!any(tr$family_id %in% test$family_id),
+            !any(tr$pair_id %in% test$pair_id))
+  # Negative control: arbitrary held-product ratios must leave the fitted ratio intact.
+  r <- predict_ratio19(d,key)
+  stress <- d
+  stress$log_ratio[stress$product_id==key] <- 100
+  stopifnot(identical(r,predict_ratio19(stress,key)))
+  p <- compare19(test,r,"Other product",label)
+  p$donors <- paste(sort(unique(tr$trial_name)),collapse=" + ")
+  p
+}))
+screens <- list(Core=core,All=fv,Large=subset(core,n_ref>=meta$min_n),
+  Subgroups=subset(fv,!uncertain_n & same_n & n_ref>1 & !at_blq_value &
+    !(family_id %in% fv$family_id[fv$cohort_type=="subgroup"] & cohort_type!="subgroup")),
+  Include_dose=subset(fv,core|uncertain_n))
+transfer <- bind(lapply(names(screens),function(k) lopo19(screens[[k]],k)))
+direct <- subset(transfer,design=="Core")
+summarize19 <- function(d) {
+  base <- mean(d$raw_abs_log)
+  data.frame(n=nrow(d),raw_mae=base,mae=mean(d$abs_log),
+     gain_pct=100*(1-mean(d$abs_log)/base),log_rmse=sqrt(mean(d$signed_log^2)),
+     better=sum(d$better),worse=sum(d$worse))
+}
+summary19 <- function(d,keys) bind(lapply(split(d,interaction(d[keys],drop=TRUE)),
+    function(a) cbind(a[1,keys,drop=FALSE],summarize19(a))))
+by_product <- summary19(transfer,c("design","product_id","donors","predicted_ratio"))
+by_trial <- summary19(direct,c("trial_name","unit_std","predicted_ratio"))
+by_screen <- summary19(transfer,"design")
+# Additional benchmarks use distinct information sets.
+same_product <- bind(lapply(unique(core$family_id),function(k) {
+  test <- subset(core,family_id==k)
+  tr <- subset(core,family_id!=k & product_id==test$product_id[1])
+  if (nrow(tr)) compare19(test,center19(tr),"Other study, same product","Study holdout")
+}))
+fixed_ratio <- exp(design10(x$sets[[names(ops)[1]]])$mu_delta)
+fixed_ref <- compare19(core,log(fixed_ratio),"Stage 10 reference","Benchmark")
+# Annual and interval summaries stay separate from the visit calibration set.
+outlying <- subset(extra,factor_type=="FVIII" & contrast=="OSA / CSA")
+other <- bind(lapply(seq_len(nrow(outlying)),function(i) {
+  d <- outlying[i,]
+  compare19(d,predict_ratio19(core,d$product_id),"Visit to interval",d$window)
+}))
+# Dependence sensitivity for contrasts with known SDs. Do not invent missing SEs.
+uncertain <- merge(direct,se6[c("pair_id","contrast","rho","se_log_ratio")],
+                   by=c("pair_id","contrast"))
+uncertain$break_even <- log(uncertain$predicted_ratio)/2
+uncertain$margin <- log(uncertain$ratio)-uncertain$break_even
+uncertain$lower_margin <- uncertain$margin-qnorm(.975)*uncertain$se_log_ratio
+uncertain$upper_margin <- uncertain$margin+qnorm(.975)*uncertain$se_log_ratio
+uncertain$clear <- uncertain$lower_margin>0
+rho_summary <- aggregate(clear~rho,uncertain,sum)
+rho_summary$available <- as.integer(table(uncertain$rho)[as.character(rho_summary$rho)])
+```
+
+
+```{r rolling, include=FALSE}
+# Predict a ratio at a later visit from earlier ratios in the same cohort.
+# Only the translation step uses the contemporaneous CSA result.
+roll19 <- function(d,screen) {
+  bind(lapply(seq_len(nrow(d)),function(i) {
+    t <- d[i,]
+    prior <- subset(d,cohort_id==t$cohort_id & nominal_year<t$nominal_year)
+    own <- subset(prior,contrast==t$contrast)
+    if (nrow(own)<2) return(NULL)
+    stopifnot(all(prior$nominal_year<t$nominal_year),
+              !any(prior$pair_id==t$pair_id))
+    rules <- c(Specific=median(own$log_ratio))
+    if (t$factor_type=="FIX") {
+      opposite <- subset(prior,contrast!=t$contrast)
+      rules <- c(rules,Pooled=mean(tapply(prior$log_ratio,prior$contrast,median)),
+                 Mismatched=median(opposite$log_ratio))
+    }
+    bind(lapply(names(rules),function(k) {
+      r <- compare19(t,unname(rules[k]),k,screen)
+      r$last_year <- max(own$nominal_year)
+      r$visits <- nrow(own)
+      r$equal_n <- t$same_n
+      r$matched_history <- all(own$same_n)
+      r
+    }))
+  }))
+}
+fix_csa <- subset(fix,ref_method=="CSA/unreported")
+roll <- rbind(roll19(fix_csa,"FIX"),roll19(core,"FVIII"))
+roll_summary <- summary19(roll,c("design","contrast","rule"))
+hold_fix <- subset(roll,design=="FIX" & nominal_year==max(fix_csa$nominal_year))
+# Same-size earlier contrasts with both methods present, where available.
+strict_fix <- bind(lapply(split(fix_csa,fix_csa$contrast),function(d) {
+  t <- d[which.max(d$nominal_year),]
+  z <- subset(d,nominal_year<t$nominal_year & same_n)
+  p <- compare19(t,median(z$log_ratio),"Equal N history","FIX sensitivity")
+  p$visits <- nrow(z)
+  p
+}))
+# This indirect ratio is redundant with the two OSA to CSA comparisons.
+direct_fix <- subset(fix,ref_method!="CSA/unreported")
+for (i in seq_len(nrow(direct_fix))) {
+  t <- direct_fix[i,]
+  z <- subset(fix_csa,pair_id==t$pair_id)
+  stopifnot(abs(t$ratio-z$ratio[z$num_method==t$num_method]/
+                     z$ratio[z$num_method==t$ref_method])<1e-9)
+}
+threshold <- read19(d6,"threshold_support")
+support <- aggregate(activity_id~panel_factor+pair_statistic,panels,length)
+```
+
+
+```{r integration, include=FALSE}
+# Standard normal quadrature for the nonlinear rate and share parameters.
+normal19 <- function(n) {
+  J <- matrix(0,n,n)
+  J[cbind(seq_len(n-1),2:n)] <- sqrt(seq_len(n-1))
+  e <- eigen(J+t(J),symmetric=TRUE)
+  keep <- e$vectors[1,]!=0
+  data.frame(node=e$values[keep],w=e$vectors[1,keep]^2)
+}
+paths19 <- function(a,m,n) {
+  d <- model10$dimension[match(m,models)]-1
+  g <- normal19(if (d==3) 2L*floor(sqrt(n))+3L else n)
+  if (d==0) g <- data.frame(node=0,w=1)
+  q <- as.matrix(expand.grid(lapply(1:3,function(j) if (j<=d) seq_len(nrow(g)) else 1L)))
+  u <- data.frame(log_level=rep(0,nrow(q)),z.2=g$node[q[,1]],z.3=g$node[q[,2]],z.4=g$node[q[,3]])
+  w <- rep(1,nrow(q))
+  for (j in seq_len(d)) w <- w*g$w[q[,j]]
+  times <- c(a$set$z$year,a$set$horizon)-a$set$anchor
+  U <- do.call(cbind,lapply(times,function(t) curve10(u,m,t,a$prior)))
+  list(path=U,log_mass=log(w))
+}
+# Integrate the Gaussian prior on the intercept and method coefficients exactly.
+# The working likelihood and priors are those of the Stage 10 fitting engine.
+integrate19 <- function(a,method,op,paths,rule) {
+  g <- design10(a$set)
+  b <- a$bank
+  H <- g$H
+  hh <- as.numeric(colnames(H)==method)
+  mu <- c(a$prior$mu_level,if (rule=="Pooled") 0*g$mu_delta else g$mu_delta)
+  sd <- c(a$prior$sd_level,if (rule=="Integrated") g$sd_delta else 0*g$sd_delta)
+  X <- rbind(cbind(1,H),c(1,hh))
+  E <- sweep(X,2,sd,"*")
+  u <- sweep(paths$path,2,drop(X%*%mu),"+")
+  N <- g$N
+  Z <- E[seq_len(N),,drop=FALSE]
+  v <- u[,seq_len(N),drop=FALSE]
+  pieces <- lapply(seq_len(b$K),function(k) {
+    Q <- matrix(b$precision_flat[k,],N)
+    B <- b$linear_term[k,]
+    Qv <- v%*%Q
+    R <- chol(diag(ncol(Z))+crossprod(Z,Q%*%Z))
+    V <- chol2inv(R)
+    f <- sweep(-Qv,2,B,"+")%*%Z
+    post <- f%*%V
+    lw <- paths$log_mass+b$constant_term[k]+drop(v%*%B)-
+          rowSums(Qv*v)/2+rowSums(f*post)/2-sum(log(diag(R)))
+    h <- if (is.null(op)) rep(0,N+2L) else op[k,]
+    A <- c(-h[-(1:2)],1)
+    l <- drop(crossprod(E,A))
+    loc <- drop(u%*%A)+h[1]+drop(post%*%l)
+    sig <- sqrt(h[2]^2+drop(crossprod(l,V%*%l)))
+    cbind(lw=lw,loc=loc,sig=rep(sig,length(loc)))
+  })
+  q <- do.call(rbind,pieces)
+  w <- exp(q[,1]-max(q[,1]))
+  stopifnot(nrow(q)>0,all(is.finite(q)),all(q[,3]>0))
+  list(loc=q[,2],sig=q[,3],w=w/sum(w))
+}
+# Systematic component sampling and common normal draws for paired scores.
+sample19 <- function(d,B,seed) {
+  set.seed(seed)
+  u <- (seq_len(B)-runif(1))/B
+  j <- findInterval(u,cumsum(d$w))+1L
+  stopifnot(all(j<=length(d$w)))
+  data.frame(log_location=d$loc[j],log_sd=d$sig[j],
+             replicate_mean=rlnorm(B,d$loc[j],d$sig[j]))
+}
+# Independent replay of the frozen posterior with the target reagent selected.
+replay19 <- function(s,m,method,op,j) {
+  a <- resolve10(x,s,m)
+  d <- a$fit$draws
+  t <- a$set$horizon
+  p <- predict10(x,s,m,t,method,cuts=numeric())
+  loc <- log(p$mean)
+  sig <- rep(0,nrow(d))
+  if (!is.null(op)) {
+    r <- op[d$shape,,drop=FALSE]
+    eta <- as.matrix(d[paste0("eta.",seq_len(nrow(a$set$z)))])
+    loc <- loc+r[,1]-rowSums(eta*r[,-(1:2),drop=FALSE])
+    sig <- r[,2]
+  }
+  set.seed(18000L+j)
+  data.frame(log_location=loc,log_sd=sig,
+             replicate_mean=if (is.null(op)) p$mean else rlnorm(length(loc),loc,sig))
+}
+```
+
+
+```{r temporal, include=FALSE}
+# Pooled refits set every assay contrast to zero in training and prediction.
+# Fixed uses the original prior locations. For FIX these are zero.
+B <- 8192L
+orders <- c(31L,61L)
+reps <- 4L
+fit19 <- function(s,method,obs,reference=FALSE) {
+  op <- ops[[s]][[method]]
+  w <- subset(T18$weights,split==s)
+  stopifnot(identical(w$model,models),abs(sum(w$primary)-1)<1e-9)
+  fits <- lapply(models,function(m) resolve10(x,s,m))
+  score <- function(draws) {
+    y <- bind(draws)
+    mass <- rep(w$primary/vapply(draws,nrow,1L),vapply(draws,nrow,1L))
+    if (is.null(op)) {
+      med <- mix18A(setNames(lapply(draws,function(u) u$replicate_mean),models),
+                    setNames(w$primary,models))$median
+      return(data.frame(median=med,ae=abs(med-obs),crps=NA_real_,lower=NA_real_,
+        upper=NA_real_,hit=NA,logp=NA_real_,width=NA_real_,interval_score=NA_real_))
+    }
+    r <- score18(y,mass,obs)
+    r[c("median","ae","crps","lower","upper","hit","logp","width","interval_score")]
+  }
+  calc <- function(draws,rule,order,replicate) {
+    data.frame(split=s,method,observed=obs,rule,order,replicate,score(draws))
+  }
+  draws <- lapply(seq_along(models),function(j) replay19(s,models[j],method,op,j))
+  base <- calc(draws,"Frozen",0,0)
+  if (reference) return(base)
+  rules <- c("Pooled","Integrated")
+  if (any(design10(fits[[1]]$set)$mu_delta!=0)) rules <- c(rules,"Fixed")
+  estimates <- list(base)
+  for (n in orders) {
+    paths <- lapply(seq_along(models),function(j) paths19(fits[[j]],models[j],n))
+    for (rule in rules) {
+      post <- lapply(seq_along(models),function(j)
+        integrate19(fits[[j]],method,op,paths[[j]],rule))
+      sim <- lapply(seq_len(reps),function(i)
+        lapply(seq_along(models),function(j) sample19(post[[j]],B,19000L+i*100L+j)))
+      for (i in seq_len(reps))
+        estimates[[length(estimates)+1L]] <- calc(sim[[i]],rule,n,i)
+      combined <- lapply(seq_along(models),function(j) bind(lapply(sim,function(b) b[[j]])))
+      estimates[[length(estimates)+1L]] <- calc(combined,rule,n,0)
+    }
+  }
+  bind(estimates)
+}
+replayed <- bind(lapply(tasks$split,function(s) {
+  p <- tasks[tasks$split==s,]
+  z <- fit19(s,p$method,p$observed,TRUE)
+  old <- subset(prev$lead_forecasts,split==s)
+  z$median_gap <- z$median-old$median
+  z$score_gap <- if (p$scope=="Reported mean") z$crps-
+    subset(prev$reported_scores,split==s & mode=="design" & strategy=="primary")$crps else NA
+  z
+}))
+stopifnot(max(abs(c(replayed$median_gap,replayed$score_gap)),na.rm=TRUE)<1e-7)
+runs <- bind(lapply(seq_len(nrow(targets)),function(i) {
+  r <- targets[i,]
+  fit19(r$split,r$num_method,r$num)
+}))
+temporal <- subset(runs,replicate==0 & (order==max(orders)|rule=="Frozen"))
+attr19 <- function(d) paste(d$split,d$method)
+baseline <- subset(temporal,rule=="Pooled")
+j <- match(attr19(temporal),attr19(baseline))
+temporal$ae_change <- temporal$ae-baseline$ae[j]
+temporal$crps_change <- temporal$crps-baseline$crps[j]
+temporal$year <- tasks$horizon[match(temporal$split,tasks$split)]
+temporal$input_n <- targets$design_n[match(attr19(temporal),paste(targets$split,targets$num_method))]
+temporal$report_n <- targets$n_num[match(attr19(temporal),paste(targets$split,targets$num_method))]
+```
+
+
+```{r blind, include=FALSE}
+# Hold out all OSA values of the recipient product, including early visits.
+# Rebuild each reference-only bank, with equal trajectory weights and no method shift.
+ref19 <- function(s,z,base) {
+  key <- digest::digest(list(lock,s,z,base$grid,base$simulations,base$seed,
+                              base$rt,base$ra,R.version.string,RNGkind()),algo="sha256")
+  f <- file.path(cache,paste0("ref_",key,".rds"))
+  if (!file.exists(f)) {
+    b <- bank10(z,base$grid,base$simulations,base$seed,base$rt,base$ra)
+    tmp <- tempfile(tmpdir=cache)
+    saveRDS(list(key=key,bank=b,hash=digest::digest(b)),tmp)
+    stopifnot(file.rename(tmp,f))
+  }
+  obj <- readRDS(f)
+  stopifnot(identical(obj$key,key),identical(obj$hash,digest::digest(obj$bank)))
+  obj$bank
+}
+reference19 <- function(s) {
+  a <- resolve10(x,s,models[1])
+  keep <- a$set$z$method==a$set$reference
+  z <- a$set$z[keep,]
+  stopifnot(length(unique(z$year))>=2,min(z$year)==a$set$anchor,
+    all(z$method=="CSA/unreported"),all(z$year<a$set$horizon))
+  if (!all(keep)) a$bank <- ref19(s,z,a$bank)
+  a$set$z <- z
+  a$fit <- NULL
+  stopifnot(design10(a$set)$J==0)
+  w <- subset(T18$weights,split==s)
+  stopifnot(all(abs(w$primary-1/length(models))<1e-10))
+  med <- vapply(orders,function(n) {
+    draws <- lapply(models,function(m) {
+      q <- integrate19(a,a$set$reference,NULL,paths19(a,m,n),"Pooled")
+      list(loc=q$loc,sig=q$sig,w=q$w/length(models))
+    })
+    cdf <- function(t) sum(vapply(draws,function(q)
+      sum(q$w*pnorm(t,q$loc,q$sig)),0))-.5
+    exp(uniroot(cdf,c(-20,20),tol=1e-9)$root)
+  },0)
+  c(median=unname(tail(med,1)),grid_gap=diff(med))
+}
+lead <- subset(prev$eligibility,lead & method=="CSA/unreported")
+idx <- match(lead$record,fv$reference_id)
+blind_plan <- lead[!is.na(idx),]
+blind_targets <- fv[na.omit(idx),]
+stopifnot(!anyDuplicated(fv$reference_id),
+          all(blind_targets$ref==blind_plan$observed),
+          all(blind_targets$nominal_year==blind_plan$horizon))
+# Donor information is restricted on elapsed visit time, without calendar certification.
+blind <- bind(lapply(seq_len(nrow(blind_plan)),function(i) {
+  p <- blind_plan[i,]
+  t <- blind_targets[i,]
+  train <- subset(fv,product_id!=t$product_id & nominal_year<=p$last_year & audit_end_year<=p$last_year &
+    timing_ok & same_n & n_ref>1 & !at_blq_value & !uncertain_n)
+  if (!nrow(train)) stop("No eligible donor for ",p$split)
+  stopifnot(!any(train$product_id==t$product_id),max(train$nominal_year)<p$horizon)
+  b <- reference19(p$split)
+  ratio <- exp(center19(train))
+  single <- p$methods==1
+  raw <- if (single) prev$lead_forecasts$median[match(p$split,prev$lead_forecasts$split)] else b[["median"]]
+  pred <- raw*ratio
+  data.frame(split=p$split,trial=p$trial,year=p$horizon,unit=p$unit,tier=p$tier,
+    uncertain_n=t$uncertain_n,last_year=p$last_year,recipient=t$product_id,
+    donor=paste(unique(train$product_id),collapse="+"),
+    donor_rows=paste(sort(train$pair_id),collapse=" "),donor_last=max(train$nominal_year),
+    csa_source=if(single) "Frozen CSA" else "CSA refit",csa_pred=raw,grid_pred=b[["median"]],csa_observed=t$ref,ratio=ratio,osa_observed=t$num,osa_pred=pred,
+    raw_ae=abs(raw-t$num),transfer_ae=abs(pred-t$num),fixed_ae=abs(raw*fixed_ratio-t$num),
+    worse=abs(pred-t$num)>abs(raw-t$num),grid_gap=b[["grid_gap"]],
+    trajectory_log_error=log(raw/t$ref),assay_log_error=log(ratio/t$ratio),
+    total_log_error=log(pred/t$num))
+}))
+stopifnot(max(abs(with(blind,trajectory_log_error+assay_log_error-total_log_error)))<1e-9)
+```
+
+
+```{r check, include=FALSE}
+# Compare analytic refits with chains. Keep numerical and clinical variation separate.
+tuned <- subset(temporal,rule=="Integrated")
+small <- subset(runs,order==min(orders) & replicate==0 & rule=="Integrated")
+original <- subset(temporal,rule=="Frozen")
+stopifnot(identical(attr19(tuned),attr19(small)),identical(attr19(tuned),attr19(original)))
+numerics <- data.frame(tuned[c("split","method")],
+    median_grid=tuned$median-small$median,median_stan=tuned$median-original$median,
+    crps_grid=tuned$crps-small$crps,crps_stan=tuned$crps-original$crps)
+paired <- bind(lapply(unique(temporal$split),function(s) {
+  z <- subset(runs,split==s & order==max(orders))
+  z <- z[order(z$replicate),]
+  bind(lapply(unique(z$method),function(k) {
+    ref <- subset(z,method==k & rule=="Integrated")
+    bind(lapply(setdiff(unique(z$rule),"Integrated"),function(r) {
+      alt <- subset(z,method==k & rule==r)
+      stopifnot(ref$replicate[1]==0,identical(ref$replicate,alt$replicate))
+      diff <- ref$crps-alt$crps
+      ae <- ref$ae-alt$ae
+      data.frame(split=s,method=k,comparator=r,
+        crps_change=diff[1],crps_mcse=sd(diff[-1])/sqrt(reps),
+        crps_gain=-100*diff[1]/alt$crps[1],ae_change=ae[1],
+        ae_mcse=sd(ae[-1])/sqrt(reps),ae_gain=-100*ae[1]/alt$ae[1])
+    }))
+  }))
+}))
+# The two translated directions have exactly opposite signed log errors.
+stopifnot(max(abs(log(direct$csa/direct$ref)+direct$signed_log))<1e-9,
+  max(abs(log(direct$osa/direct$num)-direct$signed_log))<1e-9,
+  all(direct$better==(log(direct$ratio)>log(direct$predicted_ratio)/2)),
+  all(direct$predicted_ratio>1),all(is.finite(temporal$median)),
+  !any(duplicated(temporal[c("split","method","rule")])))
+other_tests <- rbind(direct[c("design","rule","trial_name","pair_id","raw_abs_log","abs_log","better","worse","signed_log")],
+  same_product[c("design","rule","trial_name","pair_id","raw_abs_log","abs_log","better","worse","signed_log")],
+  fixed_ref[c("design","rule","trial_name","pair_id","raw_abs_log","abs_log","better","worse","signed_log")])
+benchmarks <- summary19(other_tests,c("trial_name","rule"))
+balanced <- subset(by_product,design=="Core")
+overall <- subset(by_screen,design=="Core")
+balance_gain <- 100*(1-mean(balanced$mae)/mean(balanced$raw_mae))
+vs_fixed <- merge(direct[c("pair_id","trial_name","abs_log")],
+          fixed_ref[c("pair_id","abs_log")],by="pair_id",suffixes=c("_transfer","_fixed"))
+vs_fixed$transfer_worse <- vs_fixed$abs_log_transfer>vs_fixed$abs_log_fixed
+# Agreement with the sign of the primary contrasts under Stan replay.
+checks <- data.frame(split=original$split,method=original$method,
+   stable_ae=sign(original$ae_change)==sign(tuned$ae_change),
+   stable_crps=sign(original$crps_change)==sign(tuned$crps_change))
+if (!all(checks$stable_ae,checks$stable_crps,na.rm=TRUE)) warning("Check numerical agreement.")
+risk <- data.frame(domain=c("FVIII group mean conversion","FIX reagent differences",
+  "Transfer to another FIX product","Long-term OSA transfer","Patient threshold transport"),
+  status=c("Supported in two products","Reagent-specific","Unidentified",
+     "Horizon-sensitive","No matched threshold reports"),
+  action=c("Show both product directions and the constant-ratio comparator",
+    "Preserve reagent labels and mismatched controls","Do not borrow from different estimands",
+    "Retain the uncertainty and imputation flags","Keep assay-specific threshold estimands"))
+run_summary <- data.frame(item=c("Clinical visit contrasts","Core FVIII visits","Held FVIII products",
+  "Core gains vs identity","Core losses vs identity","Core losses vs fixed 1.6",
+  "Core mean absolute log error before","Core mean absolute log error after",
+  "Visit weighted reduction percent","Product balanced reduction percent",
+  "Expanded losses vs identity","FIX rolling contrasts","Mismatched FIX losses",
+  "Eligible FIX product holdouts","Later OSA targets","Reference-only extrapolations",
+  "Uncertain OSA denominators","Reference-only losses vs identity",
+  "Prior score replay max gap","Integrated CRPS grid max gap","Integrated CRPS vs Stan max gap",
+  "Integrated median vs Stan max gap","Both assays with threshold rows"),
+  value=c(nrow(v),nrow(core),nrow(balanced),sum(direct$better),sum(direct$worse),
+    sum(vs_fixed$transfer_worse),overall$raw_mae,overall$mae,overall$gain_pct,balance_gain,
+    sum(transfer$design=="All" & transfer$worse),sum(roll$design=="FIX" & roll$rule=="Specific"),
+    sum(roll$rule=="Mismatched" & roll$worse),0L,nrow(targets),nrow(blind),
+    sum(blind$uncertain_n),sum(blind$worse),max(abs(replayed$score_gap),na.rm=TRUE),
+    max(abs(numerics$crps_grid),na.rm=TRUE),max(abs(numerics$crps_stan),na.rm=TRUE),
+    max(abs(numerics$median_stan)),sum(threshold$both)))
+stopifnot(max(abs(subset(paired,comparator=="Pooled")$ae_change-tuned$ae_change))<1e-8)
+fixed_summary <- summarize19(fixed_ref)
+blind$observed_ratio <- blind$osa_observed/blind$csa_observed
+blind$identity_break_even <- (1+blind$ratio)/2
+stopifnot(all(blind$ratio>1),
+  all(blind$worse==(blind$osa_observed/blind$csa_pred<blind$identity_break_even)))
+```
+
+
+```{r plot, include=FALSE}
+figure19 <- function(direct,roll) {
+  old <- par(no.readonly=TRUE)
+  on.exit(par(old))
+  par(mfrow=c(1,2),oma=c(2,0,0,0),mar=c(4.5,8.6,3,1),las=1,mgp=c(2.4,.6,0),cex.axis=.88,
+      fg="#263F52",col.axis="#263F52",col.lab="#263F52",col.main="#163545")
+  panel <- function(d,label,title) {
+    y <- rev(seq_len(nrow(d)))
+    color <- ifelse(d$worse,"#BD4B29","#057569")
+    plot(0,type="n",xlim=c(0,max(.8,d$abs_log,d$raw_abs_log)+.03),ylim=c(.25,max(y)+.75),xaxs="i",axes=FALSE,
+         xlab="Absolute log error",ylab="",main=title)
+    axis(1,at=seq(0,.8,.2))
+    axis(2,at=y,labels=label,tick=FALSE)
+    abline(v=seq(0,.8,.2),col="#E8EEF0")
+    segments(d$raw_abs_log,y,d$abs_log,y,lwd=2,col=color)
+    points(d$raw_abs_log,y,pch=21,bg="white",col="#344B60",lwd=1.5,cex=1.1)
+    points(d$abs_log,y,pch=19,col=color,cex=1.15)
+  }
+  a <- direct[order(direct$trial_name,direct$nominal_year),]
+  panel(a,paste(a$trial_name,paste0("W",round(52*a$nominal_year))),"FVIII  |  Other product")
+  b <- subset(roll,design=="FIX" & rule=="Specific")
+  b <- b[order(b$contrast,b$nominal_year),]
+  panel(b,paste(sub(" / CSA","",b$contrast),paste0("M",round(12*b$nominal_year))),
+        "FIX  |  Earlier reagent data")
+  mtext("Open circles: no adjustment      Solid circles: adjusted      Teal: lower error      Orange: higher error",
+        side=1,outer=TRUE,line=.4,cex=.82,col="#263F52")
+}
+```
+
+
+```{r release, include=FALSE}
+inputs <- c(book,file.path(c(d6,d15,locked,d18),"SHA256SUMS"),
+            getfile("refined_models.rds"),getfile("activity.csv"),getfile("bmn_endpoints.csv"))
+provenance <- data.frame(path=substring(normalizePath(inputs,winslash="/"),nchar(root)+2),
+                         sha256=unname(vapply(inputs,sha,"")))
+tables <- list(run_summary=run_summary,visit_contrasts=v,core_product=balanced,
+   core_trial=by_trial,core_predictions=direct,screen_summary=by_screen,
+   screen_product=by_product,transfer=transfer,benchmarks=benchmarks,
+   same_product=same_product,fixed=fixed_ref,fixed_summary=fixed_summary,
+   vs_fixed=vs_fixed,interval_checks=other,uncertainty=uncertain,
+   correlation_checks=rho_summary,rolling=roll,rolling_summary=roll_summary,
+   strict_fix=strict_fix,paired_support=support,threshold_support=threshold,
+   simulation_context=sim,targets=targets,temporal=temporal,paired=paired,
+   reference_only=blind,replicates=runs,replay=replayed,numerics=numerics,
+   sign_agreement=checks,weights=subset(T18$weights,split %in% c(tasks$split,blind$split)),
+   risk_followup=risk,provenance=provenance)
+result <- list(tables=tables,settings=list(snapshot=id,revision=rev_id,orders=orders,
+            draws=B,reps=reps,fixed_ratio=fixed_ratio,lock=lock))
+tmp <- tempfile("release_",tmpdir=dirname(out))
+dir.create(tmp)
+for (nm in names(tables)) write.csv(tables[[nm]],file.path(tmp,paste0(nm,".csv")),
+  row.names=FALSE,na="",fileEncoding="UTF-8")
+saveRDS(result,file.path(tmp,"validation.rds"),version=3)
+capture.output(sessionInfo(),file=file.path(tmp,"session.txt"))
+pdf(file.path(tmp,"assay_transfer.pdf"),width=11,height=5.4,useDingbats=FALSE)
+tryCatch(figure19(direct,roll),finally=dev.off())
+helper19 <- paste0("19_validation_",id,".R")
+dump(c("bind","center19","predict_ratio19","compare19","lopo19","summarize19",
+   "summary19","roll19","figure19"),file=file.path(tmp,helper19),envir=environment(),
+   control=c("keepInteger","keepNA","showAttributes","digits17"))
+env19 <- new.env(parent=as.environment("package:stats"))
+sys.source(file.path(tmp,helper19),envir=env19)
+stopifnot(isTRUE(all.equal(env19$lopo19(core,"Core"),lopo19(core,"Core"))),
+  identical(env19$center19(core),center19(core)))
+files <- list.files(tmp,full.names=TRUE)
+writeLines(paste(vapply(files,sha,""),basename(files),sep="  "),file.path(tmp,"SHA256SUMS"))
+verify19 <- function(d) {
+  hashes <- readLines(file.path(d,"SHA256SUMS"))
+  f <- file.path(d,substring(hashes,67))
+  stopifnot(all(file.exists(f)),all(vapply(f,sha,"")==substr(hashes,1,64)),
+            identical(readRDS(file.path(d,"validation.rds")),result))
+}
+verify19(tmp)
+dest <- path("R",helper19)
+if (file.exists(dest)) stopifnot(sha(dest)==sha(file.path(tmp,helper19)))
+if (file.exists(file.path(out,"SHA256SUMS"))) {
+  verify19(out)
+} else {
+  release <- list.files(tmp,full.names=TRUE)
+  stopifnot(all(file.copy(release,out,overwrite=FALSE)))
+  verify19(out)
+}
+unlink(tmp,recursive=TRUE)
+if (!file.exists(dest)) stopifnot(file.copy(file.path(out,helper19),dest))
+stopifnot(sha(dest)==sha(file.path(out,helper19)))
+if (!length(knitr::current_input())) print(run_summary,row.names=FALSE)
+```
+
+## When does calibration improve prediction?
+
+In the two FVIII products, using the other product's assay ratio reduced mean absolute log error from **`r round(overall$raw_mae,3)`** to **`r round(overall$mae,3)`** across `r nrow(direct)` matched visits. A fixed multiplier of `r fixed_ratio` gave an error of **`r round(fixed_summary$mae,3)`**. The observed gain supports distinguishing assays. The evidence for estimating the ratio anew depends on the comparator and the reagent.
+
+This exploratory analysis uses the Stage 18 eligibility decisions and trajectory weights. The new OSA targets and comparisons have no prospective or calendar certification. The unit of analysis is a reported group mean. Repeated visits share participants. Product holdouts in opposite directions share source studies. Counts below describe the observed evidence and carry no independent-trial interpretation.
+
+```{r assay-figure,fig.width=11,fig.height=5.4,dpi=135}
+figure19(direct,roll)
+```
+
+Both panels use a contemporaneous chromogenic assay (CSA) mean to predict the one-stage assay (OSA) mean. The left panel learns the ratio from another product. The right panel learns the ratio from earlier visits with the same reagent in BENEGENE-2. Each line connects the two errors for one target. W and M denote weeks and months.
+
+## FVIII across products
+
+Within each cohort, take the median log ratio of OSA to CSA. Average the cohort estimates within each study family, then average across families. Exponentiate to obtain a multiplier. Each holdout excludes the entire recipient product from ratio estimation. All eligible donor visits contribute regardless of date. A perturbation check changes every held ratio and verifies identical predictions of the multiplier.
+
+The baseline uses the CSA mean directly. The adjusted prediction multiplies CSA by the estimated ratio. The reverse prediction divides OSA by the ratio. Both directions give the same absolute log error, so each visit counts once. A reduction of `r round(overall$gain_pct,1)`% with equal visit weights compares with `r round(balance_gain,1)`% with equal product weights. The log ratio is dimensionless. Original activity units stay separate.
+
+```{r product-results}
+tab(unique(core[c("product_id","product_name","trial_name","unit_std","within_person")]))
+tab(balanced[c("product_id","donors","predicted_ratio","n","raw_mae","mae","better","worse")])
+tab(benchmarks[c("trial_name","rule","n","raw_mae","mae","gain_pct")])
+```
+
+The Stage 10 reference uses the ALTA prior median. Its provenance differs from product holdout estimation. The transferred estimate had higher error than this benchmark at `r sum(vs_fixed$transfer_worse)` of `r nrow(vs_fixed)` visits. Same-product study holdouts require a second eligible study. Product, study population, reporting conventions and assay practice vary together.
+
+### Sensitivity to reporting and dependence
+
+Core visits require equal reported sample sizes above one, verified denominators, no reporting-floor flag and no overlapping subgroup. Equal sample sizes alone do not establish identical participants. GENEr8-1 includes imputed summaries. Large requires at least `r meta$min_n` observations. Subgroups replaces the corresponding parent summaries. Include_dose adds the two dose contrasts with uncertain OSA denominators. All includes overlapping and small groups as a stress test. Each screen re-estimates the multiplier.
+
+```{r sensitivity}
+tab(by_screen)
+tab(subset(transfer,worse,select=c(design,trial_name,pair_id,n_num,n_ref,ratio,predicted_ratio,raw_abs_log,abs_log)))
+```
+
+For a multiplier above one, calibration improves absolute log error exactly when the observed ratio exceeds the square root of the multiplier. The table counts lower 95% limits above this boundary among visits with reported dispersion. Stage 06 delta-method standard errors vary with the assumed correlation between assays. These limits condition on the donor multiplier and exclude estimation error in the donor and between-study variation.
+
+```{r dependence}
+tab(rho_summary)
+```
+
+## Reagent specificity within a product
+
+Use at least two earlier visits in the same cohort. Specific uses the median log ratio for the same reagent. Pooled gives equal weight to the two reagent medians. Mismatched deliberately substitutes the other reagent. Some visits use different denominators. The second table restricts the history for the last FIX visit to equal denominators, allowing one earlier observation as a sensitivity check.
+
+```{r reagent}
+tab(roll_summary)
+tab(strict_fix[c("contrast","visits","ratio","predicted_ratio","raw_abs_log","abs_log")])
+```
+
+The mismatch increased error on `r sum(roll$rule=="Mismatched" & roll$worse)` of `r sum(roll$rule=="Mismatched")` targets. SynthASil and Actin FSL represent two reagents within one FIX product. A second comparable FIX product is required for direct product validation.
+
+## Future OSA means from earlier visits
+
+No contemporaneous CSA result enters these predictions. The refits use the same early visits, aggregate likelihood, shape grid and trajectory weights. Pooled sets assay offsets to zero. Fixed sets offsets to their Stage 10 prior centers. For FIX this coincides with Pooled. Integrated averages over their joint posterior with trajectory and shape parameters. Frozen replays the Stage 11B Stan draws for numerical comparison. The OSA predictions themselves were generated in Stage 19.
+
+```{r future}
+tab(temporal[c("split","method","rule","input_n","report_n","observed","median","ae","crps")])
+tab(subset(temporal,is.finite(crps),select=c(split,rule,lower,upper,width,hit,logp)))
+tab(paired[c("split","method","comparator","crps_change","crps_mcse","crps_gain","ae_change","ae_gain")])
+```
+
+Errors are in percentage points of normal activity. Lower continuous ranked probability score (CRPS) and absolute error (AE) favor better predictions. Changes subtract the comparator from Integrated. Gains express a percentage reduction. ALTA uses the last training sample size for the reported-mean distribution. Both ALTA endpoints favor accounting for assay differences over pooling. The fixed multiplier yielded the lowest CRPS at both horizons. Two observations from one cohort do not establish interval calibration. BENEGENE-2 compares latent medians to reported means as point checks because the observed denominator declined to 13. A future mean and a same-visit assay conversion address different questions.
+
+## Future OSA with no earlier recipient OSA
+
+Fit the recipient's CSA trajectory alone. Reuse the Stage 18 latent forecast when training already used CSA alone. For ALTA rebuild the covariance bank with only CSA rows. Estimate the multiplier from another product using eligible visits with known window ends no later than the recipient's last training year. This elapsed-time restriction differs from calendar availability. Early GENEr8-1 subgroup summaries supply the donor information for ALTA. All comparisons here use point errors in the original unit.
+
+```{r reference-only}
+tab(blind[c("split","unit","tier","uncertain_n","csa_pred","ratio","osa_observed","osa_pred","raw_ae","transfer_ae","fixed_ae")])
+tab(blind[c("split","csa_observed","observed_ratio","trajectory_log_error","assay_log_error","total_log_error")])
+```
+
+The signed log error adds two terms, the CSA trajectory error and the error in the transported ratio. A multiplier above one improves absolute point error when observed OSA divided by predicted CSA exceeds the midpoint between one and the multiplier. This retrospective identity explains why a close assay ratio still increased error in the year 7 dose comparison. The incoming CSA prediction already exceeded observed CSA. Both 270-201 dose results carry uncertain OSA denominators. GENEr8-1 retains its imputation restriction. These checks overlap the earlier analyses.
+
+## Scope of inference
+
+Annual and interval summaries stay separate. Ratios of paired measurements, slopes and ratios of group means target different quantities. No study here reports matched threshold strata for both assays. Patient-level threshold transfer requires additional evidence.
+
+```{r evidence}
+tab(support)
+tab(threshold)
+tab(sim[c("assay","factor_type","settings","replicates","raw_rmse","ratio_rmse","improved")])
+tab(risk)
+```
+
+The Stage 15 simulations above compare held-product log ratio errors. Product heterogeneity reversed the gains seen under a shared ratio. The empirical comparisons support reporting by factor, reagent and forecast setting, with both identity and fixed-ratio benchmarks retained.
+
+## Numerical verification
+
+Gaussian integration over the level and assay coefficients is analytic. Gauss-Hermite quadrature handles nonlinear trajectory parameters at two resolutions. The three-dimensional model uses smaller tensor grids. Four common-random-number replicates of `r B` draws per trajectory assess integration noise in paired comparisons. Primary scores pool these draws before scoring. Monte Carlo errors exclude uncertainty between studies and in the covariance bank. The replay table compares CSA results against Stage 18. The second table compares the integrated OSA predictions against a coarser grid and Stan draws.
+
+```{r diagnostics}
+tab(replayed[c("split","median_gap","score_gap")])
+tab(numerics)
+tab(checks)
+tab(run_summary)
+```
+
+The release contains the row-level results, donor IDs, original activity record IDs, session information and input hashes. Place the notebook in the project Rmd directory. Run after the local Stage 18 release and its matching Stage 18A revision. The notebook saves its own outputs under data/interim/19_cross_assay_product_validation and exports reusable functions to R. Keep results from distinct computational environments separate.

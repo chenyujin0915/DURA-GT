@@ -1,0 +1,583 @@
+---
+title: "DURA-GT | Temporal validation readiness"
+subtitle: "Stage 18A | Evidence timing, eligibility and forecast rules"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  revision: "r2"
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+
+stage <- "18A_temporal_validation_readiness"
+input <- knitr::current_input(dir=TRUE)
+if (!length(input)) {
+  params <- list(snapshot="v1",revision="r2")
+  names18 <- paste0(stage,c("_r2.Rmd",".Rmd"))
+  opts <- c(file.path(".",names18),file.path("Rmd",names18))
+  if (requireNamespace("rstudioapi",quietly=TRUE) && rstudioapi::isAvailable()) {
+    active <- rstudioapi::getSourceEditorContext()$path
+    if (length(active) && startsWith(basename(active),stage)) opts <- c(active,opts)
+  }
+  input <- opts[file.exists(opts)][1]
+}
+if (!length(input) || is.na(input) || !file.exists(input))
+  stop("Save the Stage 18A notebook under the project root or Rmd folder, then knit.")
+id <- params$snapshot
+rev_id <- params$revision
+stopifnot(all(grepl("^[A-Za-z0-9_-]+$",c(id,rev_id))))
+input <- normalizePath(input,winslash="/")
+root <- dirname(input)
+while (!dir.exists(file.path(root,"data","interim","12_predictive_stacking",id))) {
+  if (root==dirname(root)) stop("No matching Stage 12 project above ",input)
+  root <- dirname(root)
+}
+message("Project root = ",root)
+path <- function(...) file.path(root,...)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+tab <- function(x) knitr::kable(x,row.names=FALSE,digits=4)
+rows <- function(s) read.delim(text=s,sep="|",quote="",strip.white=TRUE,na.strings="-")
+bind <- function(x) do.call(rbind,x)
+asof <- as.Date("2026-12-31")
+read_fields <- function(f,cols=NULL) {
+  nm <- names(read.csv(f,nrows=0))
+  if (is.null(cols)) cols <- nm
+  if (!all(cols %in% nm)) stop(basename(f)," missing ",paste(setdiff(cols,nm),collapse=", "))
+  read.csv(f,colClasses=ifelse(nm %in% cols,NA,"NULL"),na.strings=c("","NA"),
+           stringsAsFactors=FALSE,check.names=FALSE)[cols]
+}
+registry <- new.env(parent=emptyenv())
+track <- function(f,expected=NULL) {
+  if (length(f)!=1L || !file.exists(f)) stop("Missing input file at ",paste(f,collapse=", "))
+  key <- substring(normalizePath(f,winslash="/"),nchar(root)+2L)
+  h <- sha(f)
+  if (!is.null(expected) && !identical(unname(expected),h)) stop("Digest mismatch for ",key)
+  registry[[key]] <- h
+  f
+}
+track(input)
+checked <- function(k,file) {
+  f <- Sys.glob(path("data","interim",paste0(k,"*"),id,file))
+  stopifnot(length(f)==1L)
+  sums <- readLines(track(file.path(dirname(f),"SHA256SUMS")))
+  track(f,substr(sums[sub("^[^ ]+ +","",sums)==file],1,64))
+}
+csv <- function(k,name,cols=NULL) read_fields(checked(k,paste0(name,".csv")),cols)
+
+cfg <- readRDS(track(path("config","project.rds")))
+fr <- path(cfg$frozen,id)
+mf <- file.path(fr,"manifest.csv")
+reg <- file.path(fr,"source_registry.csv")
+if (!file.exists(reg)) stop("Missing source registry at ",reg,
+  ". Check the Stage 00 frozen directory and restore the matching Stage 01 snapshot.")
+if (file.exists(mf)) {
+  manifest <- read_fields(track(mf),c("path","sha256"))
+  source_check <- "Stage 01 manifest"
+} else {
+  # Use the verified historical inventory without rewriting the snapshot.
+  hist01 <- csv("11A_","integrity")
+  hist01 <- hist01[as.character(hist01$stage) %in% c("01","1"),]
+  stopifnot(nrow(hist01)>0,all(hist01$pass),all(hist01$expected==hist01$actual))
+  manifest <- data.frame(path=hist01$file,sha256=hist01$expected)
+  source_check <- "Stage 11A verified copy of Stage 01 checksums"
+  message("Missing ",mf,". Checking the registry and every original against Stage 11A.")
+}
+stopifnot(!anyDuplicated(manifest$path))
+sr <- read_fields(track(reg,manifest$sha256[manifest$path=="source_registry.csv"]),
+                  c("source_id","frozen_path","sha256"))
+stopifnot(!anyDuplicated(sr$source_id),!anyDuplicated(sr$frozen_path),nrow(sr)>0,
+          setequal(sr$frozen_path,grep("^files/",manifest$path,value=TRUE)),
+          all(sr$sha256==manifest$sha256[match(sr$frozen_path,manifest$path)]))
+for (j in seq_len(nrow(sr))) track(file.path(fr,sr$frozen_path[j]),sr$sha256[j])
+m12 <- csv("12_","manifest")
+for (nm in c("09_aggregate_likelihood","10_trajectory","12_stacking")) {
+  file <- paste0(nm,"_",id,".R")
+  sys.source(track(path("R",file),m12$sha256[m12$file==file]),envir=environment())
+}
+model_file <- checked("11B","refined_models.rds")
+stopifnot(sha(model_file)==m12$sha256[m12$file=="refined_models.rds"])
+x <- readRDS(model_file)$independent
+stack <- readRDS(checked("12_","stacking.rds"))
+plan <- csv("10_","training_plan")
+ledger <- csv("10_","training_ledger")
+links <- csv("11B","independent_links")
+flags <- csv("11B","forecast",c("key","side","year","shape_review","gap_review",
+                                "shift_review","tail_review","center_review","pass"))
+models <- as.character(x$models$model)
+stopifnot(identical(models,paste0("M",0:4)),!anyDuplicated(plan$split))
+```
+
+
+```{r evidence, include=FALSE}
+# Adjudicated source dates are metadata. Retain the report date separately.
+dates <- rows("source|face|first_public|version_used|locator|url
+F34|2022-12-15|2023-02-28|2023-02-28|Hemgenix EMA/46569/2023 Table 6|https://www.ema.europa.eu/en/medicines/human/EPAR/hemgenix
+S01|-|2025-12-07|2025-12-07|HOPE-B M60 online publication|https://pubmed.ncbi.nlm.nih.gov/41358585/
+F32|2024-05-30|2024-08-01|2025-06-04|Durveqtix EMA/323453/2024 Table 5, revised copy|https://www.ema.europa.eu/en/medicines/human/EPAR/beqvez
+F37|2022-06-23|2022-09-06|2022-09-06|Roctavian EMA/685615/2022 Tables 6, 14 and 23|https://www.ema.europa.eu/en/medicines/human/EPAR/roctavian
+F02|-|2026-03-27|2026-03-27|GENEr8-1 W260 online report|https://pubmed.ncbi.nlm.nih.gov/42064204/
+F47|-|2025-09-30|2025-09-30|ALTA registry results|https://clinicaltrials.gov/study/NCT03061201?tab=history
+F45|-|2022-06-16|2024-06-28|AMT-061 registry results, use last posted version|https://clinicaltrials.gov/study/NCT03489291?tab=history
+F13|-|2026-02-24|2026-02-24|SPK-9001 Fig 1B, online report|https://pubmed.ncbi.nlm.nih.gov/41734390/
+P21|-|2021-08-11|2021-08-11|270-201 earlier low-dose report|https://pubmed.ncbi.nlm.nih.gov/34378280/
+S24|-|2024-02-05|2024-02-05|270-201 interim Fig 3, N cross-checked later|https://pubmed.ncbi.nlm.nih.gov/38317480/
+F05|-|2024-07-08|2024-07-08|270-201 Fig 2 and section 3.4|https://pubmed.ncbi.nlm.nih.gov/38975624/")
+dates$version_used <- as.Date(dates$version_used)
+dates$first_public <- as.Date(dates$first_public)
+ext <- csv("08A","external_sources",c("source","url","frozen_v1"))
+stopifnot(all(dates$source %in% c(sr$source_id,ext$source)),
+          !anyDuplicated(dates$source),all(dates$first_public<=dates$version_used),
+          all(dates$version_used<=asof))
+dates$origin <- ifelse(dates$source %in% sr$source_id,"Snapshot","Stage 08A supplement")
+old <- csv("12_","sources")
+stopifnot(all(old$report_date==dates$face[match(old$source,dates$source)]),!any(old$public_asof))
+for (s in c("F45","F47")) {
+  ct <- jsonlite::fromJSON(file.path(fr,sr$frozen_path[sr$source_id==s]))$protocolSection$statusModule
+  d <- dates[dates$source==s,]
+  stopifnot(as.Date(ct$resultsFirstPostDateStruct$date)==d$first_public,
+            as.Date(ct$lastUpdatePostDateStruct$date)==d$version_used)
+}
+review <- rows("trial|search_terms|corroboration|decision
+HOPE-B|Hemgenix EPAR FIX 24 months 5 years|https://pubmed.ncbi.nlm.nih.gov/38437857/|Use F34 central OSA M12, M18 and M24. Five half-life exclusion. Baseline substitution possible without valid measures. M6 sensitivity. No digitization or late label.
+GENEr8-1|Roctavian EPAR FVIII W104 five years|https://pubmed.ncbi.nlm.nih.gov/36812433/|Only W52 clears past-only review. F37 W104 next assessment unresolved. Exclude corrected W104 and crossing W156. W260 imputed mITT, separate from rollover.
+BENEGENE-2|Beqvez Durveqtix EPAR 15 24 36 months|https://pubmed.ncbi.nlm.nih.gov/39321362/|F32 severity replacement after withdrawal, dropout or restart. Retain assay-specific N. M15 paper does not establish the full input series.
+ALTA|NCT03061201 104 weeks CSA registry history|https://pubmed.ncbi.nlm.nih.gov/37871576/|Earlier paper insufficient for identical two-assay summaries. Registry floor 0.9, 96-hour exclusion and restart exclusion.
+AMT-061 IIb|NCT03489291 AMT-061 phase 2b year 5|https://pubmed.ncbi.nlm.nih.gov/40188458/|Do not assign the updated file to first posting. Week 6 and Y1 only. Small observed series.
+SPK-9001|fidanacogene annual geometric mean ASH 3347|https://ashpublications.org/blood/article/134/Supplement_1/3347/423714/|Earlier abstract supports definitions. Complete annual inputs traced to F13. Weeks are derived labels, not exact last draws.
+270-201|valoctocogene 270-201 4 5 6 7 years CSA|https://doi.org/10.1111/hae.14936|Observed CSA only. Separate doses. W104 carry-forward uncertainty and nearby later summaries. Y6 high dose is an intermediate check.")
+review$review_date <- asof
+stopifnot(setequal(plan$trial,review$trial))
+```
+
+
+```{r targets, include=FALSE}
+# One lead specification per reported target. Alternatives share target IDs.
+route <- rows("split|record|tier|lead|scope
+HOPE_3_5|AC0065|Main|TRUE|Reported mean
+HOPE_early|AC0065|Early start|FALSE|Reported mean
+GEN_3_5|AC0056|Blocked|FALSE|None
+GEN_early|AC0056|Imputation|TRUE|Point
+ALTA_3_5|AC0016|Nominal|TRUE|Reported mean
+ALTA_2_3|AC0010|Nominal|TRUE|Reported mean
+AMT_early|AC0091|Early start|TRUE|Point
+BENE_2_3|AC0179|Nominal|TRUE|Point
+SPK_3_5|AC0117|Annual|TRUE|Point
+SPK_annual_Y5_to_Y6|AC0118|Annual|TRUE|Point
+4E13_with_LOCF|AC0109|Dose|FALSE|Point
+4E13_Y4_to_Y6|AC0109|Dose|TRUE|Point
+6E13_omit_Y2_Y5|AC0107|Dose|TRUE|Point
+6E13_omit_Y5|AC0107|Dose|FALSE|Point
+6E13_Y5_to_Y6|S24_CO024_CSA|Intermediate|TRUE|Check only
+6E13_Y5_to_Y7|AC0107|Dose|FALSE|Point")
+stopifnot(setequal(route$split,plan$split),!anyDuplicated(route$split))
+p <- cbind(plan,route[match(plan$split,route$split),-1])
+stopifnot(all(p$eligible==(p$tier!="Blocked")),!any(p$calendar),
+          all(tapply(p$lead,p$record,sum)==1),all(!p$lead|p$eligible))
+meta <- csv("05A","activity",c("activity_id","source_id","cohort_id","nominal_year",
+          "assay_std","reagent_std","unit_std","n_analyzed","time_label","role_05a",
+          "analysis_population","denominator_basis","mean_type","measure_type"))
+a <- meta[meta$activity_id %in% p$record,]
+stopifnot(all(a$mean_type=="arithmetic"),all(a$measure_type=="absolute"),
+          all(a$role_05a %in% c("primary_visit","outside_review")))
+targets <- with(a,data.frame(record=activity_id,source=source_id,cohort=cohort_id,
+          year=nominal_year,method=paste(assay_std,reagent_std,sep="/"),unit=unit_std,
+          n=n_analyzed,visit=time_label,population=analysis_population,basis=denominator_basis))
+bmn <- csv("08A","bmn_endpoints",c("record","cohort","assay","week","n","source","role",
+                          "year","unit","score_mean","intermediate_check","score_density"))
+mid <- subset(bmn,intermediate_check & record %in% p$record)
+stopifnot(nrow(mid)==1,!any(bmn$score_density))
+targets <- rbind(targets,with(mid,data.frame(record,source,cohort,year,
+              method=paste0(assay,"/unreported"),unit,n,visit=paste0("W",week),
+              population="High-dose follow-up",basis="N corroborated later")))
+stopifnot(!anyDuplicated(targets$record),setequal(targets$record,p$record))
+tgt <- targets[match(p$record,targets$record),]
+stopifnot(all(tgt$year==p$horizon),all(tgt$cohort==p$cohort),
+          all(tgt$unit==p$unit),all(tgt$n>=2),all(p$origin<p$horizon))
+spk <- csv("08A","spk_annual",c("record","n","start_week","end_week","within","mean_type"))
+y5 <- csv("06A","year5_targets",c("record","n","unit","assay","estimand"))
+hope <- csv("06A","hope_link",c("activity_id","valid_n","fas_n","independent_likelihood"))
+stopifnot(hope$valid_n==targets$n[match(hope$activity_id,targets$record)],
+          hope$valid_n<hope$fas_n,!hope$independent_likelihood,
+          all(spk$within=="geometric_mean"),all(spk$mean_type=="arithmetic"))
+for (d in list(spk,y5,bmn)) {
+  i <- match(d$record,targets$record)
+  keep <- !is.na(i)
+  stopifnot(any(keep),all(d$n[keep]==targets$n[i[keep]]))
+  if ("assay" %in% names(d)) stopifnot(all(d$assay[keep]==sub("/.*","",targets$method[i[keep]])),
+                                      all(d$unit[keep]==targets$unit[i[keep]]))
+}
+members <- csv("08A","forecast_members")
+for (s in unique(members$split)) {
+  z <- subset(members,split==s)
+  stopifnot(setequal(z$record,ledger$record[ledger$split==s]),
+            all(z$target==p$record[p$split==s]),!any(z$publication_time_certified))
+}
+hist <- csv("06A","historical_review",c("trial","source","visit","scenario","n","mean","sd"))
+hist$record <- with(hist,paste(source,visit,ifelse(trial=="HOPE-B","OSA","CSA"),sep="_"))
+prior_use <- csv("09_","compatibility",c("record","trial"))
+release <- setNames(dates$version_used,dates$source)
+p$target_source <- tgt$source
+p$method <- tgt$method
+p$n_reported <- tgt$n
+p$target_release <- unname(release[tgt$source])
+p$prior_method_use <- p$record %in% prior_use$record
+p$calendar_certified <- FALSE
+equiv <- function(a,b) (length(a)==length(b) && all(is.na(a)) && all(is.na(b))) || isTRUE(all.equal(a,b,tolerance=1e-10,check.attributes=FALSE))
+for (i in seq_len(nrow(p))) {
+  r <- p[i,]
+  z <- ledger[ledger$split==r$split,]
+  ref <- z[z$method==r$method,]
+  stopifnot(nrow(z)==r$rows,length(unique(z$year))==r$visits,nrow(ref)>0,
+            all(z$cohort==r$cohort),all(z$unit==r$unit),!anyDuplicated(z$record),
+            all(z$year<=r$origin),!r$record %in% z$record,
+            all(z$annual==(r$tier=="Annual")),all(z$source %in% dates$source))
+  if (r$trial %in% unique(hist$trial)) {
+    h <- hist[match(z$record,hist$record),]
+    stopifnot(all(h$scenario!="excluded"),equiv(h$mean,z$mean),equiv(h$sd,z$sd),
+              all(h$n==z$n),all(h$source==z$source))
+  }
+  p$last_year[i] <- max(z$year)
+  p$n_design[i] <- ref$n[which.max(ref$year)]
+  p$input_sources[i] <- paste(sort(unique(z$source)),collapse="+")
+  p$input_date[i] <- as.character(max(release[z$source]))
+  p$same_report[i] <- r$target_source %in% z$source
+  if (!r$eligible) {
+    stopifnot(r$visits<2,!r$split %in% links$split)
+    next
+  }
+  fit <- x$sets[[r$split]]
+  stopifnot(fit$reference==r$method,fit$origin==r$origin,fit$horizon==r$horizon,
+            !fit$calendar,r$visits>=2,setequal(names(fit$z),setdiff(names(z),"split")),
+            all(vapply(names(fit$z),function(k) equiv(z[[k]],fit$z[[k]]),TRUE)))
+}
+p$input_date <- as.Date(p$input_date)
+p$earlier <- p$input_date<p$target_release
+p$lag <- p$horizon-p$last_year
+p$scheduled_gap <- p$horizon-p$origin
+stopifnot(all(p$earlier==!p$same_report),all(p$lag>0),sum(p$tier=="Main")==1)
+main <- subset(p,tier=="Main")
+stopifnot(main$earlier,main$input_sources=="F34",main$record==hope$activity_id,
+          main$last_year==2,main$eligible)
+ready <- subset(p,eligible)
+leads <- subset(ready,lead)
+by_year <- bind(lapply(sort(unique(p$horizon)),function(h) {
+  d <- subset(ready,horizon==h)
+  data.frame(year=h,plans=nrow(d),targets=sum(d$lead),main=sum(d$tier=="Main"),
+             earlier_targets=sum(d$earlier & d$lead),same_report=sum(d$same_report & d$lead),
+             certified=sum(d$calendar_certified))
+}))
+```
+
+
+```{r rules, include=FALSE}
+selected <- links[links$split %in% ready$split,]
+selected$year <- ready$horizon[match(selected$split,ready$split)]
+screen <- merge(selected,flags,by.x=c("audit_key","side","year"),by.y=c("key","side","year"),
+                suffixes=c("_link","_fit"),all.x=TRUE)
+stopifnot(all(table(screen$split,screen$model)==1),setequal(screen$split,ready$split),
+          setequal(screen$model,models),all(screen$pass_link & screen$pass_fit),
+          !any(screen$tail_review | screen$center_review))
+folds <- csv("12_","training_ledger")
+folds$available <- unname(release[folds$source])
+folds$allowed <- with(folds,role=="standard" & source==main$input_sources &
+                       !donor & latest<=origin & year<=main$last_year & available<=main$input_date)
+allowed <- subset(folds,allowed)
+stopifnot(nrow(allowed)==1,all(allowed$fold==stack$matrices$standard$meta$fold),
+          all(stack$matrices$standard$meta$year==allowed$year),stack$penalty==1,
+          all(strsplit(allowed$records," ")[[1]] %in% ledger$record[ledger$split==main$split]))
+early <- subset(csv("12_","scores",c("fold","trial","year","candidate","logp","method","unit")),
+                fold %in% allowed$fold)
+stopifnot(all(early$trial==main$trial),all(early$method==main$method),
+          all(early$year==main$last_year),all(early$unit==main$unit),
+          identical(early$candidate,colnames(stack$matrices$standard$x)),
+          equiv(early$logp,as.numeric(stack$matrices$standard$x)))
+w <- weights12(stack,main$last_year,design="standard")
+prior_w <- subset(csv("12_","weights"),design=="standard" & origin==main$last_year &
+                    label=="regularized")
+stopifnot(identical(names(w),sub("^M","I",models)),equiv(as.numeric(w),prior_w$weight),
+          identical(names(w),prior_w$candidate))
+names(w) <- models
+equal <- setNames(rep(1/length(models),length(models)),models)
+weights <- bind(lapply(ready$split,function(s) {
+  active <- if (s %in% c(main$split,"HOPE_early")) w else equal
+  data.frame(split=s,model=models,primary=unname(active),equal=unname(equal),
+             stable=as.numeric(models=="M0"),omit_M4=unname(active*(models!="M4")/
+                                  sum(active[models!="M4"])))
+}))
+stopifnot(all(abs(as.matrix(aggregate(.~split,weights[-2],sum)[-1])-1)<1e-10))
+scoring <- rows("item|rule
+Primary|HOPE_3_5 reported arithmetic mean, design N from latest training OSA. Repeat conditional on published endpoint N. Use paired comparisons against equal weighting, M0, each component and reweighted exclusion of M4.
+Distribution|Use observed10 for the future reported mean. Within model use equal posterior mass. Across models use locked weights. Retain log-scale location and SD. Seeds 18000 plus model index from one. Never assess reported-mean coverage using latent population intervals.
+Loss|Primary CRPS in native units from weighted simulated means. Secondary log mixture density on original positive scale by log-sum-exp with lognormal kernels. Report signed median error as forecast minus report, absolute error, 95 percent central hit, width and interval score with penalty 40. Report paired loss differences, no test of superiority.
+Point|Compare the median of the latent mean with the published mean descriptively using signed and absolute deviations. Use no density or hit for point-only rows. Keep the high-dose Y6 intermediate check separate.
+Separation|No averaging across native units, assays, imputation policies or annual versus point summaries. Report each lead once. Treat repeats within a cohort as dependent. Do not pool incidence of hits as calibration.
+Fallback|Unverified assay mapping, conflicting endpoint metadata, a changed lock or failed sampling blocks scoring. No replacement after seeing results. Keep positive-tail and shift flags with all strategies.
+Secondary|ALTA distribution scores are exploratory under a positive continuous approximation to a floored summary. SPK annual person-level geometric summaries and observed dose subsets retain distinct estimands. No individual responder, bleeding or full-population claim.
+Development|Expanded donor weights, joint fits and the 16A simulation-only candidate grid stay outside the primary comparison. Preserve distribution and calibration draws already in Stage 11B. No external calibration transfer.")
+relative <- csv("17A","relative_rules")
+absolute <- unique(csv("17A","absolute_bounds",c("rule","rate","retention")))
+guards <- rbind(transform(relative,base="Forecast median"),
+                transform(absolute,base="Last reported mean"))
+stopifnot(all(guards$rate>=0),all(guards$retention>0 & guards$retention<=1))
+```
+
+
+```{r obs, include=FALSE}
+draw18A <- function(x,split,year,n,models) {
+  out <- lapply(seq_along(models),function(j) {
+    d <- observed10(x,split,models[j],year,n,seed=18000L+j)
+    stopifnot(all(is.finite(as.matrix(d))),all(d$log_sd>0),all(d$replicate_mean>0))
+    d
+  })
+  setNames(out,models)
+}
+```
+
+
+```{r forecast, include=FALSE}
+# Generate forecasts before joining any late values. Model draws have unequal sizes.
+mix18A <- function(draws,weight) {
+  stopifnot(identical(names(draws),names(weight)),all(weight>=0),
+            abs(sum(weight)-1)<1e-8,all(lengths(draws)>0))
+  v <- unlist(draws,use.names=FALSE)
+  stopifnot(all(is.finite(v)),all(v>0))
+  mass <- rep(weight/lengths(draws),lengths(draws))
+  j <- order(v)
+  cw <- cumsum(mass[j])
+  q <- v[j[vapply(c(.025,.5,.975),function(t) which(cw>=t)[1],1L)]]
+  data.frame(lower=q[1],median=q[2],upper=q[3])
+}
+strategies <- function(s,d) {
+  v <- subset(weights,split==s)
+  w0 <- cbind(v[-(1:2)],setNames(as.data.frame(diag(nrow(v))),models))
+  bind(lapply(names(w0),function(nm) {
+    mass <- setNames(w0[[nm]],v$model)
+    q <- mix18A(d,mass)
+    stopifnot(max(abs(unlist(q)-predict12(d,mass)))<1e-8)
+    data.frame(split=s,strategy=nm,q)
+  }))
+}
+pop <- bind(lapply(seq_len(nrow(ready)),function(i) {
+  r <- ready[i,]
+  d <- lapply(models,function(m) predict10(x,r$split,m,r$horizon,cuts=numeric())$mean)
+  strategies(r$split,setNames(d,models))
+}))
+stopifnot(all(pop$lower<=pop$median & pop$median<=pop$upper))
+# Relative envelopes use the full extrapolation gap from the last measured input.
+# Absolute envelopes use a plug-in anchor and assume non-increasing activity.
+envelope <- bind(lapply(seq_len(nrow(leads)),function(i) {
+  r <- leads[i,]
+  z <- subset(ledger,split==r$split & method==r$method & year==r$last_year)
+  center <- subset(pop,split==r$split & strategy=="primary")$median
+  stopifnot(nrow(z)==1,length(center)==1)
+  upper <- ifelse(guards$base=="Forecast median",center,z$mean)
+  data.frame(split=r$split,lag=r$lag,guards,upper,
+             lower=upper*guards$retention*exp(-guards$rate*r$lag))
+}))
+stopifnot(all(envelope$lower>0 & envelope$lower<=envelope$upper))
+RNGkind("Mersenne-Twister","Inversion","Rejection")
+ns <- c(design=main$n_design,conditional=main$n_reported)
+reported <- lapply(ns,function(n) draw18A(x,main$split,main$horizon,n,models))
+reports <- bind(lapply(names(ns),function(k) {
+  d <- lapply(reported[[k]],function(f) f$replicate_mean)
+  data.frame(mode=k,n=unname(ns[k]),strategies(main$split,d))
+}))
+```
+
+
+```{r export, include=FALSE}
+run_summary <- data.frame(item=c("Frozen files verified","Studies reviewed","Plans","Eligible plans",
+  "Blocked plans","Unique targets","Targets in years 3, 5 and 7","Earlier document pairs",
+  "Same-report pairs","Primary retrospective tests","Calendar-certified tests",
+  "Model links","Unique fit jobs","Center or endpoint alerts","Upper-ratio alerts",
+  "Shift alerts","Admissible inner folds","Late outcomes scored"),
+  value=c(nrow(sr),nrow(review),nrow(p),nrow(ready),sum(!p$eligible),nrow(leads),
+          sum(leads$horizon %in% c(3,5,7)),sum(leads$earlier),sum(leads$same_report),
+          nrow(main),sum(ready$calendar_certified),nrow(screen),length(unique(screen$audit_key)),
+          sum(screen$center_review|screen$tail_review),sum(screen$shape_review),
+          sum(screen$shift_review),nrow(allowed),0L))
+tasks <- data.frame(task=seq_len(10),
+  domain=c("Targeted review","Document timing","Future information","Horizon map",
+           "Cohort roles","Estimands","Prediction rules","Loss functions",
+           "Structural stress tests","Internal release"),
+  finding=c(sprintf("%d series reviewed. No new outcome extraction.",nrow(review)),
+    sprintf("%d earlier and %d same-report targets. No certified calendar tests.",
+            sum(leads$earlier),sum(leads$same_report)),
+    "Training rows replayed. Uncertain imputation separated. Prior endpoint use recorded.",
+    paste(sprintf("Y%d = %d",by_year$year,by_year$targets),collapse=", "),
+    "One primary retrospective case. One lead per endpoint.",
+    "Native units and assays retained. Separate endpoint and design denominators.",
+    "Five trajectories. One internal HOPE-B fold. Equal fallback outside HOPE-B.",
+    "Reported-mean CRPS primary. Point and intermediate checks separated.",
+    "Absolute and relative envelopes kept apart from probability intervals.",
+    "Versioned internal lock before scoring. No registration or historical timestamp."))
+keys <- sort(ls(registry,all.names=TRUE))
+inputs <- data.frame(path=keys,sha256=unname(vapply(keys,function(k) registry[[k]],"")))
+tables <- list(source_check=data.frame(basis=source_check),run_summary=run_summary,tasks=tasks,dates=dates,review=review,
+   eligibility=p,horizons=by_year,targets=targets,annual_windows=spk,denominators=hope,
+   train_index=ledger[c("split","record","source","year","method","n","unit")],
+   model_checks=screen,folds=folds,weights=weights,scoring=scoring,guards=guards,
+   envelopes=envelope,population_forecasts=pop,reported_forecasts=reports,inputs=inputs)
+db <- list(snapshot=id,revision=rev_id,review_date=asof,tables=tables,
+           reported_draws=reported,late_scores=NULL)
+# The lock links the notebook, upstream files, decisions and forecasts.
+verify18A <- function(root=".",id="v1",revision="r2",verify_inputs=TRUE) {
+  d <- file.path(root,"data","interim","18A_temporal_validation_readiness",id,revision)
+  sha <- function(f) digest::digest(file=f,algo="sha256")
+  lines <- readLines(file.path(d,"SHA256SUMS"))
+  files <- substring(lines,67L)
+  stopifnot(!anyDuplicated(files),all(files==basename(files)),
+            setequal(files,setdiff(list.files(d),"SHA256SUMS")),
+            all(vapply(file.path(d,files),sha,"",USE.NAMES=FALSE)==substr(lines,1,64)))
+  a <- readRDS(file.path(d,"readiness.rds"))
+  stopifnot(identical(a$snapshot,id),identical(a$revision,revision),is.null(a$late_scores))
+  if (verify_inputs) {
+    z <- a$tables$inputs
+    h <- vapply(file.path(root,z$path),sha,"",USE.NAMES=FALSE)
+    if (any(h!=z$sha256)) stop("Upstream change in ",paste(z$path[h!=z$sha256],collapse=", "))
+  }
+  a
+}
+out <- path("data","interim",stage,id,rev_id)
+dir.create(dirname(out),recursive=TRUE,showWarnings=FALSE)
+tmp <- tempfile("build_",tmpdir=dirname(out))
+dir.create(tmp)
+for (nm in names(tables)) write.csv(tables[[nm]],file.path(tmp,paste0(nm,".csv")),
+                                   row.names=FALSE,na="",fileEncoding="UTF-8")
+saveRDS(db,file.path(tmp,"readiness.rds"),version=3)
+capture.output(sessionInfo(),file=file.path(tmp,"session.txt"))
+helper <- paste0("18A_readiness_",id,"_",rev_id,".R")
+dump(c("verify18A","mix18A","draw18A"),file=file.path(tmp,helper),envir=environment())
+files <- list.files(tmp,full.names=TRUE)
+writeLines(paste(vapply(files,sha,""),basename(files),sep="  "),file.path(tmp,"SHA256SUMS"))
+if (dir.exists(out)) {
+  previous <- verify18A(root,id,rev_id)
+  if (!identical(db,previous)) stop("Locked release differs. Assign a new revision.")
+  unlink(tmp,recursive=TRUE)
+} else stopifnot(file.rename(tmp,out))
+dest <- path("R",helper)
+if (!file.exists(dest)) stopifnot(file.copy(file.path(out,helper),dest))
+stopifnot(sha(dest)==sha(file.path(out,helper)))
+env <- new.env(parent=environment())
+sys.source(dest,env)
+stopifnot(identical(env$verify18A(root,id,rev_id),db))
+lock <- sha(file.path(out,"SHA256SUMS"))
+if (is.null(knitr::current_input())) print(run_summary,row.names=FALSE)
+```
+
+## Decision
+
+Frozen file verification used the following evidence.
+
+`r source_check`
+
+Proceed with a retrospective elapsed-time backtest. HOPE-B supplies one primary test of a reported group mean. No split establishes a fully calendar-certified historical forecast. A report released earlier than another report establishes publication order. Certification would also require a documented decision date, eligibility of every input at that date, review of any imputation using later assessments, and a contemporaneous forecast record for claims of historical issuance.
+
+The rules below are internal decisions made on 31 December 2026 after earlier evidence review and before Stage 18 scoring. Some endpoints were visible during development. The audit does not claim prospective registration, external validation or outcome blinding.
+
+```{r show-tasks}
+tab(tables$tasks)
+```
+```{r show-run_summary}
+tab(tables$run_summary)
+```
+
+## Which evidence qualifies?
+
+Read the first three columns as nominal origin, last observed input and target year after the split name. HOPE_3_5 has a year 3 eligibility boundary and no year 3 input. Its last measured mean is from month 24. The effective extrapolation gap is three years. Earlier means the version used for training precedes the selected outcome report. Counts refer to unique assay-specific endpoints, not statistically independent observations.
+
+```{r show-horizons}
+tab(by_year)
+```
+```{r show-plans}
+tab(p[c('split','origin','last_year','horizon','record','tier','lead','scope','earlier')])
+```
+
+The two short-horizon checks use visits within the same report. ALTA year 3 and SPK year 5 become legitimate inputs in later rolling histories. Their values stay outside the corresponding shorter histories. Never optimize a common weight using these later records. Within each repeated endpoint, use only the designated lead for the endpoint count. Retain all other variants as paired sensitivity checks.
+
+## Evidence dates and eligibility
+
+The targeted search covered EMA assessment pages, PubMed, registry histories, abstracts and the frozen source material. The table records evidence for the selected versions. It does not establish the earliest public mention of each statistic. Report dates used in Stage 12 are retained in the face column. Registry results posting and last-version dates are checked against the frozen JSON. P21 and S24 originate in the Stage 08A review outside the 63-file snapshot. S24 denominator corroboration relies on a later paper.
+
+```{r show-dates}
+tab(dates[c('source','face','first_public','version_used','locator','url')])
+```
+```{r show-review}
+tab(tables$review)
+```
+
+Stage 09 compatibility work included AC0056 and AC0065. Earlier use of these summaries for method development rules out an untouched holdout claim. The Stage 18A target reader projects metadata columns. It does not extract late outcome values for scoring. Numeric controls compare the Stage 10 training ledger to each retained Stage 11B fit input. File hashes check integrity, not the historical availability of individual observations.
+
+## Endpoint definitions
+
+```{r show-targets}
+tab(targets[c('record','cohort','visit','method','unit','n','basis')])
+```
+
+Use the arithmetic group mean in the published units. HOPE-B targets the uncontaminated central OSA sample. The larger classification denominator is excluded from this mean and from independent likelihood contributions. GENEr8-1 targets the imputed mITT mean of window summaries. SPK-9001 averages individual geometric means within annual blocks. The 270-201 dose strata refer to observed participants. Retain their Stage 08A exclusion from density scoring.
+
+```{r show-denominators}
+tab(tables$denominators)
+```
+
+## Prediction rules
+
+Stage 18A restricts the Stage 12 regularized estimator to the five independent trajectories. The HOPE-B fold fits months 12 and 18 and scores month 24. The penalty is one. A single internal fold gives a reproducible weighting rule with little information for comparing methods. The month 6 sensitivity keeps the same weights. Other cohorts use equal weights as a fallback. The expanded nine-candidate procedure includes later BENEGENE-2 evidence, outside the chosen HOPE-B release. An expanded analysis would answer a separate borrowing question.
+
+```{r show-w}
+tab(subset(weights,split==main$split))
+```
+```{r show-alerts}
+tab(subset(screen,shape_review|shift_review|gap_review,select=c(split,model,year,shape_review,shift_review,gap_review)))
+```
+
+The primary forecast below targets a future reported group mean in IU/dL. Design uses the last training denominator. Conditional uses endpoint sample size as a sensitivity analysis. The interval reflects model and observation uncertainty under the fitted assumptions. These are unscored predictions. A single interval hit does not establish calibration.
+
+```{r show-pred}
+tab(subset(reports,strategy=='primary'))
+```
+```{r show-scoring}
+tab(tables$scoring)
+```
+
+## Structural sensitivity
+
+Apply the Stage 17A lower multiplier J exp(-R d) at gap d measured from the last input. The relative reference is the forecast median. The absolute reference uses the last measured mean as a plug-in anchor under monotone decline. Upper endpoints equal their respective references. These stress ranges are assumption-dependent and exclude sampling uncertainty in the anchors. Keep them outside the probability interval comparison. Never choose R or J from a later outcome.
+
+```{r show-guards}
+tab(tables$guards)
+```
+
+## Reproduction and release
+
+Run this notebook in the project Rmd folder with the matching data, R helpers and checksum files. The analysis uses R, rmarkdown, knitr, digest, jsonlite and the existing Stage 09 to 12 dependencies. No new Stan sampling is required. Manually adjudicated entries in the source code preserve the lookup dates. Rendering does not repeat the web search.
+
+Each installation builds a separate local release. The workspace and investigator-reported Stage 11B runs have different sampling summaries. Byte equality across installations is not assumed. Keep the supplied archive separate from local outputs. A rerun checks the release and rejects changed inputs or results at the same revision. Increment revision for a documented amendment, retaining the old release. Checksums detect changes relative to this release. They offer no independent timestamp.
+
+Release manifest SHA-256 is `r lock`.
+
+The Stage 18 entry point checks the release before exposing the stored forecast draws. Run from the project root.
+
+```r
+id <- "v1"
+revision <- "r2"
+source(file.path("R",paste0("18A_readiness_",id,"_",revision,".R")))
+audit <- verify18A(".",id,revision)
+audit$tables$run_summary
+audit$tables$horizons
+```

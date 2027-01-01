@@ -1,0 +1,638 @@
+---
+title: "DURA-GT | Model diagnostics"
+subtitle: "Stage 23 | Sampling, calibration and predictive checks"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  repetitions: 100
+  workers: 6
+  predictive_draws: 2000
+  seed: 230117
+---
+
+<style>
+body{max-width:1040px;margin:30px auto;padding:0 24px;color:#20384b;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#085d55;line-height:1.2}h2{border-top:1px solid #c4dcd7;padding-top:18px;margin-top:36px}
+a{color:#116453}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:16px 0 26px}
+td,th{padding:6px 11px;border-bottom:1px solid #dae6e8}th{background:#e5f3ef}img{max-width:100%}
+</style>
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+stage <- "23_model_diagnostics"
+book <- knitr::current_input(dir=TRUE)
+if (!length(book)) {
+  f <- file.path(c("Rmd","."),paste0(stage,".Rmd"))
+  book <- f[file.exists(f)][1]
+  params <- rmarkdown::yaml_front_matter(book)$params
+}
+root <- dirname(normalizePath(book,winslash="/"))
+while (!file.exists(file.path(root,"config","project.rds"))) {
+  if (root==dirname(root)) stop("Save this notebook inside the DURA-GT project.")
+  root <- dirname(root)
+}
+id <- params$snapshot
+base <- file.path(root,"data","interim")
+out <- file.path(base,stage,id)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+log23 <- new.env(parent=emptyenv())
+track <- function(f) {
+  if (!file.exists(f)) stop("Missing required Stage 23 input: ",f)
+  key <- substring(normalizePath(f,winslash="/"),nchar(root)+2L)
+  log23[[key]] <- sha(f)
+  log23[[key]]
+}
+folder23 <- function(code) {
+  dirs <- list.dirs(base,recursive=FALSE,full.names=FALSE)
+  s <- dirs[startsWith(dirs,paste0(code,"_"))]
+  stopifnot(length(s)==1L)
+  d <- file.path(base,s,id)
+  d
+}
+locked23 <- function(code,file) {
+  d <- folder23(code)
+  f <- file.path(d,file)
+  if(!paste(track(f),file,sep="  ") %in% readLines(file.path(d,"SHA256SUMS")))
+    stop("Checksum mismatch: ",f)
+  f
+}
+get23 <- function(code,name) read.csv(locked23(code,paste0(name,".csv")),stringsAsFactors=FALSE)
+tab <- function(x,digits=3) knitr::kable(x,digits=digits,row.names=FALSE)
+bind23 <- function(x) {
+  y <- do.call(rbind,x)
+  rownames(y) <- NULL
+  y
+}
+groups23 <- function(x,keys,fun) {
+  stopifnot(nrow(x)>0,!anyNA(x[keys]))
+  bind23(lapply(split(x,do.call(interaction,c(x[keys],list(drop=TRUE)))),function(z)
+    data.frame(z[1,keys,drop=FALSE],fun(z),row.names=NULL)))
+}
+mx <- get23("10","input_manifest")
+mh <- get23("11","input_manifest")
+helpers <- file.path(root,"R",paste0(c("09_aggregate_likelihood","10_trajectory","11_hierarchical"),"_",id,".R"))
+stan <- file.path(root,"stan",c("10_trajectory.stan","11_hierarchical.stan"))
+stopifnot(all(vapply(helpers,track,"")==c(mx$engine_sha256,mx$helper_sha256,mh$helper_sha256)),
+          all(vapply(stan,track,"")==c(mx$stan_sha256,mh$stan_sha256)))
+for(f in helpers) sys.source(f,envir=environment())
+fitted_path <- locked23("11B","refined_models.rds")
+previous <- get23("22","inputs")
+stopifnot(identical(previous$sha256[basename(previous$path)=="refined_models.rds"],sha(fitted_path)))
+db <- readRDS(fitted_path)
+x <- db$independent
+h <- db$hierarchical
+prior <- x$prior
+models <- x$models
+stopifnot(identical(prior,h$prior))
+home <- Sys.getenv("CMDSTAN")
+if (!nzchar(home) && requireNamespace("cmdstanr",quietly=TRUE)) home <- cmdstanr::cmdstan_path()
+if(!file.exists(file.path(home,"makefile"))) stop("Set CMDSTAN to the Stage 11 installation.")
+home <- normalizePath(home,winslash="/")
+version <- grep("^CMDSTAN_VERSION",readLines(file.path(home,"makefile")),value=TRUE)[1]
+stopifnot(version==mx$cmdstan,version==mh$cmdstan)
+if(.Platform$OS.type=="windows")
+  Sys.setenv(PATH=paste(file.path(home,"stan/lib/stan_math/lib/tbb"),Sys.getenv("PATH"),sep=.Platform$path.sep))
+exes <- unname(vapply(stan,compile10,"",home=home))
+cfg <- list(chains=4L,warmup=250L,samples=100L,adapt_delta=.97,max_depth=12L)
+seed <- as.integer(params$seed)
+B <- as.integer(params$repetitions)
+P <- as.integer(params$predictive_draws)
+stopifnot(B>=50,B<=10000,P>=400,params$workers>=1)
+workers <- if(.Platform$OS.type=="windows") 1L else min(params$workers,parallel::detectCores())
+cache <- file.path(out,"cache")
+dir.create(cache,recursive=TRUE,showWarnings=FALSE)
+```
+
+This report separates diagnostics for fitted chains, calibration under the assumed observation model and checks against observed training summaries. It preserves the Stage 18 validation split and Stage 22 weights. No late observations enter the simulated likelihoods.
+
+```{r simulation,include=FALSE}
+block23 <- function(obj,s,m) {
+  b <- resolve10(obj,s,m)
+  b[c("set","bank")]
+}
+pair <- select11(h,"fix_visit")
+sides <- subset(pair$links,model=="M1")
+sides <- sides[order(sides$side),]
+blocks <- list(HOPE=list(block23(x,"HOPE_3_5","M0")),
+               ALTA=list(block23(x,"ALTA_3_5","M0")),
+               FIX=lapply(sides$split,function(k) block23(pair,k,"M1")))
+stopifnot(length(blocks$FIX)==2)
+# Generate in log-summary space using the fixed Stage 09 covariance bank.
+truth23 <- function(a,m,p,z) {
+  b <- a$bank
+  g <- design10(a$set)
+  q <- sample.int(b$K,1,prob=b$grid$mass)
+  delta <- rnorm(g$J,g$mu_delta,g$sd_delta)
+  d <- as.data.frame(as.list(setNames(z,paste0("z.",seq_along(z)))))
+  d$log_level <- p$mu_level+p$sd_level*z[1]
+  eta <- vapply(g$time,function(t) curve10(d,m$model,t,p),0)+drop(g$H%*%delta)
+  f <- b$kernels[[q]]
+  y <- f$center+eta[f$map$index]+drop(rnorm(length(f$y))%*%chol(f$cov))
+  list(z=z,d=d,q=q,delta=delta,y=y)
+}
+# Replace the training vector for every grid node, including normalizers.
+update23 <- function(a,y) {
+  b <- a$bank
+  for(j in seq_len(b$K)) {
+    f <- b$kernels[[j]]
+    stopifnot(max(abs(f$base_mean-1))<1e-9,f$count_loglik==0,f$offset==0)
+    f$y <- y
+    A <- diag(nrow(a$set$z))[f$map$index,,drop=FALSE]
+    L <- t(chol(f$cov))
+    u <- forwardsolve(L,y-f$center)
+    b$linear_term[j,] <- drop(crossprod(forwardsolve(L,A),u))
+    b$constant_term[j] <- log(b$grid$mass[j])+ag_score(f)
+    b$kernels[[j]] <- f
+  }
+  a$bank <- b
+  a
+}
+for(a in do.call(c,blocks)) {
+  b <- update23(a,a$bank$kernels[[1]]$y)$bank
+  stopifnot(max(abs(b$linear_term-a$bank$linear_term))<1e-7,
+            max(abs(b$constant_term-a$bank$constant_term))<1e-7)
+}
+rank23 <- function(d,t,a,m,p) {
+  # One terminal draw per independent chain for ranks. All draws for intervals.
+  j <- which(!duplicated(d$chain,fromLast=TRUE))
+  stopifnot(length(j)==4)
+  check <- function(name,v,value,discrete=FALSE) {
+    q <- quantile(v,c(.025,.5,.975),names=FALSE)
+    r <- sum(v[j]<value)
+    if(discrete) r <- r+sample.int(1L+sum(v[j]==value),1L)-1L
+    data.frame(parameter=name,truth=value,rank=r,lo=q[1],mid=q[2],hi=q[3],
+               hit=value>=q[1] & value<=q[3],bias=mean(v)-value)
+  }
+  targets <- lapply(seq_along(t$z),function(k) {
+    col <- paste0("z.",k)
+    check(col,d[[col]],t$z[k])
+  })
+  for(k in seq_along(t$delta)) {
+    col <- paste0("delta.",k)
+    targets <- c(targets,list(check(col,d[[col]],t$delta[k])))
+  }
+  time <- 5-a$set$anchor
+  cv <- a$bank$grid$cv
+  bind23(c(targets,list(check("log_year5",curve10(d,m$model,time,p),curve10(t$d,m$model,time,p)),
+                         check("cv",cv[d$shape],cv[t$q],TRUE))))
+}
+sbc23 <- function(row,blocks,models,p,rho,mix,exe,cfg) {
+  set.seed(row$seed)
+  m <- models[models$model==row$model,]
+  a <- blocks[[row$design]]
+  z <- lapply(a,function(b) rnorm(m$dimension))
+  joint <- length(a)==2
+  if(joint) {
+    r <- sample(rho,1,prob=mix)
+    z[[2]][-1] <- r*z[[1]][-1]+sqrt(1-r^2)*z[[2]][-1]
+  }
+  t <- Map(function(b,v) truth23(b,m,p,v),a,z)
+  sim <- Map(function(b,u) update23(b,u$y),a,t)
+  fits <- if(joint) fit11(sim,m,p,rho,mix,exe[2],cfg,row$seed+1L)$parts else
+    list(sample10(data10(sim[[1]]$set,sim[[1]]$bank,m,p),exe[1],cfg,
+                  row$seed+1L,sim[[1]]$bank$grid))
+  d <- fits[[1]]$draws
+  set.seed(row$seed+2L)
+  counts <- bind23(lapply(seq_along(fits),function(i)
+    data.frame(side=i,rank23(fits[[i]]$draws,t[[i]],a[[i]],m,p))))
+  list(ranks=counts,divergences=sum(d$divergent__),depth=sum(d$treedepth__>=cfg$max_depth),
+    bfmi=min(vapply(split(d$energy__,d$chain),function(x) mean(diff(x)^2)/var(x),0)))
+}
+jobs <- expand.grid(model=models$model,replicate=seq_len(B),stringsAsFactors=FALSE)
+jobs$design <- ifelse(jobs$replicate%%2==1,"HOPE","ALTA")
+twin <- subset(jobs,model!="M0")
+twin$design <- "FIX"
+jobs <- rbind(jobs,twin)
+jobs$seed <- seed+seq_len(nrow(jobs))*10L
+code <- digest::digest(list(lapply(list(truth23,update23,rank23,sbc23),body),
+  vapply(helpers,sha,""),vapply(stan,sha,""),vapply(exes,sha,""),version,
+  unname(previous$sha256[basename(previous$path)=="refined_models.rds"]),cfg,R.version.string,RNGkind()))
+run23 <- function(i) {
+  row <- jobs[i,]
+  key <- digest::digest(list(code,row))
+  file <- file.path(cache,paste0(key,".rds"))
+  if(file.exists(file)) {
+    z <- readRDS(file)
+    stopifnot(identical(z$key,key),identical(z$hash,digest::digest(z$value)))
+    return(z$value)
+  }
+  value <- sbc23(row,blocks,models,prior,h$rho,h$mixing,exes,cfg)
+  tmp <- tempfile(tmpdir=cache)
+  saveRDS(list(key=key,value=value,hash=digest::digest(value)),tmp)
+  stopifnot(file.rename(tmp,file))
+  value
+}
+runs <- parallel::mclapply(seq_len(nrow(jobs)),run23,mc.cores=workers,mc.set.seed=FALSE)
+fail <- which(!vapply(runs,function(z) is.list(z) && !is.null(z$ranks),TRUE))
+if(length(fail)) stop("SBC job failed: ",fail[1]," ",as.character(runs[[fail[1]]])[1])
+```
+
+```{r production,include=FALSE}
+screens <- db$tables$screens
+original <- db$tables$forecast
+links <- rbind(x$links,subset(h$links,startsWith(audit_key,"11J/"))[,names(x$links)])
+links <- links[!duplicated(links[c("audit_key","side")]),]
+stopifnot(setequal(links$audit_key,screens$key),all(links$pass))
+fields <- c("audit_key","side","split","model")
+profile23 <- function(i) {
+  l <- links[i,]
+  obj <- if(startsWith(l$audit_key,"11J/")) h else x
+  list(set=obj$sets[[l$split]],bank=obj$banks[[l$key]],fit=obj$fits[[l$job]])
+}
+recheck <- function(i) {
+  a <- profile23(i)
+  stopifnot(length(unique(a$fit$draws$chain))==4,!is.unsorted(a$fit$draws$chain))
+  r <- check10(a$fit,a$set,links$model[i],a$bank$grid,prior,12L)
+  data.frame(links[i,fields],r$summary)
+}
+profs <- bind23(parallel::mclapply(seq_len(nrow(links)),recheck,
+                                    mc.cores=min(workers,3L),mc.set.seed=FALSE))
+stopifnot(nrow(profs)==nrow(links))
+conv23 <- function(d,source) {
+  ok <- with(d,max_rhat<1.01 & min_bulk>=400 & min_tail>=400 &
+               min_bfmi>.3 & divergences==0 & depth_hits==0 & pass)
+  data.frame(source,fits=nrow(d),passed=sum(ok),max_rhat=max(d$max_rhat),
+             min_bulk=min(d$min_bulk),min_tail=min(d$min_tail),min_bfmi=min(d$min_bfmi),
+             divergences=sum(d$divergences),depth=sum(d$depth_hits))
+}
+rolling <- get23("12","diagnostics")
+simref <- get23("16A","stan")
+conv <- rbind(conv23(screens,"11B | Unique fits"),conv23(profs,"11B | Side replay"),
+              conv23(rolling,"12 | Rolling fits"),
+              conv23(transform(simref,max_rhat=rhat,min_bulk=bulk,min_tail=tail,
+                               min_bfmi=bfmi,depth_hits=depth),"16A | Reference"))
+review <- get23("22","review_links")
+tails <- groups23(original,"model",function(d) data.frame(rows=nrow(d),
+  precision=sum(d$center_review|d$tail_review),ratio=sum(d$shape_review),
+  linked_ratio=sum(d$shape_review & d$target),shift=sum(d$shift_review),
+  worst_ratio=max(d$upper_ratio)))
+```
+
+```{r amt,include=FALSE}
+amt <- resolve10(x,"AMT_early","M4")
+m4 <- subset(models,model=="M4")
+dat <- data10(amt$set,amt$bank,m4,prior)
+tt <- 5-amt$set$anchor
+stopifnot(max(dat$time)<=prior$knot,tt>prior$knot)
+long <- list(chains=4L,warmup=1000L,samples=4800L,adapt_delta=.97,max_depth=12L)
+amt23 <- function(fit,tag) {
+  d <- fit$draws
+  probs <- c(.025,.5,.975)
+  q <- exp(quantile(curve10(d,"M4",tt,prior),probs,names=FALSE))
+  # The slope increment is absent from this training likelihood.
+  loc <- d$log_level+prior$sd_slope*d$z.2*tt
+  scale <- prior$sd_change*(tt-prior$knot)
+  rb <- exp(vapply(probs,function(prob)
+    uniroot(function(v)mean(pnorm(v,loc,scale))-prob,
+            c(min(loc)-9*scale,max(loc)+9*scale),tol=1e-10)$root,0))
+  check <- check10(fit,amt$set,"M4",amt$bank$grid,prior,long$max_depth)$summary
+  data.frame(run=tag,draws=nrow(d),median=q[2],upper=q[3],ratio=q[3]/q[2],
+    integrated_median=rb[2],integrated_upper=rb[3],integrated_ratio=rb[3]/rb[2],
+    change_sd=sd(d$z.3),pass=check$pass,rhat=check$max_rhat)
+}
+amt_check <- rbind(amt23(amt$fit,"Stored"),bind23(lapply(seed+c(7L,8L),function(s)
+  amt23(sample10(dat,exes[1],long,s,amt$bank$grid),as.character(s)))))
+```
+
+```{r predictive,include=FALSE}
+prior23 <- function(n,dimension,p) {
+  d <- as.data.frame(matrix(rnorm(n*dimension),n))
+  names(d) <- paste0("z.",seq_len(dimension))
+  d$log_level <- p$mu_level+p$sd_level*d$z.1
+  d
+}
+pp23 <- function(a,m,p,n,post) {
+  b <- a$bank
+  g <- design10(a$set)
+  if(post) {
+    d <- a$fit$draws
+    ix <- unlist(lapply(split(seq_len(nrow(d)),d$chain),function(v)
+      sample(v,n/4,replace=length(v)<n/4)),use.names=FALSE)
+    eta <- as.matrix(d[ix,paste0("eta.",seq_len(g$N)),drop=FALSE])
+    node <- d$shape[ix]
+  } else {
+    d <- prior23(n,m$dimension,p)
+    eta <- vapply(g$time,function(t)curve10(d,m$model,t,p),numeric(n))
+    if(g$J) {
+      delta <- sweep(matrix(rnorm(n*g$J),n),2,g$sd_delta,"*")
+      eta <- eta+sweep(delta,2,g$mu_delta,"+")%*%t(g$H)
+    }
+    node <- sample.int(b$K,n,replace=TRUE,prob=b$grid$mass)
+  }
+  ref <- b$kernels[[1]]
+  stopifnot(length(node)==n,all(node %in% seq_len(b$K)),max(abs(log(ref$map$observed)-ref$y))<1e-8)
+  v <- matrix(NA_real_,n,length(ref$y))
+  energy <- peak <- numeric(n)
+  for(q in unique(node)) {
+    i <- which(node==q)
+    f <- b$kernels[[q]]
+    stopifnot(identical(ref$y,f$y),identical(ref$map,f$map))
+    L <- chol(f$cov)
+    mu <- sweep(eta[i,f$map$index,drop=FALSE],2,f$center,"+")
+    e <- matrix(rnorm(length(i)*ncol(v)),nrow=length(i))
+    residual <- e%*%L
+    v[i,] <- mu+residual
+    obs <- sweep(-mu,2,f$y,"+")
+    energy[i] <- rowSums(e^2)>=colSums(forwardsolve(t(L),t(obs))^2)
+    peak_stat <- function(x) apply(abs(sweep(x,2,sqrt(diag(f$cov)),"/")),1,max)
+    peak[i] <- peak_stat(residual)>=peak_stat(obs)
+  }
+  if(!post) {
+    # Estimate the prior predictive center and covariance on separate draws.
+    first <- seq_len(n/2)
+    V <- cov(v[first,,drop=FALSE])
+    error <- sweep(rbind(ref$y,v[-first,,drop=FALSE]),2,colMeans(v[first,,drop=FALSE]),"-")
+    T1 <- colSums(forwardsolve(t(chol(V)),t(error))^2)
+    T2 <- apply(abs(sweep(error,2,sqrt(diag(V)),"/")),1,max)
+    energy <- T1[-1]>=T1[1]
+    peak <- T2[-1]>=T2[1]
+  }
+  qs <- exp(apply(v,2,quantile,c(.025,.5,.975)))
+  cell <- data.frame(ref$map,lo=qs[1,],median=qs[2,],hi=qs[3,],row.names=NULL)
+  cell$inside <- with(cell,observed>=lo & observed<=hi)
+  score <- data.frame(cells=nrow(cell),inside=sum(cell$inside),p_global=mean(energy),p_peak=mean(peak))
+  score$review <- with(score,p_global<.025 | p_global>.975 | p_peak<.025 | p_peak>.975)
+  list(score=score,cell=cell)
+}
+stopifnot(P%%4L==0)
+pp <- lapply(seq_len(nrow(links)),function(i) {
+  a <- profile23(i)
+  m <- models[models$model==links$model[i],]
+  lapply(c("Prior","Posterior"),function(type) {
+    set.seed(seed+200000L+2L*i+as.integer(type=="Posterior"))
+    z <- pp23(a,m,prior,P,type=="Posterior")
+    lapply(z,function(y)data.frame(links[rep(i,nrow(y)),fields],type,y,row.names=NULL))
+  })
+})
+pieces <- do.call(c,pp)
+pp_stats <- bind23(lapply(pieces,"[[","score"))
+cells <- bind23(lapply(pieces,"[[","cell"))
+pp_summary <- groups23(pp_stats,c("type","model"),function(y)
+  data.frame(profiles=nrow(y),entries=sum(y$cells),inside=sum(y$inside),
+    pct=100*sum(y$inside)/sum(y$cells),global_min=min(y$p_global),
+    global_max=max(y$p_global),peak_min=min(y$p_peak),peak_max=max(y$p_peak),
+    review=sum(y$review)))
+set.seed(seed+300000L)
+prior_grid <- bind23(lapply(seq_len(nrow(models)),function(i) {
+  d <- prior23(50000L,models$dimension[i],prior)
+  bind23(lapply(c(1,3,5,7,10),function(y) {
+    v <- curve10(d,models$model[i],y-1,prior)
+    q <- exp(quantile(v,c(.025,.5,.975),names=FALSE))
+    data.frame(model=models$model[i],year=y,lower=q[1],median=q[2],upper=q[3],
+               ratio=q[3]/q[2],tenfold_rise=mean(v-d$log_level>log(10)))
+  }))
+}))
+```
+
+```{r sbc-summary,include=FALSE}
+sampler23 <- function(x) {
+  v <- data.frame(divergences=x$divergences,depth=x$depth,bfmi=x$bfmi)
+  v$review <- with(v,divergences>0 | depth>0 | bfmi<=.3)
+  v
+}
+initial <- cbind(jobs,bind23(lapply(runs,sampler23)))
+longer <- list(chains=4L,warmup=800L,samples=400L,adapt_delta=.995,max_depth=14L)
+repeated <- runs
+for(i in which(initial$review)) {
+  repeated[[i]] <- sbc23(jobs[i,],blocks,models,prior,h$rho,h$mixing,exes,longer)
+  stopifnot(identical(runs[[i]]$ranks$truth,repeated[[i]]$ranks$truth))
+}
+second <- bind23(lapply(repeated,sampler23))
+samplers <- cbind(initial,setNames(second,paste0(names(second),"_checked")))
+join23 <- function(lst) bind23(lapply(seq_along(lst),function(i) {
+  z <- lst[[i]]$ranks
+  data.frame(jobs[rep(i,nrow(z)),],fit=if(jobs$design[i]=="FIX") "Joint" else "Independent",
+             z,row.names=NULL)
+}))
+rank_stats23 <- function(d) {
+  k <- tabulate(d$rank+1L,nbins=5)
+  stopifnot(sum(k)==nrow(d))
+  ci <- binom.test(sum(d$hit),nrow(d),p=.95)
+  data.frame(n=nrow(d),r0=k[1],r1=k[2],r2=k[3],r3=k[4],r4=k[5],
+    p_rank=unname(chisq.test(k)$p.value),coverage=mean(d$hit),lo=ci$conf.int[1],
+    hi=ci$conf.int[2],p_hit=if(d$parameter[1]=="cv") NA_real_ else ci$p.value,
+    mean_error=mean(d$bias),mcse=sd(d$bias)/sqrt(nrow(d)))
+}
+ranks <- join23(runs)
+summarize23 <- function(d,keys) {
+  z <- groups23(d,keys,rank_stats23)
+  z$rank_holm <- p.adjust(z$p_rank,"holm")
+  j <- !is.na(z$p_hit)
+  z$hit_holm <- NA_real_
+  z$hit_holm[j] <- p.adjust(z$p_hit[j],"holm")
+  z
+}
+strata <- c("fit","model","side","parameter")
+sbc <- summarize23(ranks,strata)
+by_design <- summarize23(ranks,c(strata,"design"))
+sbc_repeat <- summarize23(join23(repeated),strata)
+sbc5 <- subset(sbc,parameter=="log_year5")
+stopifnot(all(sbc5$n==B),nrow(sbc5)==nrow(models)+2*(nrow(models)-1))
+```
+
+```{r summaries,include=FALSE}
+total <- subset(pp_stats,type=="Posterior")
+all5 <- subset(ranks,parameter=="log_year5")
+n_flag <- sum(initial$review)
+stats23 <- c("Unique production fits"=nrow(screens),
+  "Refreshed side checks"=nrow(profs),"Side screens passed"=sum(profs$pass),
+  "Rolling refits"=nrow(rolling),"Simulation reference fits"=nrow(simref),
+  "Production forecast rows"=nrow(original),"Forecast precision alerts"=sum(tails$precision),
+  "Upper ratio alerts"=sum(tails$ratio),"Linked upper ratio alerts"=sum(tails$linked_ratio),
+  "Stage 22 links under review"=nrow(review),
+  "SBC experiments"=nrow(jobs),"Independent experiments"=sum(jobs$design!="FIX"),
+  "Joint experiments"=sum(jobs$design=="FIX"),"Initial sampler reviews"=n_flag,
+  "Persistent sampler reviews"=sum(second$review),
+  "Rank tests"=nrow(sbc),"Raw rank p below .05"=sum(sbc$p_rank<.05),
+  "Rank alerts after Holm"=sum(sbc$rank_holm<.05),
+  "Interval alerts after Holm"=sum(sbc$hit_holm<.05,na.rm=TRUE),
+  "Year 5 intervals containing truth"=sum(all5$hit),"Year 5 intervals"=nrow(all5),
+  "Year 5 descriptive coverage percent"=100*mean(all5$hit),
+  "Posterior checks"=nrow(total),"Posterior discrepancies flagged"=sum(total$review),
+  "Summary entries"=sum(total$cells),"Entries inside posterior interval"=sum(total$inside))
+run_summary <- data.frame(item=names(stats23),value=unname(stats23))
+```
+
+## Sampling quality
+
+The production screen requires four chains, rank-normalized split R-hat below 1.01, bulk and tail ESS of at least 400, minimum E-BFMI above 0.30, no divergences and no tree-depth hits. The side replay recalculates trajectory, assay, likelihood, shape and projection diagnostics from stored draws. The unique fit screen also includes the saved pooling diagnostics. The last two rows recheck archived summaries. Rows overlap and should not be added.
+
+```{r convergence-table}
+tab(conv,4)
+tab(tails)
+```
+
+An upper ratio above 10 compares the 97.5th percentile with the median on the activity scale. Shift compares Monte Carlo runs. Precision screens refer to Monte Carlo errors. None of these quantities measures external forecast accuracy.
+
+## Calibration with known truth
+
+The simulation uses the same prior, shape grid, covariance kernels and log-summary likelihood as the fitted Stan models. Each independent model alternates HOPE-B and ALTA designs. Paired runs use the FIX visit design. Side 1 is `r sides$split[1]` and side 2 is `r sides$split[2]`. Each experiment draws new parameters and one joint observation vector per side. The calibration target is the latent log mean at year 5. No clinical year 5 outcome enters the experiment.
+
+One terminal draw per chain yields five possible ranks. Ties on the discrete CV grid are randomized. All retained draws determine the interval endpoints. Pearson tests compare rank counts with equal frequencies. The table reports Holm adjustments over all model, side and parameter groups. Exact binomial checks of nominal coverage for continuous targets form a second family. Their intervals describe simulation error within a row. Discrete CV intervals are descriptive. Quantile estimation from finite chains adds sampling error.
+
+```{r sbc-tables}
+tab(sbc5[c("fit","model","side","n","r0","r1","r2","r3","r4","coverage","lo","hi","rank_holm")])
+tab(subset(run_summary,grepl("experiment|review|rank|Rank|Holm|Year 5",item)))
+if(n_flag) tab(subset(samplers,review))
+```
+
+Each original simulation retained `r cfg$chains*cfg$samples` draws after `r cfg$warmup` warmup iterations per chain. Original runs determine all headline results. Low E-BFMI, divergences or tree-depth hits trigger longer chains on identical simulated data. The separate repeat table reports results after substitution. Short simulation chains serve rank diagnostics and do not use production ESS cutoffs. Four rank draws have limited resolution for subtle tail distortions. This experiment assesses computational calibration conditional on the bank. It does not test the accuracy of the bank approximation for patient data or validate a stacking rule.
+
+
+```{r follow-up,include=FALSE}
+# Preserve paired sides when estimating Monte Carlo error for the pooled fraction.
+cluster5 <- groups23(all5,c("fit","model","design","seed"),function(d)
+  data.frame(rate=mean(d$hit),sides=nrow(d)))
+stratum5 <- groups23(cluster5,c("fit","model","design"),function(d)
+  data.frame(experiments=nrow(d),targets=sum(d$sides),coverage=mean(d$rate),
+             mcse=sd(d$rate)/sqrt(nrow(d))))
+pooled_se <- sqrt(sum((stratum5$mcse*stratum5$targets/nrow(all5))^2))
+stopifnot(nrow(cluster5)==nrow(jobs))
+recheck_pp <- subset(pp_stats,review)
+if(nrow(recheck_pp)) {
+  recheck_pp <- bind23(lapply(seq_len(nrow(recheck_pp)),function(j) {
+    w <- recheck_pp[j,]
+    i <- which(links$audit_key==w$audit_key & links$side==w$side)
+    stopifnot(length(i)==1)
+    set.seed(seed+400000L+j)
+    a <- pp23(profile23(i),models[models$model==w$model,],prior,10L*P,w$type=="Posterior")
+    data.frame(w[c(fields,"type")],a$score)
+  }))
+}
+pp_outside <- subset(cells,!inside)
+gen <- subset(cells,type=="Posterior" & split=="GEN_early" & field=="mean" &
+              startsWith(audit_key,"10/"))
+run_summary <- rbind(run_summary,data.frame(
+  item=c("Prior screens flagged","Prior screens confirmed","Posterior screens confirmed",
+         "Year 5 MCSE in percentage points","Repeat rank alerts after Holm"),
+  value=c(sum(pp_stats$type=="Prior" & pp_stats$review),
+          sum(recheck_pp$type=="Prior" & recheck_pp$review),
+          sum(recheck_pp$type=="Posterior" & recheck_pp$review),
+          100*pooled_se,sum(sbc_repeat$rank_holm<.05))))
+```
+
+## Prior and posterior predictive checks
+
+For each distinct fit side, draws share the same shape node across visits and retain the full covariance of reported log summaries. Prior draws use marginal priors for each side. Half the prior draws estimate a center and covariance. The other half compare replicated and observed distances from this center. Posterior replicates use balanced draws across chains and conditional shape draws. Both checks use a squared Mahalanobis distance and a maximum absolute standardized residual. A tail area outside 0.025 to 0.975 triggers a repeat with ten times the original draw count. Posterior tail areas serve as descriptive checks. Model profiles reuse trial records, so the entry percentages do not estimate prospective coverage.
+
+```{r predictive-tables}
+tab(pp_summary,4)
+if(nrow(recheck_pp)) tab(recheck_pp,5)
+if(nrow(pp_outside)) tab(pp_outside)
+```
+
+### GENEr8-1 early training means
+
+The two means show why a stable trajectory and a time-varying trajectory serve different purposes. M0 assumes a constant latent level. The other models permit a decline. A discrepancy here concerns fit to early training data. The year 5 outcome has no role in this comparison.
+
+```{r gen-tables}
+tab(gen[c("model","record","observed","lo","median","hi","inside")])
+```
+
+### Extrapolation under the prior
+
+The prior trajectories use a common year 1 anchor on the reference activity scale. The last column gives the probability of a more than tenfold rise from the anchor. M4 permits persistent increases in log activity, so its upper quantiles expand with the horizon. These prior draws describe assumptions before observing data. They are not clinical forecasts.
+
+```{r tails-table}
+tab(subset(prior_grid,year %in% c(5,10)),4)
+```
+
+### AMT-061 IIb, year 5
+
+The last training time was `r round(max(dat$time),3)` years after the anchor. The M4 knot is `r prior$knot` year after the anchor. The slope change therefore has no training likelihood contribution. For each draw of level and initial slope, integration over the independent Gaussian slope change gives a normal conditional distribution on the log scale. The integrated quantiles invert its empirical mixture CDF. The review threshold is an upper-to-median ratio of 10. Values describe latent activity in percent of normal. The stored fit and both independent reruns leave the original prediction and weights unchanged.
+
+```{r amt-table}
+tab(amt_check,5)
+```
+
+## Year 5 calibration and training fit
+
+```{r figure,fig.width=10.5,fig.height=6.1,fig.retina=2}
+figure23 <- function(sbc5,total) {
+  op <- par(no.readonly=TRUE)
+  on.exit(par(op))
+  teal <- "#007568"
+  rust <- "#BD521B"
+  ink <- "#233E4C"
+  par(mfrow=c(1,2),mar=c(4.3,6.5,3.8,1),mgp=c(2.3,.65,0),las=1,bty="n",
+      col.axis=ink,col.lab=ink,col.main=ink,cex.axis=.88)
+  a <- sbc5[order(sbc5$fit,sbc5$side,sbc5$model),]
+  y <- rev(seq_len(nrow(a)))
+  lab <- paste(ifelse(a$fit=="Independent","Single",paste("Pair",a$side)),a$model)
+  plot(NA,xlim=c(floor(min(a$lo)*20)*5,100),ylim=c(.5,max(y)+.5),
+       xlab="Intervals containing truth (%)",ylab="",yaxt="n")
+  title("A    Year 5 calibration",line=2,adj=0,cex.main=1.12)
+  mtext("Exact 95% intervals for simulated fractions",3,.5,adj=0,cex=.8,col=ink)
+  axis(2,y,lab,tick=FALSE)
+  abline(v=95,col=ink,lty=2)
+  segments(100*a$lo,y,100*a$hi,y,col="#77A8A0",lwd=2)
+  points(100*a$coverage,y,col=teal,pch=19)
+  par(mar=c(4.3,3.2,3.8,1.6))
+  plot(NA,xlim=c(0,1),ylim=c(.5,5.5),xlab="Posterior predictive tail area",ylab="",yaxt="n")
+  title("B    Training summaries",line=2,adj=0,cex.main=1.12)
+  mtext("Joint distance by model and fit side",3,.5,adj=0,cex=.8,col=ink)
+  axis(2,5:1,paste0("M",0:4),tick=FALSE)
+  abline(v=c(.025,.975),col=ink,lty=2)
+  for(i in 0:4) {
+    v <- total$p_global[total$model==paste0("M",i)]
+    off <- (rank(v,ties.method="first")/length(v)-.5)*.55
+    points(v,5-i+off,col=ifelse(v<.025|v>.975,rust,teal),pch=19,cex=.78)
+  }
+}
+figure23(sbc5,total)
+```
+
+Panel A shows separate results for each side of paired experiments. The dashed line indicates the 95% target. In panel B, each dot represents one fitted side. Small vertical offsets separate dots. Orange indicates a joint discrepancy beyond the screening limits. The maximum residual check appears separately in the tables.
+
+
+## Interpretation
+
+The original year 5 simulations cover `r sum(all5$hit)` of `r nrow(all5)` latent targets (`r round(100*mean(all5$hit),2)`%, Monte Carlo SE `r round(100*pooled_se,2)` percentage points). Each model and side has equal representation. The simulation SE respects the paired designs and fixed allocation. Marginal calibration under the generating model and the ability to identify a late change from early data are separate questions.
+
+The training check flagged `r sum(total$review)` of `r nrow(total)` profiles. Marginal predictive intervals often include the same observations used to fit the model. The joint discrepancies probe structure across visits and assays. Comparative forecast claims depend on the held-out evaluations in Stages 18 to 20. This analysis changes no model definitions, weights, holdouts or clinical estimates.
+
+## Reproduction
+
+```{r complete-summary}
+tab(run_summary,4)
+```
+
+Save this notebook in the project Rmd directory. Use the original R packages, CmdStan installation and versioned inputs. Knit the entire notebook. Workers default to six on Unix and one on Windows. Per-experiment caches include model, binary, input and settings fingerprints. Deleting the Stage 23 cache forces a complete rerun. The results archive excludes transient caches.
+
+```{r export,include=FALSE}
+inputs <- data.frame(path=sort(ls(log23)))
+inputs$sha256 <- vapply(inputs$path,function(k)log23[[k]],"")
+tables <- list(run_summary=run_summary,inputs=inputs,convergence=conv,profiles=profs,
+  original_screens=screens,tail_summary=tails,stage22_review=review,
+  prior_sensitivity=db$tables$flag_summary,amt_rechecks=amt_check,
+  sbc_samplers=samplers,sbc_ranks=ranks,sbc=sbc,sbc_by_design=by_design,
+  sbc_repeat=sbc_repeat,sbc_year5=sbc5,sbc_strata=stratum5,
+  pooled=data.frame(targets=nrow(all5),coverage=mean(all5$hit),mcse=pooled_se),
+  predictive_summary=pp_summary,predictive_checks=pp_stats,predictive_repeat=recheck_pp,
+  predictive_cells=cells,outside=pp_outside,prior_trajectories=prior_grid)
+helper <- file.path(root,"R",paste0("23_diagnostics_",id,".R"))
+fn <- c("bind23","groups23","truth23","update23","rank23","sbc23","rank_stats23",
+        "prior23","pp23","conv23","figure23")
+dump(fn,file=helper,envir=environment(),control=c("keepInteger","keepNA","showAttributes","digits17"))
+e <- new.env(parent=environment())
+sys.source(helper,envir=e)
+stopifnot(isTRUE(all.equal(e$conv23(screens,"Replay"),conv23(screens,"Replay"))))
+for(k in names(tables)) write.csv(tables[[k]],file.path(out,paste0(k,".csv")),row.names=FALSE,na="")
+result <- list(snapshot=id,params=params,tables=tables,notebook=sha(book),helper=sha(helper),
+  settings=list(cmdstan=version,sbc=cfg,repeat_sbc=longer,amt=long,
+                binary=vapply(exes,sha,"",USE.NAMES=FALSE),rng=RNGkind()))
+f <- file.path(out,"diagnostics.rds")
+saveRDS(result,f)
+stopifnot(identical(readRDS(f),result))
+pdf(file.path(out,"diagnostics.pdf"),width=10.5,height=6.1,useDingbats=FALSE)
+tryCatch(figure23(sbc5,total),finally=invisible(dev.off()))
+writeLines(capture.output(sessionInfo()),file.path(out,"session.txt"))
+files <- c(paste0(names(tables),".csv"),"diagnostics.rds","diagnostics.pdf","session.txt")
+writeLines(paste(vapply(file.path(out,files),sha,""),files,sep="  "),file.path(out,"SHA256SUMS"))
+```

@@ -1,0 +1,786 @@
+---
+title: "DURA-GT | Factor activity and bleeding"
+subtitle: "Stage 21 | Matched evidence, threshold attainment and annual bleeding rates"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+---
+
+<style>
+body{max-width:1040px;margin:30px auto;padding:0 24px;color:#20384b;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#085d55;line-height:1.2}h2{border-top:1px solid #c4dcd7;padding-top:18px;margin-top:36px}
+a{color:#116453}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:16px 0 26px}
+td,th{padding:6px 11px;border-bottom:1px solid #dae6e8}th{background:#e5f3ef}img{max-width:100%}
+</style>
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+stage <- "21_bleeding_application"
+book <- knitr::current_input(dir=TRUE)
+if (!length(book)) {
+  f <- file.path(c("Rmd","."),paste0(stage,".Rmd"))
+  book <- f[file.exists(f)][1]
+  params <- rmarkdown::yaml_front_matter(book)$params
+}
+root <- dirname(normalizePath(book,winslash="/"))
+while (!file.exists(file.path(root,"config","project.rds"))) {
+  if (root==dirname(root)) stop("Save this notebook inside the DURA-GT project.")
+  root <- dirname(root)
+}
+id <- params$snapshot
+base <- file.path(root,"data","interim")
+out <- file.path(base,stage,id)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+log21 <- new.env(parent=emptyenv())
+track <- function(f) {
+  if (!file.exists(f)) stop("Missing required Stage 21 input: ",f)
+  key <- substring(normalizePath(f,winslash="/"),nchar(root)+2L)
+  log21[[key]] <- sha(f)
+  log21[[key]]
+}
+read21 <- function(s,file) {
+  d <- file.path(base,s,id)
+  f <- file.path(d,file)
+  stopifnot(paste(track(f),file,sep="  ") %in% readLines(file.path(d,"SHA256SUMS")))
+  if (endsWith(f,".rds")) readRDS(f) else read.csv(f,stringsAsFactors=FALSE)
+}
+bind21 <- function(x) {
+  z <- do.call(rbind,x)
+  rownames(z) <- NULL
+  z
+}
+tab <- function(x,digits=3) knitr::kable(x,digits=digits,row.names=FALSE)
+cuts <- c(3,5,10,40)
+set.seed(21031)
+B <- 5000L
+inv <- read21("11A_computational_reproducibility_audit","integrity.csv")
+cfg <- readRDS(file.path(root,"config","project.rds"))
+sources <- c("S03.pdf","F02.pdf","F08.docx","F13.pdf","F19.pdf")
+# Bind figure readings to the exact editions. Re-extract after any source change.
+editions <- c(
+  "33e4e4b7a3b76ef803834194b5cfa240546ca25bdaff9b42080f192a5eb40ba7",
+  "73b0cc9a83f1aa73551d9d895633413d903bc2418d07733763916ea1277fa94c",
+  "f1a32951679723132c357dde1d52e2d7f671944e209d548d7d0720e3e6fee790",
+  "01b063d98fb6fad8acc5f1d51fba02573087f317f3b0979d410a24f50f89478b",
+  "6c7d7ad812a63a6bb644dfde0420784f052af4fc24922a6228517b8b8399bf35")
+raw <- setNames(file.path(root,cfg$frozen,id,"files",sources),sources)
+for (s in sources) {
+  i <- which(inv$stage %in% c("01","1") & inv$file==paste0("files/",s))
+  stopifnot(length(i)==1,inv$pass[i],track(raw[s])==inv$expected[i])
+  if (inv$expected[i]!=editions[match(s,sources)]) stop("Review revised figure source: ",s)
+}
+d <- read21("04_quality_audit","audited.rds")
+activity <- read21("05A_source_adjudication","activity.csv")
+stage7 <- function(f) read21("07_distribution_reconstruction",paste0(f,".csv"))
+ai <- stage7("analysis_input")
+pars <- stage7("parameters")
+pr <- stage7("probabilities")
+sp <- read21("08A_longitudinal_cohort_review","spk_annual.csv")
+b <- subset(d$bleeding,primary_candidate)
+post <- subset(b,metric_std=="ABR" & period=="post_infusion")
+annual <- subset(post,window_type=="annual" & bleed_type %in% c("all","treated") &
+                   estimation_method %in% c("individual_mean","adjusted"))
+events <- subset(d$events,select=c(event_id,trial_name,cohort_id,source_id,event_type,
+                                  n_affected,n_at_risk,time_label,event_definition,primary_candidate))
+annual$annual_activity <- vapply(seq_len(nrow(annual)),function(i)
+  sum(with(activity,primary_candidate & clinical & measure_type=="absolute" &
+    cohort_id==annual$cohort_id[i] & nominal_year==annual$nominal_year[i] &
+    window_type=="annual"),na.rm=TRUE),0)
+annual$review <- with(annual,ifelse(is.na(n_analyzed),"Missing ABR denominator",
+  ifelse(!annual_activity,"No annual activity summary","Review annual windows")))
+ledger <- b[c("bleeding_id","trial_name","cohort_id","source_id","time_label","metric_std",
+  "bleed_type","period","window_type","estimation_method","estimate","n_analyzed","restart_policy")]
+ledger$screen <- with(ledger,ifelse(metric_std!="ABR","Separate endpoint",
+  ifelse(period!="post_infusion","Outside post-infusion period",
+  ifelse(window_type!="annual","Nonannual interval","Other type or statistic"))))
+ledger$screen[match(annual$bleeding_id,ledger$bleeding_id)] <- annual$review
+flow <- aggregate(list(rows=annual$bleeding_id),annual[c("trial_name","review")],length)
+stopifnot(!anyDuplicated(ledger$bleeding_id),all(annual$cohort_id[annual$annual_activity>0] %in% sp$cohort))
+```
+
+This exploratory analysis separates three questions. Do higher activity readings accompany fewer bleeds within a published follow-up period? Does the assay change who meets a threshold? Does a distribution of activity improve annual bleeding rate (ABR) estimates over a median? No row contributes to a pooled treatment effect.
+
+## Clinical findings
+
+Among HOPE-B responders, higher late FIX accompanied lower treated bleeding burden. In GENEr8-1, assay choice changed the 5 IU/dL classification for 7 of 25 people returning to prophylaxis. In SPK-9001, three aligned annual summaries supported a comparison of ABR estimates. They did not establish a gain in next-year prediction.
+
+## Which observations align?
+
+```{r flow}
+tab(flow)
+```
+
+The annual screen retains adjusted or individual-mean ABR for all or treated bleeds. Adjusted all-bleed rates and raw treated rates stay separate. The full ledger includes other endpoints. A visit at year end does not summarize exposure across the year. No patient-years are inferred from the number enrolled. We use additional published row pairs below without counting them as new cohorts.
+
+## HOPE-B | FIX and bleed burden
+
+Supplement S03, Figure S2A-C (printed pages 24 to 27), displays 52 responders. The central one-stage assay (OSA) gives month 60 FIX or the latest earlier uncontaminated value. The bars describe months 7 to 60. The analysis relates a late measurement to prior or overlapping events. Neither the 48 in the year-five activity summary nor the 54 in the full population provide the denominator for these pairs.
+
+```{r plot-transcription}
+# Published row order, not subject identifiers. All distances are native pixels.
+fix <- c(74.5,67,60.5,59.8,58.8,57.8,57.1,51.8,51,49.7,45.9,45.6,43.7,
+  43.7,43,41.6,41.4,40.3,39.8,39.2,38.8,37.6,36.7,36.4,36,35.8,35.1,
+  33.9,33.1,32.9,32,31.6,31.5,30.9,30.6,30.6,29.7,29.4,28.9,28.2,
+  27.5,27.1,24.7,21.2,13.3,12.7,11.8,11.3,11.2,8,5.5,4.2)
+# The two passes sample separate horizontal strips within each bar.
+pixels <- read.table(header=TRUE,text="
+panel row y origin scale lead total treated lead.1 total.1 treated.1
+A 1 195 1110 45.6857142857143 118 0 0 118 0 0
+A 2 212 1110 45.6857142857143 0 0 0 0 0 0
+A 3 229 1110 45.6857142857143 0 19 10 0 19 10
+A 4 246 1110 45.6857142857143 76 20 0 76 20 0
+A 5 262 1110 45.6857142857143 0 0 0 0 0 0
+A 6 279 1110 45.6857142857143 433 10 0 433 10 0
+A 7 296 1110 45.6857142857143 0 0 0 0 0 0
+A 8 313 1110 45.6857142857143 0 10 0 0 9 0
+A 9 330 1110 45.6857142857143 204 0 0 204 0 0
+A 10 347 1110 45.6857142857143 62 24 23 62 24 23
+A 11 364 1110 45.6857142857143 176 0 0 176 0 0
+A 12 380 1110 45.6857142857143 208 0 0 208 0 0
+A 13 397 1110 45.6857142857143 69 122 61 69 122 61
+A 14 414 1110 45.6857142857143 701 85 32 701 85 32
+A 15 431 1110 45.6857142857143 0 10 0 0 9 0
+A 16 448 1110 45.6857142857143 180 0 0 180 0 0
+A 17 464 1110 45.6857142857143 252 42 32 252 42 32
+A 18 481 1110 45.6857142857143 79 0 0 78 0 0
+A 19 498 1110 45.6857142857143 362 11 10 362 11 10
+A 20 515 1110 45.6857142857143 828 206 21 828 206 21
+A 21 532 1110 45.6857142857143 268 9 0 267 8 0
+A 22 548 1110 45.6857142857143 0 10 10 0 10 10
+A 23 565 1110 45.6857142857143 306 30 29 306 30 30
+A 24 582 1110 45.6857142857143 80 41 20 80 41 20
+A 25 599 1110 45.6857142857143 0 0 0 0 0 0
+A 26 616 1110 45.6857142857143 304 10 0 304 10 0
+A 27 633 1110 45.6857142857143 0 68 34 0 67 34
+A 28 650 1110 45.6857142857143 90 10 0 90 10 0
+A 29 666 1110 45.6857142857143 262 71 59 262 70 59
+A 30 684 1110 45.6857142857143 142 10 0 143 10 0
+A 31 700 1110 45.6857142857143 134 0 0 134 0 0
+A 32 717 1110 45.6857142857143 287 0 0 287 0 0
+A 33 734 1110 45.6857142857143 478 0 0 478 0 0
+A 34 751 1110 45.6857142857143 84 0 0 84 0 0
+A 35 768 1110 45.6857142857143 69 0 0 69 0 0
+A 36 784 1110 45.6857142857143 0 30 21 0 31 21
+A 37 801 1110 45.6857142857143 0 0 0 0 0 0
+A 38 818 1110 45.6857142857143 486 0 0 486 0 0
+A 39 835 1110 45.6857142857143 56 0 0 55 0 0
+A 40 852 1110 45.6857142857143 280 0 0 280 0 0
+A 41 868 1110 45.6857142857143 88 10 10 88 11 11
+A 42 885 1110 45.6857142857143 85 11 11 85 11 11
+A 43 902 1110 45.6857142857143 169 41 0 169 41 0
+A 44 919 1110 45.6857142857143 361 85 64 362 85 64
+A 45 936 1110 45.6857142857143 0 22 21 0 23 21
+A 46 952 1110 45.6857142857143 232 0 0 233 0 0
+A 47 970 1110 45.6857142857143 519 159 127 519 160 127
+A 48 986 1110 45.6857142857143 0 10 0 0 10 0
+A 49 1003 1110 45.6857142857143 230 131 130 232 131 130
+A 50 1020 1110 45.6857142857143 288 154 143 288 154 143
+A 51 1037 1110 45.6857142857143 237 34 34 237 35 34
+A 52 1054 1110 45.6857142857143 318 280 233 318 279 233
+B 1 195 1128 62.76 163 0 0 163 0 0
+B 2 213 1128 62.76 0 0 0 0 0 0
+B 3 231 1128 62.76 0 0 0 0 0 0
+B 4 249 1128 62.76 0 0 0 0 0 0
+B 5 267 1128 62.76 0 0 0 0 0 0
+B 6 285 1128 62.76 0 0 0 0 0 0
+B 7 303 1128 62.76 0 0 0 0 0 0
+B 8 321 1128 62.76 0 0 0 0 0 0
+B 9 340 1128 62.76 91 0 0 92 0 0
+B 10 357 1128 62.76 0 33 33 0 34 33
+B 11 375 1128 62.76 0 0 0 0 0 0
+B 12 394 1128 62.76 142 0 0 142 0 0
+B 13 411 1128 62.76 0 0 0 0 0 0
+B 14 430 1128 62.76 119 0 0 119 0 0
+B 15 448 1128 62.76 0 0 0 0 0 0
+B 16 466 1128 62.76 122 0 0 122 0 0
+B 17 484 1128 62.76 230 42 30 230 41 30
+B 18 502 1128 62.76 0 0 0 0 0 0
+B 19 520 1128 62.76 123 0 0 123 0 0
+B 20 538 1128 62.76 113 14 0 113 14 0
+B 21 556 1128 62.76 367 0 0 367 0 0
+B 22 574 1128 62.76 0 15 15 0 15 15
+B 23 592 1128 62.76 104 0 0 105 0 0
+B 24 610 1128 62.76 0 43 30 0 42 30
+B 25 628 1128 62.76 0 0 0 0 0 0
+B 26 646 1128 62.76 251 0 0 251 0 0
+B 27 664 1128 62.76 0 76 46 0 77 46
+B 28 682 1128 62.76 123 0 0 123 0 0
+B 29 700 1128 62.76 119 33 33 119 33 33
+B 30 718 1128 62.76 0 0 0 0 0 0
+B 31 737 1128 62.76 0 0 0 0 0 0
+B 32 755 1128 62.76 97 0 0 96 0 0
+B 33 772 1128 62.76 245 0 0 246 0 0
+B 34 791 1128 62.76 0 0 0 0 0 0
+B 35 809 1128 62.76 0 0 0 0 0 0
+B 36 827 1128 62.76 0 0 0 0 0 0
+B 37 845 1128 62.76 0 0 0 0 0 0
+B 38 863 1128 62.76 149 0 0 150 0 0
+B 39 881 1128 62.76 0 0 0 0 0 0
+B 40 899 1128 62.76 383 0 0 383 0 0
+B 41 917 1128 62.76 0 0 0 0 0 0
+B 42 935 1128 62.76 0 0 0 0 0 0
+B 43 953 1128 62.76 0 14 0 0 13 0
+B 44 971 1128 62.76 125 0 0 125 0 0
+B 45 989 1128 62.76 0 0 0 0 0 0
+B 46 1007 1128 62.76 319 0 0 318 0 0
+B 47 1025 1128 62.76 712 143 117 712 143 117
+B 48 1043 1128 62.76 0 0 0 0 0 0
+B 49 1062 1128 62.76 105 33 33 104 32 32
+B 50 1079 1128 62.76 98 50 50 98 50 50
+B 51 1097 1128 62.76 0 0 0 0 0 0
+B 52 1116 1128 62.76 216 191 128 216 190 128
+C 1 201 1158 64.16 84 0 0 84 0 0
+C 2 220 1158 64.16 0 0 0 0 0 0
+C 3 238 1158 64.16 0 15 14 0 15 14
+C 4 256 1158 64.16 106 0 0 106 0 0
+C 5 274 1158 64.16 0 0 0 0 0 0
+C 6 292 1158 64.16 402 0 0 403 0 0
+C 7 310 1158 64.16 0 0 0 0 0 0
+C 8 328 1158 64.16 0 0 0 0 0 0
+C 9 346 1158 64.16 94 0 0 94 0 0
+C 10 364 1158 64.16 0 17 16 0 17 16
+C 11 382 1158 64.16 122 0 0 123 0 0
+C 12 400 1158 64.16 292 0 0 291 0 0
+C 13 418 1158 64.16 95 85 84 96 85 84
+C 14 436 1158 64.16 246 0 0 247 0 0
+C 15 454 1158 64.16 0 13 0 0 14 1
+C 16 473 1158 64.16 124 0 0 125 0 0
+C 17 490 1158 64.16 237 43 43 237 44 43
+C 18 509 1158 64.16 0 0 0 0 0 0
+C 19 527 1158 64.16 255 0 0 255 0 0
+C 20 545 1158 64.16 115 14 1 115 14 0
+C 21 563 1158 64.16 375 0 0 375 0 0
+C 22 581 1158 64.16 0 15 14 0 15 14
+C 23 599 1158 64.16 430 0 0 430 0 0
+C 24 617 1158 64.16 112 0 0 112 0 0
+C 25 635 1158 64.16 0 0 0 0 0 0
+C 26 653 1158 64.16 170 13 0 171 14 0
+C 27 671 1158 64.16 0 13 1 0 14 0
+C 28 690 1158 64.16 127 0 0 127 0 0
+C 29 708 1158 64.16 245 50 49 245 50 49
+C 30 726 1158 64.16 100 0 0 100 0 0
+C 31 744 1158 64.16 0 0 0 0 0 0
+C 32 762 1158 64.16 0 0 0 0 0 0
+C 33 780 1158 64.16 587 0 0 588 0 0
+C 34 798 1158 64.16 0 0 0 0 0 0
+C 35 816 1158 64.16 0 0 0 0 0 0
+C 36 834 1158 64.16 0 0 0 0 0 0
+C 37 852 1158 64.16 0 0 0 0 0 0
+C 38 871 1158 64.16 454 0 0 454 0 0
+C 39 889 1158 64.16 81 0 0 81 0 0
+C 40 907 1158 64.16 195 0 0 196 0 0
+C 41 925 1158 64.16 124 0 0 124 0 0
+C 42 943 1158 64.16 0 0 0 0 0 0
+C 43 961 1158 64.16 118 28 0 119 29 0
+C 44 979 1158 64.16 255 14 0 255 14 0
+C 45 997 1158 64.16 0 15 14 0 15 14
+C 46 1015 1158 64.16 326 0 0 326 0 0
+C 47 1034 1158 64.16 522 178 134 522 178 134
+C 48 1051 1158 64.16 0 11 0 0 12 1
+C 49 1070 1158 64.16 325 166 166 325 166 166
+C 50 1088 1158 64.16 303 50 50 303 51 50
+C 51 1106 1158 64.16 0 16 15 0 16 15
+C 52 1124 1158 64.16 333 66 65 333 65 65
+")
+scan21 <- function(i,folder) {
+ f <- file(file.path(folder,sprintf("raw-%03d.ppm",i)),"rb")
+ on.exit(close(f))
+ dims <- scan(text=readLines(f,n=3)[2],quiet=TRUE)
+ im <- array(as.integer(readBin(f,"raw",prod(dims)*3)),c(3,dims))
+ dark <- im[1,,]<65 & im[2,,]<65 & im[3,,]<65
+ v <- which(rowSums(dark)>.66*dims[2])
+ x <- v[abs(v-.62*dims[1])<100]
+ axis <- min(v)
+ yy <- which(dark[axis-4,] & dark[axis-5,])
+ y <- round(tapply(yy,cumsum(c(1,diff(yy)>1)),mean))
+ x <- round(mean(x))
+ y <- as.numeric(tail(y,52))
+ base <- max(which(colSums(dark)>.75*dims[1]))
+ xt <- which(dark[,base+6])
+ ticks <- round(tapply(xt,cumsum(c(1,diff(xt)>1)),mean))
+ scale <- diff(range(ticks))/(5*(length(ticks)-1))
+ read_line <- function(j) {
+  rgb <- im[,,j]
+  pink <- rgb[1,]-rgb[2,]>20 & rgb[3,]-rgb[2,]>14
+  blue <- rgb[3,]-rgb[1,]>48
+  right <- function(test) max(0,which(test & seq_along(test)<max(v)-100)-x)
+  c(lead=max(0,x-which(blue & seq_along(blue)>axis+6)),
+    total=right(pink),treated=right(pink & rgb[2,]<130))
+ }
+ take <- function(j) apply(vapply(j,read_line,c(lead=0,total=0,treated=0)),1,median)
+ mat <- function(off) t(vapply(y,function(j)take(j+off),c(lead=0,total=0,treated=0)))
+ a <- mat(-5:-3)
+ b <- mat(3:5)
+ data.frame(panel=LETTERS[i+1],row=seq_along(y),y,origin=x,scale,a,b,check.names=TRUE)
+}
+# Optional replay from the three original native P6 images of S03 PDF pages 25-27.
+folder <- Sys.getenv("DURA_S2_PPM")
+if (nzchar(folder)) {
+  replay <- bind21(lapply(0:2,scan21,folder=folder))
+  stopifnot(isTRUE(all.equal(replay,pixels,check.attributes=FALSE)))
+}
+# Suppress one-pixel axis fringes, far shorter than the shortest visible bar.
+first <- as.matrix(pixels[c("lead","total","treated")])
+second <- as.matrix(pixels[c("lead.1","total.1","treated.1")])
+stopifnot(all(table(pixels$panel)==length(fix)),all((first>2)==(second>2)),
+          max(abs(first-second))<=2,all(diff(fix)<=0))
+bars <- (first+second)/2
+bars[bars<=2] <- 0
+stopifnot(min(bars[bars>0])>5,all(bars[,"treated"]<=bars[,"total"]+1))
+rates <- as.data.frame(bars/pixels$scale)
+panel <- function(g) rates[pixels$panel==g,]
+A <- panel("A")
+hope <- data.frame(row=seq_along(fix),fix,lead=A$lead,all=A$total,treated=A$treated,
+  spontaneous=panel("B")$total,joint=panel("C")$total)
+hope$steroid <- hope$row %in% c(31,42,44,45,46,48,49,51,52)
+hope$restart <- hope$row==52
+hope$death <- hope$row %in% c(13,29)
+hope$transplant <- hope$row==23
+hope$substitution <- hope$row %in% c(13,23,29,52)
+# Separate visual read of panel A. Figure S3 labels row 14 as 43.5 instead of 43.7.
+positive <- c(3,4,6,8,10,13:15,17,19:24,26:30,36,41:45,47:52)
+tx <- c(3,10,13,14,17,19,20,22:24,27,29,36,41,42,44,45,47,49:52)
+stopifnot(all((hope$all>0)==(hope$row %in% positive)),all((hope$treated>0)==(hope$row %in% tx)),
+  all(hope$all>0 | (hope$joint+hope$spontaneous+hope$treated)==0),
+  sum(hope$steroid)==9,all(hope$substitution==(hope$death|hope$transplant|hope$restart)))
+```
+
+The legend labels the bars as ABR while the caption refers to events. We use the visible presence of bleeding and rank of bar length. Approximate rates use the axis scale, never rounded event counts. Two strips of each bar agreed on all presence indicators after removal of axis fringes. The two reads share one image.
+
+```{r associations}
+rank21 <- function(x,y) suppressWarnings(cor(x,y,method="spearman"))
+rho21 <- function(x,y,B) {
+  r <- replicate(B,{
+    i <- sample.int(length(x),replace=TRUE)
+    rank21(x[i],y[i])
+  })
+  ci <- quantile(r,c(.025,.975),na.rm=TRUE,names=FALSE)
+  data.frame(n=length(x),rho=rank21(x,y),lower=ci[1],upper=ci[2],valid=sum(is.finite(r)))
+}
+outcomes <- c("all","treated","spontaneous","joint")
+assoc <- bind21(lapply(outcomes,function(k) {
+  y <- hope[[k]]
+  data.frame(endpoint=k,positive=sum(y>0),rho21(fix,y,B),binary=rank21(fix,y>0))
+}))
+tab(assoc)
+slices <- list(Responders=rep(TRUE,nrow(hope)),No_restart=!hope$restart,
+  No_steroids=!hope$steroid,No_deaths=!hope$death,No_transplant=!hope$transplant,
+  Month_60=!hope$substitution,Month_60_no_steroids=!hope$substitution & !hope$steroid,
+  At_least_10=fix>=10)
+sensitivity <- bind21(lapply(names(slices),function(k) {
+  z <- hope[slices[[k]],]
+  data.frame(subset=k,n=nrow(z),all=rank21(z$fix,z$all),treated=rank21(z$fix,z$treated),
+             spontaneous=rank21(z$fix,z$spontaneous),joint=rank21(z$fix,z$joint))
+}))
+check_read <- bind21(lapply(c("all","treated"),function(k) {
+  j <- if(k=="all") 2 else 3
+  y <- hope[[k]]
+  adj <- function(x) residuals(lm(rank(x)~rank(hope$lead)))
+  alt <- fix
+  alt[14] <- 43.5
+  loo <- vapply(seq_along(y),function(i) rank21(fix[-i],y[-i]),0)
+  data.frame(endpoint=k,strip1=rank21(fix,first[pixels$panel=="A",j]),
+    strip2=rank21(fix,second[pixels$panel=="A",j]),rounded=rank21(fix,round(y,1)),
+    alternate_label=rank21(alt,y),lead_partial=cor(adj(fix),adj(y)),
+    deletion_min=min(loo),deletion_max=max(loo))
+}))
+```
+
+Spearman correlations describe burden. The 95% percentile intervals resample responder rows 5,000 times and condition on the extracted image. Binary correlations use any visible bar. Endpoint groups overlap. The bootstrap does not account for the timing of the last FIX value or selective follow-up. No multiplicity-adjusted tests or causal contrasts are intended.
+
+```{r sensitivity}
+tab(sensitivity)
+tab(check_read)
+```
+
+The steroid marks come from S2. S3 marks earlier readings for two deaths, a transplant and a restart. The month 60 subset is defined by the absence of that marker, without linking to the separately reported year-five table. The month 60 restriction excludes all four marked substitutions. S3 prints 43.5 instead of 43.7 in row 14. The alternate-label check changes that value alone. The partial correlation residualizes ranks against lead-in all-bleed burden. Selection and differences in exposure time persist.
+
+### Observed threshold attainment
+
+```{r strata}
+bands21 <- function(x,y,cuts) {
+  bind21(lapply(cuts,function(t) {
+    hi <- x>=t
+    data.frame(cut=t,attainment=mean(hi),n_below=sum(!hi),events_below=sum(y[!hi]>0),
+      any_below=if(any(!hi)) mean(y[!hi]>0) else NA_real_,n_at_or_above=sum(hi),
+      events_above=sum(y[hi]>0),any_above=if(any(hi)) mean(y[hi]>0) else NA_real_)
+  }))
+}
+thresholds <- bind21(lapply(outcomes,function(k)
+  data.frame(endpoint=k,bands21(fix,hope[[k]],cuts))))
+tab(subset(thresholds,endpoint %in% c("all","treated")))
+```
+
+Attainment is the proportion of displayed rows at or above the cut in IU/dL. Event columns count people with a visible bar. A blank indicates an empty stratum. The 5 IU/dL contrast depends on one responder below the cut. The other thresholds provide context, without searching for an optimal cut.
+
+## GENEr8-1 | Same bleeding history under two assays
+
+Figure 3B in F02 gives treated ABR from week 5 up to return to prophylaxis (RTP), with the last valid pre-return FVIII. Each row contributes once. We check the earlier F08 Table S3 against the mature figure and retain the mature release. The selection on RTP precludes estimating the risk of returning to prophylaxis.
+
+```{r gen}
+gen <- read.table(header=TRUE,colClasses="character",text="
+week baseline abr CSA OSA
+58 12.3 12.1 <3.0 1.7
+60 11.7 7.5 3.1 5.3
+65 3.8 0.9 1.5 2.2
+101 4.4 3.8 5.5 12.0
+106 22.0 13.4 <1.5 <1.0
+116 7.7 3.2 4.0 5.5
+125 0 1.7 2.8 5.3
+127 1.1 9.0 1.9 3.6
+141 9.7 4.2 <1.5 <1.0
+142 0 15.6 7.7 16.0
+143 0 1.1 <1.5 1.6
+165 17.6 1.3 <1.5 <1.0
+175 8.3 0 <1.5 3.2
+177 5.8 12.8 1.9 2.8
+180 0 0.3 <1.5 1.8
+181 14.8 1.8 7.2 14.6
+184 5.8 3.2 3.8 6.0
+191 0 0.6 <1.5 2.0
+193 3.6 0 12.4 18.9
+196 2.8 2.2 4.6 6.9
+200 3.2 0.8 2.0 3.0
+200 7.6 2.1 6.1 8.0
+210 2.7 0 2.6 6.2
+232 0 1.4 8.4 14.4
+252 27.5 3.0 4.0 6.8")
+num <- c("week","baseline","abr")
+gen[num] <- lapply(gen[num],as.numeric)
+prior21 <- function(path) {
+  con <- unz(path,"word/document.xml","rb")
+  on.exit(close(con))
+  doc <- xml2::read_xml(con)
+  tt <- xml2::xml_find_all(doc,".//w:tbl")
+  tt <- tt[grepl("Week of RTP",xml2::xml_text(tt),fixed=TRUE)]
+  stopifnot(length(tt)==1)
+  rows <- xml2::xml_find_all(tt[[1]],"./w:tr")[-1]
+  m <- t(vapply(rows,function(r) trimws(xml2::xml_text(xml2::xml_find_all(r,"./w:tc"))),
+              character(5)))
+  data.frame(week=as.numeric(m[,2]),baseline=as.numeric(m[,3]),abr=as.numeric(m[,4]),CSA=m[,5])
+}
+prior <- prior21(raw["F08.docx"])
+# Bridge by displayed order after removing the documented additional week 210 entry.
+overlap <- gen[gen$week!=210,]
+stopifnot(nrow(prior)==nrow(overlap),all(prior$baseline==overlap$baseline),
+  all(prior$abr==overlap$abr),mean(gen$abr<gen$baseline)==.68)
+changes <- data.frame(early_week=prior$week,final_week=overlap$week,
+                      early_CSA=prior$CSA,final_CSA=overlap$CSA)
+changes <- subset(changes,early_week!=final_week | early_CSA!=final_CSA)
+limit21 <- function(x) as.numeric(sub("^<","",x))
+status21 <- function(x,t) {
+  stopifnot(all(limit21(x[startsWith(x,"<")])<=t))
+  !startsWith(x,"<") & limit21(x)>=t
+}
+gen_cuts <- bind21(lapply(cuts,function(t) {
+  a <- status21(gen$CSA,t)
+  o <- status21(gen$OSA,t)
+  data.frame(cut=t,n=nrow(gen),CSA=sum(a),OSA=sum(o),both=sum(a&o),
+    CSA_only=sum(a & !o),OSA_only=sum(!a & o),neither=sum(!a & !o),
+    difference_pp=100*mean(as.numeric(o)-a))
+}))
+gen$class5 <- ifelse(status21(gen$CSA,5) & status21(gen$OSA,5),"Both",
+                 ifelse(status21(gen$OSA,5),"OSA only",ifelse(status21(gen$CSA,5),"CSA only","Neither")))
+gen_summary <- bind21(lapply(split(gen,gen$class5),function(z)
+  data.frame(group=z$class5[1],n=nrow(z),median_ABR=median(z$abr),
+    min_ABR=min(z$abr),max_ABR=max(z$abr),zero=sum(z$abr==0))))
+gen_ranks <- bind21(lapply(c("CSA","OSA"),function(k)
+  bind21(lapply(c(0,.5,.99),function(f) {
+    x <- gen[[k]]
+    v <- limit21(x)*ifelse(startsWith(x,"<"),f,1)
+    data.frame(assay=k,limit_fraction=f,rho=rank21(v,gen$abr))
+  }))))
+tab(gen_cuts)
+tab(gen_summary)
+tab(gen_ranks)
+tab(changes)
+```
+
+CSA denotes chromogenic substrate assay. Below-limit values are unambiguously below each cut. Rank sensitivity uses zero, half and 99% of the stated limit. The groups describe the same histories under two classifications. The table of release differences uses row order and identical baseline and follow-up ABR pairs, without assuming access to participant identifiers.
+
+## SPK-9001 | Annual FIX distributions and treated ABR
+
+F13 Figure 1B reports the distribution across participants of their annual geometric means (Actin FSL, percent of normal). The mean in Table 2 is the arithmetic mean of individual treated ABRs. Values from other assay scales are not pooled here. F19 Tables S2 and S6 describe exposure and the individual annual ABRs.
+
+```{r matching}
+sp <- sp[order(sp$year),]
+input_sp <- ai[match(sp$record,ai$record),]
+stopifnot(all(input_sp$cohort==sp$cohort),all(input_sp$n==sp$n),all(input_sp$assay==sp$assay),
+          all(input_sp$year==sp$year),all(abs(input_sp$mean-sp$mean)<1e-7),
+          all(abs(input_sp$sd-sp$sd)<1e-7))
+annual21 <- function(x,sp) {
+  z <- x[x$cohort_id %in% sp$cohort & x$source_id %in% sp$source &
+         x$bleed_type=="treated" & x$window_type=="annual" & x$period=="post_infusion",]
+  stopifnot(!anyDuplicated(z$nominal_year),setequal(z$nominal_year,sp$year))
+  z[match(sp$year,z$nominal_year),]
+}
+ab <- annual21(annual,sp)
+zero <- annual21(subset(b,metric_std=="zero_bleeds"),sp)
+stopifnot(all(sp$year==1:6),all(ab$n_analyzed==zero$n_analyzed),
+          all(sp$end_week==52*sp$year),all(sp$unit=="percent_normal"))
+# F13 page 4 vector coordinates in PDF points, top to bottom, baseline and 75 ticks.
+median_y <- c(281.1008,283.1998,282.5875,288.4470,287.1351,278.5647)
+spk <- data.frame(record=sp$record,bleeding_id=ab$bleeding_id,zero_id=zero$bleeding_id,
+  year=sp$year,first=sp$start_week,last=sp$end_week,n_fix=sp$n,n_abr=ab$n_analyzed,
+  mean=sp$mean,sd=sp$sd,median_y,median=(313.4591-median_y)*75/(313.4591-196.4451),
+  abr=ab$estimate,no_bleed=zero$zero_bleed_n,free=zero$zero_bleed_n/ab$n_analyzed)
+spk$aligned <- with(spk,n_fix==n_abr & first==last-51)
+spk$complete <- with(spk,aligned & n_abr==max(n_abr))
+spk$review <- with(spk,ifelse(first!=last-51,"Late activity start",
+  ifelse(n_fix!=n_abr,"Unequal N",ifelse(complete,"Full N","Partial follow-up"))))
+ledger$screen[match(spk$bleeding_id,ledger$bleeding_id)] <- spk$review
+# S6. Positive individual ABR entries only. Retain Table 2 denominators.
+positive_rates <- list(c(4,1,1),c(11.96,1),c(3.13,1,1),2,2,c(2.05,1.19))
+spk$s6_proxy <- vapply(positive_rates,sum,0)/spk$n_abr
+spk$largest_share <- vapply(positive_rates,function(x) max(x)/sum(x),0)
+concentration <- data.frame(year=spk$year,individual_positive_ABR=vapply(positive_rates,
+  function(v) paste(v,collapse=" | "),""),n=spk$n_abr,largest_share=spk$largest_share,
+  excluding_largest=vapply(positive_rates,function(v) sum(v)-max(v),0)/(spk$n_abr-1))
+stopifnot(all(lengths(positive_rates)==spk$n_abr-spk$no_bleed),
+          all(abs(spk$abr-spk$s6_proxy)<.051))
+tab(spk[c("year","n_fix","n_abr","mean","median","abr","no_bleed","largest_share","review")])
+```
+
+Medians use the horizontal lines of Figure 1B, mapped from the 0 and 75 ticks. The first activity window starts in week 12. Years 4 and 6 have unequal denominators. Years 2, 3 and 5 align by annual label and number, with partial exposure in year 5. Equal numbers do not establish equal time at risk. The year 2 maximum accounts for about 92% of summed individual rates. This percentage is not a fraction of bleed counts. Omitting the largest rate reduces the year 2 mean from approximately 0.93 to 0.08. This diagnostic changes the outcome denominator and is excluded from model comparisons.
+
+```{r distributions}
+# Compute a common decreasing response on each native scale. The curve is a
+# working comparison, not a fitted clinical protection function.
+kernel21 <- function(x,k) 1/(1+(x/k)^2)
+dist21 <- function(f,k,N=4096L) {
+  u <- (seq_len(N)-.5)/N
+  gamma <- f$model=="Gamma"
+  x <- if(gamma) qgamma(u,f$a,scale=f$b) else qlnorm(u,f$a,f$b)
+  p <- if(gamma) pgamma(k,f$a,scale=f$b,lower.tail=FALSE) else
+    plnorm(k,f$a,f$b,lower.tail=FALSE)
+  w <- f$weight
+  risk <- mean(kernel21(x,k))
+  if(w>0) {
+    stopifnot(f$component=="uniform",f$value>0)
+    risk <- (1-w)*risk+w*mean(kernel21(f$value*u,k))
+    p <- (1-w)*p+w*pmax(0,1-k/f$value)
+  }
+  c(prob=p,burden=risk)
+}
+# Compare common mixture scenarios only when available over all years.
+pa <- subset(pars,record %in% spk$record & route=="moments" &
+              (preferred | purpose=="fixed_weight"))
+pa$law <- ifelse(pa$model=="Mixture",paste0("Mix",100*pa$weight),pa$model)
+pa <- pa[pa$law %in% names(which(table(pa$law)==nrow(spk))),]
+stopifnot(!anyDuplicated(pa[c("law","record")]),all(c("Lognormal","Gamma") %in% pa$law))
+dist <- bind21(lapply(seq_len(nrow(pa)),function(i) {
+  f <- pa[i,]
+  z <- spk[match(f$record,spk$record),]
+  bind21(lapply(cuts,function(k) {
+    v <- dist21(f,k)
+    ref <- pr$prob[pr$record==f$record & pr$fit_id==f$fit_id & pr$cut==k]
+    stopifnot(length(ref)==1L)
+    data.frame(record=f$record,year=z$year,law=f$law,cut=k,p=ref,
+      median=kernel21(z$median,k),distribution=v[2],replay=abs(v[1]-ref),
+      grid=abs(v[2]-dist21(f,k,8192L)[2]))
+  }))
+}))
+stopifnot(max(dist$replay)<1e-8,max(dist$grid)<1e-4)
+spk_probs <- reshape(dist[c("year","law","cut","p")],direction="wide",
+                    idvar=c("year","law"),timevar="cut")
+spk_probs <- merge(spk_probs,spk[c("year","abr","free","aligned")],by="year")
+tab(subset(spk_probs,law %in% c("Lognormal","Gamma") & aligned),4)
+sets <- list(Aligned=which(spk$aligned),All=seq_len(nrow(spk)),Full=which(spk$complete))
+correlations <- bind21(lapply(names(sets),function(s) {
+  i <- sets[[s]]
+  # Two aggregate years are not enough for a meaningful rank comparison.
+  if(length(i)<3) return(NULL)
+  features <- spk[c("mean","median")]
+  for(f in unique(dist$law)) for(k in cuts) {
+    u <- subset(dist,law==f & cut==k)
+    features[[paste(f,k,sep="_")]] <- u$p[match(spk$year,u$year)]
+  }
+  bind21(lapply(names(features),function(k) {
+    x <- features[[k]][i]
+    data.frame(sample=s,n=length(i),feature=k,minimum=min(x),maximum=max(x),
+      rho_abr=rank21(x,spk$abr[i]),rho_free=rank21(x,spk$free[i]))
+  }))
+}))
+tab(subset(correlations,feature %in% c("mean","median","Lognormal_5","Gamma_5","Mix10_5")),4)
+```
+
+Columns p.3 through p.40 are Stage 07 estimates of annual attainment. Fixed-weight mixtures are sensitivity scenarios. Rank correlations across three repeated years are descriptive. Near-constant probabilities make their ordering sensitive to small changes. No independent-year standard errors are assigned.
+
+### Median and distribution comparison
+
+For a fixed scale k, the working score is 1 / (1 + (activity / k)^2). We compare this score at the published graphical median against its average under the reconstructed distribution. Both methods estimate one common multiplier from training years, dividing the sum of ABRs by the sum of scores. The scale of 5 anchors the comparison, with 3, 10 and 40 as sensitivity settings. These are analysis choices for this exploratory stage.
+
+```{r evaluation}
+evaluate21 <- function(z,d,ix,design,y=z$abr) {
+  d <- d[match(z$year,d$year),]
+  stopifnot(all(d$year==z$year),all(diff(ix)>0))
+  bind21(lapply(ix,function(j) {
+    # Concurrent leave-one-year-out is a reconstruction check, not a forecast.
+    train <- if(design=="Concurrent") setdiff(ix,j) else ix[ix<j]
+    if(!length(train)) return(NULL)
+    last <- tail(train,1)
+    if(design=="Prior" && z$year[j]-z$year[last]!=1) return(NULL)
+    at <- if(design=="Concurrent") j else last
+    pred <- function(r) sum(y[train])*r[at]/sum(r[train])
+    estimates <- c(History=mean(y[train]),Median=pred(d$median),Distribution=pred(d$distribution))
+    if(design=="Prior") estimates <- c(estimates,Last=y[last])
+    data.frame(design,year=z$year[j],activity_year=z$year[at],
+      training=paste(z$year[train],collapse=","),n_train=length(train),
+      method=names(estimates),estimate=as.numeric(estimates),abr=y[j],
+      ae=abs(estimates-y[j]),error=estimates-y[j])
+  }))
+}
+scores <- bind21(lapply(split(dist,list(dist$law,dist$cut),drop=TRUE),function(u) {
+  bind21(lapply(names(sets),function(s) {
+    bind21(lapply(c("Concurrent","Prior"),function(m) {
+      bind21(lapply(c("abr","s6_proxy"),function(v) {
+        r <- evaluate21(spk,u,sets[[s]],m,spk[[v]])
+        data.frame(sample=s,law=u$law[1],cut=u$cut[1],outcome=v,r)
+      }))
+    }))
+  }))
+}))
+stopifnot(all(is.finite(scores$estimate)),all(with(subset(scores,design=="Prior"),
+  activity_year+1==year)))
+# Change the current and future inputs, then verify each earlier forecast.
+u <- subset(dist,law=="Lognormal" & cut==5)
+r <- evaluate21(spk,u,sets$All,"Prior")
+for(j in unique(r$year)) {
+  v <- u
+  v$distribution[v$year>=j] <- v$median[v$year>=j] <- .99
+  y <- ifelse(spk$year>=j,100,spk$abr)
+  changed <- evaluate21(spk,v,sets$All,"Prior",y)
+  stopifnot(all(r$estimate[r$year<=j]==changed$estimate[changed$year<=j]))
+}
+perf <- aggregate(cbind(mae=scores$ae,mse=scores$error^2,bias=scores$error),
+                  scores[c("design","sample","outcome","law","cut","method")],mean)
+perf$rmse <- sqrt(perf$mse)
+perf$mse <- NULL
+perf$n <- as.integer(with(perf,ifelse(design=="Concurrent",
+  lengths(sets)[sample],vapply(sets,function(i) sum(diff(spk$year[i])==1),0)[sample])))
+main <- subset(perf,cut==5 & outcome=="abr" & sample %in% c("Aligned","All") &
+  (law=="Lognormal" | (law=="Gamma" & method=="Distribution")))
+tab(main[c("design","sample","law","method","n","mae","rmse","bias")],4)
+```
+
+Concurrent checks use the held year's activity and allow later years in calibration. Prior-year checks carry forward the last activity distribution, fit on earlier years alone and skip gaps. Both are retrospective exercises within one cohort. The first is conditional estimation. The second assumes persistence and does not fit a new trajectory. In the aligned set, the single adjacent transition uses year 2 alone, so all scalar multipliers cancel. The six-year comparison relaxes alignment and is a sensitivity analysis. History is the training mean. Last is the most recent ABR.
+
+## What changes the interpretation?
+
+```{r stress}
+# Conditional comparison with different scales and one fewer year under partial follow-up.
+cmp <- subset(perf,method=="Distribution" & outcome=="abr")
+baseline <- subset(perf,method=="Median" & outcome=="abr",c(design,sample,law,cut,mae))
+names(baseline)[5] <- "median_mae"
+cmp <- merge(cmp,baseline,by=c("design","sample","law","cut"))
+cmp$delta <- cmp$mae-cmp$median_mae
+stress <- bind21(lapply(split(cmp,list(cmp$design,cmp$sample),drop=TRUE),function(z)
+  data.frame(design=z$design[1],sample=z$sample[1],targets=z$n[1],comparisons=nrow(z),
+    min_delta=min(z$delta),max_delta=max(z$delta),lower=sum(z$delta < -1e-9),
+    higher=sum(z$delta > 1e-9))))
+tab(stress,4)
+intercurrent <- data.frame(
+  study=c(rep("HOPE-B",3),"GENEr8-1",rep("SPK-9001",3)),
+  event=c("Steroid","RTP","Death or transplant","RTP","Steroid","RTP","Withdrawal"),
+  n=c(sum(hope$steroid),sum(hope$restart),sum(hope$death|hope$transplant),nrow(gen),3,0,3),
+  source=c("S03 S2","S03 S3 and S5","S03 S3","F02 Fig 3B","F13 p3519","F13 p3521","F13 Table 2"),
+  action=c("Exclude marked rows","Exclude restart","Exclude early readings","Selected series",
+    "Initial 15, annual FIX unavailable by exposure","No restart among 14","Full N sensitivity"))
+tab(intercurrent)
+```
+
+Delta is distribution MAE minus median MAE. Negative values favor the distribution. These comparisons reuse the same annual summaries. They are sensitivity settings, not independent tests. Full restricts to the two aligned years with 14 participants. S6-based ABR recalculations in the archive assess rounding only. We never replace missing exposure with zero.
+
+```{r graphic,fig.width=10,fig.height=4.7,fig.retina=2,fig.alt="Responder correlations and paired assay classifications"}
+plot21 <- function(assoc,gen_cuts) {
+  op <- par(mfrow=c(1,2),mar=c(4.3,6.2,3.2,1.4),mgp=c(2.4,.7,0),las=1,
+            col.axis="#274453",col.lab="#274453",fg="#95A9B0",bty="n",tcl=-.18)
+  on.exit(par(op))
+  y <- rev(seq_len(nrow(assoc)))
+  plot(NA,xlim=c(-.68,.16),ylim=range(y)+c(-.45,.45),yaxt="n",xlab="Spearman correlation",
+       ylab="",main="HOPE-B   |   FIX and bleeding",cex.main=.97)
+  axis(2,at=y,labels=c("All","Treated","Spontaneous","Joint"),tick=FALSE,cex.axis=.84)
+  abline(h=y,col="#e4eeec")
+  abline(v=0,lty=2,col="#63747f")
+  with(assoc,{
+    segments(lower,y,upper,y,col="#097567",lwd=2)
+    points(rho,y,col="#097567",pch=19,cex=1.3)
+    text(rho,y+.23,sprintf("%.2f",rho),col="#194a47",cex=.86)
+  })
+  par(mar=c(4.3,4.2,3.2,2.6))
+  y <- rev(seq_len(nrow(gen_cuts)))
+  plot(NA,xlim=c(-1,max(gen_cuts$OSA)+2),ylim=range(y)+c(-.5,.8),yaxt="n",
+       xlab="People at or above cut (n = 25)",ylab="",main="GENEr8-1   |   FVIII at return",cex.main=.97)
+  axis(2,at=y,labels=paste(gen_cuts$cut,"IU/dL"),tick=FALSE,cex.axis=.83)
+  abline(h=y,col="#e4eeec")
+  with(gen_cuts,{
+    segments(CSA,y,OSA,y,lwd=2,col="#899fa5")
+    points(CSA,y,pch=19,col="#097567",cex=1.2)
+    points(OSA,y,pch=2,col="#bd5028",cex=1.4,lwd=2)
+    text(CSA,y-.25,CSA,cex=.85,col="#097567")
+    text(OSA,y+.25,OSA,cex=.85,col="#a64320")
+  })
+  legend("top",inset=c(0,.01),legend=c("CSA","OSA"),pch=c(19,2),col=c("#097567","#bd5028"),
+         horiz=TRUE,bty="n",cex=.86,text.col="#274453")
+}
+plot21(assoc,gen_cuts)
+```
+
+Left, bar-length rank associations and responder bootstrap intervals. Right, observed FVIII threshold counts among returners. Seven histories move across the 5 IU/dL cut when switching from CSA to OSA.
+
+## Interpretation
+
+In HOPE-B the clearest inverse rank associations concern treated and joint bleeding. Omitting steroid recipients attenuates both. The data do not isolate a steroid effect. Only one responder lies below 5 IU/dL. In GENEr8-1 the fraction above or at 5 IU/dL changes from 24% to 52% with the assay, while the underlying ABRs are identical. These results support reporting the assay alongside every threshold probability.
+
+In SPK-9001, high estimated attainment coexists with variable annual ABR. At the scale of 5, the median has lower concurrent error than either single-family distribution in the three aligned years. No general gain in future ABR prediction is established. Threshold attainment and bleed-free probability require distinct outcome models.
+
+```{r release}
+inputs <- data.frame(path=sort(ls(log21)))
+inputs$sha256 <- vapply(inputs$path,function(k) log21[[k]],"")
+run_summary <- data.frame(item=c("Candidate bleeding rows","ABR rows","Post-infusion ABR",
+  "Post-infusion ABR with person-years","Annual mean screen","Annual aligned years",
+  "Full N aligned years","Adjacent aligned checks","HOPE responders","HOPE any bleed",
+  "HOPE treated bleed","HOPE rho all","HOPE rho treated","HOPE below 5","GEN returners",
+  "GEN CSA at least 5","GEN OSA at least 5","GEN reclassified at 5","Probability replay max error",
+  "Integration max change","Certified future ABR forecasts"),
+  value=c(nrow(b),sum(b$metric_std=="ABR"),nrow(post),sum(!is.na(post$person_years)),
+    nrow(annual),sum(spk$aligned),sum(spk$complete),sum(diff(sets$Aligned)==1),nrow(hope),
+    sum(hope$all>0),sum(hope$treated>0),assoc$rho[1],assoc$rho[2],sum(fix<5),nrow(gen),
+    with(subset(gen_cuts,cut==5),c(CSA,OSA,CSA_only+OSA_only)),max(dist$replay),max(dist$grid),0))
+tables <- list(run_summary=run_summary,inputs=inputs,ledger=ledger,flow=flow,events=events,
+  intercurrent=intercurrent,hope_pixels=pixels,hope_rows=hope,hope_association=assoc,
+  hope_sensitivity=sensitivity,hope_checks=check_read,hope_cuts=thresholds,
+  gen_rows=gen,gen_cuts=gen_cuts,gen_groups=gen_summary,gen_rank=gen_ranks,
+  gen_release_changes=changes,spk_annual=spk,spk_concentration=concentration,spk_probabilities=spk_probs,spk_features=dist,
+  spk_correlations=correlations,spk_predictions=scores,spk_performance=perf,
+  spk_contrasts=cmp,spk_sensitivity=stress)
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+dir.create(file.path(root,"R"),showWarnings=FALSE)
+helper <- file.path(root,"R",paste0("21_bleeding_",id,".R"))
+fn <- c("bind21","scan21","rank21","rho21","bands21","prior21","status21","limit21",
+        "annual21","kernel21","dist21","evaluate21","plot21")
+dump(fn,file=helper,envir=environment(),control=c("keepInteger","keepNA","showAttributes","digits17"))
+e <- new.env(parent=as.environment("package:stats"))
+sys.source(helper,envir=e)
+stopifnot(isTRUE(all.equal(e$evaluate21(spk,u,sets$All,"Prior"),r)),
+          isTRUE(all.equal(e$bands21(fix,hope$all,cuts),bands21(fix,hope$all,cuts))))
+for(k in names(tables)) write.csv(tables[[k]],file.path(out,paste0(k,".csv")),row.names=FALSE,na="")
+obj <- list(snapshot=id,stage=stage,settings=list(cuts=cuts,bootstrap=B,seed=21031L),
+            helper_sha256=sha(helper),notebook_sha256=sha(book),tables=tables)
+file <- file.path(out,"bleeding.rds")
+saveRDS(obj,file)
+stopifnot(identical(readRDS(file),obj))
+pdf(file.path(out,"bleeding.pdf"),width=10,height=4.7,useDingbats=FALSE)
+tryCatch(plot21(assoc,gen_cuts),finally=invisible(dev.off()))
+writeLines(capture.output(sessionInfo()),file.path(out,"session.txt"))
+files <- c(paste0(names(tables),".csv"),"bleeding.rds","bleeding.pdf","session.txt")
+writeLines(paste(vapply(file.path(out,files),sha,""),files,sep="  "),file.path(out,"SHA256SUMS"))
+tab(run_summary,6)
+```
+

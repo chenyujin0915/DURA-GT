@@ -1,0 +1,658 @@
+---
+title: "DURA-GT | Sensitivity analysis"
+subtitle: "Stage 22 | Temporal evidence, assay transport and trajectory identification"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  temporal: "r2"
+  history: "r3"
+---
+
+<style>
+body{max-width:1040px;margin:30px auto;padding:0 24px;color:#20384b;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#085d55;line-height:1.2}h2{border-top:1px solid #c4dcd7;padding-top:18px;margin-top:36px}
+a{color:#116453}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:16px 0 26px}
+td,th{padding:6px 11px;border-bottom:1px solid #dae6e8}th{background:#e5f3ef}img{max-width:100%}
+</style>
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+stage <- "22_sensitivity_analysis"
+book <- knitr::current_input(dir=TRUE)
+if (!length(book)) {
+  f <- file.path(c("Rmd","."),paste0(stage,".Rmd"))
+  book <- f[file.exists(f)][1]
+  params <- rmarkdown::yaml_front_matter(book)$params
+}
+root <- dirname(normalizePath(book,winslash="/"))
+while (!file.exists(file.path(root,"config","project.rds"))) {
+  if (root==dirname(root)) stop("Save this notebook inside the DURA-GT project.")
+  root <- dirname(root)
+}
+id <- params$snapshot
+base <- file.path(root,"data","interim")
+out <- file.path(base,stage,id)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+log22 <- new.env(parent=emptyenv())
+track <- function(f) {
+  if (!file.exists(f)) stop("Missing required Stage 22 input: ",f)
+  key <- substring(normalizePath(f,winslash="/"),nchar(root)+2L)
+  log22[[key]] <- sha(f)
+  log22[[key]]
+}
+folder22 <- function(code) {
+  dirs <- list.dirs(base,recursive=FALSE,full.names=FALSE)
+  s <- dirs[startsWith(dirs,paste0(code,"_"))]
+  stopifnot(length(s)==1L)
+  d <- file.path(base,s,id)
+  if(code %in% c("18","18A")) d <- file.path(d,params$temporal)
+  if(code=="20") d <- file.path(d,params$history)
+  d
+}
+locked22 <- function(code,file) {
+  d <- folder22(code)
+  f <- file.path(d,file)
+  if(!paste(track(f),file,sep="  ") %in% readLines(file.path(d,"SHA256SUMS")))
+    stop("Checksum mismatch: ",f)
+  f
+}
+get22 <- function(code,name) read.csv(locked22(code,paste0(name,".csv")),stringsAsFactors=FALSE)
+tab <- function(x,digits=3) knitr::kable(x,digits=digits,row.names=FALSE)
+bind22 <- function(x) {
+  y <- do.call(rbind,x)
+  rownames(y) <- NULL
+  y
+}
+groups22 <- function(x,keys,fun) {
+  stopifnot(nrow(x)>0,!anyNA(x[keys]))
+  bind22(lapply(split(x,do.call(interaction,c(x[keys],list(drop=TRUE)))),function(z)
+    data.frame(z[1,keys,drop=FALSE],fun(z),row.names=NULL)))
+}
+p18 <- get22("18","provenance")
+stopifnot(p18$snapshot==id,p18$readiness==params$temporal,
+          track(file.path(folder22("18A"),"SHA256SUMS"))==p18$lock)
+ready <- readRDS(locked22("18A","readiness.rds"))
+idx <- ready$tables$inputs
+check22 <- function(f) {
+  hash <- track(f)
+  j <- which(basename(idx$path)==basename(f))
+  stopifnot(length(j)==1,idx$sha256[j]==hash)
+  f
+}
+for(nm in c("09_aggregate_likelihood","10_trajectory"))
+  sys.source(check22(file.path(root,"R",paste0(nm,"_",id,".R"))),envir=environment())
+sys.source(locked22("18",paste0("18_validation_",id,"_",params$temporal,".R")),envir=environment())
+x <- readRDS(check22(locked22("11B","refined_models.rds")))$independent
+eligible <- subset(get22("18","eligibility"),eligible)
+lead <- subset(eligible,lead)
+primary <- subset(lead,tier=="Main")
+reported <- get22("18","reported_scores")
+weights <- get22("18","weights")
+w <- weights[weights$split==primary$split,]
+mods <- w$model
+stopifnot(nrow(primary)==1,!anyDuplicated(lead$record),all(eligible$last_year<eligible$horizon),
+          identical(mods,names(ready$reported_draws$design)),is.null(ready$late_scores))
+s <- primary$split
+h <- primary$horizon
+y <- primary$observed
+data0 <- ready$reported_draws$design
+parts <- setNames(lapply(mods,function(m) resolve10(x,s,m)),mods)
+stopifnot(all(vapply(parts,function(a) nrow(a$fit$draws),0)==vapply(data0,nrow,0)))
+```
+
+This post-validation analysis asks what survives changes in evidence eligibility, calibration, prior distributions and extrapolation assumptions. Stage 18 weights stay fixed. Training draws and weights were formed before late-outcome scoring. The sensitivity choices here are exploratory. Main and exploratory endpoints retain their original status. Reported means and latent population means are evaluated separately.
+
+## Risk 1 | Timing and population
+
+```{r eligibility}
+hist_time <- get22("20","chronology")
+windows <- data.frame(set=c("Plans","Distinct lead endpoints","Years 3, 5 and 7",
+    "Earlier document","Same report","Main retrospective","Calendar certified"),
+  n=c(nrow(eligible),nrow(lead),sum(lead$horizon %in% c(3,5,7)),sum(lead$earlier),
+      sum(lead$same_report),nrow(primary),sum(lead$calendar_certified)))
+tab(windows)
+tab(hist_time[c("week","public_before_window","same_population_verified","strict_match")])
+variants <- get22("18","variants")
+tab(variants[c("split","record","kind","observed","median","ae")])
+alta_window <- subset(get22("07","analysis_input"),trial=="ALTA" & assay=="CSA" & year %in% c(3,5))
+visit <- subset(reported,trial=="ALTA" & mode=="design" & strategy=="primary")
+window_check <- merge(visit[c("cohort","horizon","median","observed","n_reported")],
+  subset(alta_window,window=="annual",c(cohort,year,n,mean)),
+  by.x=c("cohort","horizon"),by.y=c("cohort","year"))
+stopifnot(nrow(window_check)==nrow(visit),all(window_check$n==window_check$n_reported))
+window_check$visit_ae <- abs(window_check$median-window_check$observed)
+window_check$annual_distance <- abs(window_check$median-window_check$mean)
+tab(window_check)
+annual <- subset(get22("17","annual"),method=="regularized")
+tab(annual[c("year","window_rmse","point_rmse","delta_rmse","delta_rmse_se")])
+```
+
+An earlier paper alone does not establish a prospective test. Release date, population and restart handling must match. Alternate origins and imputation choices for the same endpoint do not add independent tests.
+
+For ALTA, observed denotes the fixed visit, mean denotes the annual summary, and median is the fixed-visit predictive median. Annual distance measures a change in target, not performance of a retrained model. The following simulation contrasts correct window handling with point substitution.
+
+```{r strategy}
+strategies <- c("primary","equal","stable","omit_M4")
+compare <- subset(reported,strategy %in% strategies)
+stopifnot(!anyDuplicated(compare[c("split","mode","strategy")]))
+tab(subset(compare,tier=="Main",c(mode,n,strategy,median,ae,crps,width,hit)))
+# Remove each study from the evaluation set. Retain separate units and outcomes.
+leave22 <- function(z) {
+  bind22(lapply(c("None",unique(z$trial)),function(k) {
+    a <- z[z$trial!=k,]
+    if(!nrow(a)) return(data.frame(omitted=k,n=0,better_equal=NA,better_stable=NA,better_noM4=NA))
+    data.frame(omitted=k,n=nrow(a),better_equal=sum(a$primary<a$equal),
+               better_stable=sum(a$primary<a$stable),better_noM4=sum(a$primary<a$omit_M4))
+  }))
+}
+wide22 <- function(z,metric) {
+  stopifnot(!anyDuplicated(z[c("split","strategy")]))
+  a <- z[z$strategy=="primary",c("split","trial","unit","horizon","tier")]
+  for(k in c("primary","equal","stable","omit_M4")) {
+    v <- z[z$strategy==k,]
+    a[[k]] <- v[[metric]][match(a$split,v$split)]
+  }
+  stopifnot(!anyNA(a))
+  a
+}
+reported_wide <- wide22(subset(compare,mode=="design" & lead),"crps")
+pop <- subset(get22("18","population_points"),lead & scope!="Check only" & strategy %in% strategies)
+pop_wide <- wide22(pop,"ae")
+loo <- rbind(data.frame(metric="Reported CRPS",leave22(reported_wide)),
+             data.frame(metric="Latent point AE",leave22(pop_wide)))
+checks <- get22("18","model_checks")
+review <- subset(checks,shape_review | shift_review | gap_review | center_review | tail_review)
+clean <- pop_wide[!pop_wide$split %in% review$split,]
+if(nrow(clean)<nrow(pop_wide))
+  loo <- rbind(loo,data.frame(metric="Latent AE excluding alerts",leave22(clean)[1,]))
+tab(loo)
+```
+
+Counts are strict improvements over each comparator. This is deletion of evaluation studies, with no model retraining. The latent point comparisons use observed summaries as proxies and do not assess interval calibration.
+
+## Risk 5 | Posterior perturbations
+
+The HOPE-B year-five analysis uses the locked training draws and Stage 18 scoring function. Each intervention changes one assumption. Location shifts are in standardized prior units. Faster decline shifts the spline slope in the negative direction. Width changes apply to trajectory coordinates other than the initial level. Distribution-family odds are doubled one family at a time.
+
+```{r reweight}
+unit22 <- function(lw) {
+  p <- exp(lw-max(lw))
+  p/sum(p)
+}
+# Recompute the joint likelihood ratio at each sampled shape and trajectory.
+# Conditional future observations also use the new time correlation.
+cor22 <- function(x,s,parts,h,n,rt) {
+  b <- parts[[1]]$bank
+  z <- parts[[1]]$set$z
+  key <- unique(x$links$key[x$links$split==s])
+  stopifnot(length(key)==1,length(unique(z$method))==1)
+  used <- unique(unlist(lapply(parts,function(a) a$fit$draws$shape)))
+  alt <- b
+  alt$rt <- rt
+  memo <- new.env(parent=emptyenv())
+  original <- ag_prepare
+  ag_prepare <- function(...) {
+    k <- digest::digest(list(...),algo="xxhash64")
+    if(is.null(memo[[k]])) memo[[k]] <- original(...)
+    memo[[k]]
+  }
+  for(j in used) {
+    laws <- setNames(rep(list(law10(b$grid[j,])),nrow(z)),z$record)
+    alt$kernels[[j]] <- ag_prepare(z,laws,b$simulations,b$seed,rt,b$ra)
+  }
+  x$banks[[key]] <- alt
+  obs <- observed10
+  environment(obs) <- environment()
+  lapply(seq_along(parts),function(i) {
+    d <- parts[[i]]$fit$draws
+    eta <- as.matrix(d[paste0("eta.",seq_len(nrow(z)))])
+    lw <- numeric(nrow(d))
+    for(j in unique(d$shape)) {
+      ii <- which(d$shape==j)
+      loglik <- function(f) ag_logpdf(-eta[ii,f$map$index,drop=FALSE],f$center-f$y,f$cov)
+      lw[ii] <- loglik(alt$kernels[[j]])-loglik(b$kernels[[j]])
+    }
+    list(lw=lw,data=obs(x,s,names(parts)[i],h,n,seed=18000L+i))
+  })
+}
+tilts22 <- function(a,m) {
+  d <- a$fit$draws
+  zero <- numeric(nrow(d))
+  slope <- if(m=="M0") zero else if(m=="M4") -d$z.2 else d$z.2
+  third <- if(m %in% c("M2","M3","M4")) d$z.3 else zero
+  law <- a$bank$grid$law[d$shape]
+  scale <- function(sd) {
+    z <- as.matrix(d[grep("^z[.][234]$",names(d))])
+    rowSums(dnorm(z,sd=sd,log=TRUE)-dnorm(z,log=TRUE))
+  }
+  L <- list(Original=zero,Slower=-.5*slope,Faster=.5*slope,
+            Third_lower=-.5*third,Third_higher=.5*third,Narrow=scale(.8),Wide=scale(1.2))
+  for(k in unique(a$bank$grid$law)) L[[paste0("Double_",k)]] <- log(2)*(law==k)
+  L
+}
+tilts <- Map(tilts22,parts,mods)
+base_draws <- bind22(data0)
+evaluate22 <- function(nm,d,lw,mass=w$primary) {
+  u <- lapply(lw,unit22)
+  ok <- mass>0
+  ess <- vapply(u,function(p) 1/sum(p^2),0)
+  peak <- vapply(u,max,0)
+  p <- unlist(Map(function(p,m) p*m,u,mass),use.names=FALSE)
+  sc <- score18(d,p,y)
+  # Apply each perturbation to the comparators, holding each weighting policy fixed.
+  benchmark <- function(mass) {
+    v <- unlist(Map(function(p,m) p*m,u,mass),use.names=FALSE)
+    score18(d,v,y)$crps
+  }
+  chain <- unlist(lapply(parts,function(a) a$fit$draws$chain),use.names=FALSE)
+  # Chain scores normalize within each model to keep stacking weights fixed.
+  by_chain <- vapply(unique(chain),function(k) {
+    use <- chain==k
+    pk <- unlist(Map(function(v,a,m) unit22(v[a$fit$draws$chain==k])*m,lw,parts,mass),
+                 use.names=FALSE)
+    score18(d[use,],pk,y)$crps
+  },0)
+  data.frame(setting=nm,sc,min_kish=min(ess[ok]),peak=max(peak[ok]),
+    equal_crps=benchmark(w$equal),stable_crps=benchmark(w$stable),
+    chain_min=min(by_chain),chain_max=max(by_chain),
+    supported=min(ess[ok])>=400 & max(peak[ok])<=.02)
+}
+post <- bind22(lapply(names(tilts[[1]]),function(k)
+  evaluate22(k,base_draws,lapply(tilts,"[[",k))))
+ref <- subset(reported,split==s & mode=="design" & strategy=="primary")
+stopifnot(nrow(ref)==1,abs(post$crps[1]-ref$crps)<1e-7,abs(post$median[1]-ref$median)<1e-7)
+drop_model <- bind22(lapply(mods,function(m) {
+  mass <- w$primary*(mods!=m)
+  evaluate22(paste0("Omit_",m),base_draws,lapply(tilts,"[[","Original"),mass/sum(mass))
+}))
+correlation <- bind22(lapply(c(.25,.75),function(rt) {
+  a <- cor22(x,s,parts,h,primary$n_design,rt)
+  evaluate22(paste0("Time_",rt),bind22(lapply(a,"[[","data")),lapply(a,"[[","lw"))
+}))
+perturb <- rbind(post,correlation,drop_model)
+perturb$delta_crps <- perturb$crps-ref$crps
+perturb$delta_median <- perturb$median-ref$median
+local_pairs <- subset(perturb,supported & !startsWith(setting,"Omit_"),
+                      c(setting,crps,equal_crps,stable_crps))
+local_pairs$vs_equal <- local_pairs$crps-local_pairs$equal_crps
+local_pairs$vs_stable <- local_pairs$crps-local_pairs$stable_crps
+tab(perturb[c("setting","median","lower","upper","crps","min_kish","peak","supported")])
+tab(local_pairs)
+```
+
+Kish size measures weight concentration before autocorrelation adjustment. The exploratory overlap screen requires at least 400 effective weights and a largest normalized weight of at most 2% per contributing model. Unsupported rows are diagnostic only. Scores use common random numbers. These are posterior reweightings with fixed stacking weights, not new Stan fits.
+
+The second table applies the same perturbation to all three strategies. Negative differences favor the primary forecast. Third shifts the plateau or slow-component fraction in M2 and M3 and the change in slope in M4. The original time correlation is 0.5. Only the time sensitivity changes the joint observation model.
+
+### Longer horizons and borrowing
+
+```{r exposure}
+# Reweight the latent mean beyond the observed validation horizon.
+wq22 <- function(a,p) {
+  j <- order(a)
+  q <- c(.025,.5,.975)
+  a[j][vapply(q,function(k) which(cumsum(p[j])>=k)[1],1L)]
+}
+long <- bind22(lapply(c(h,7,10),function(t) {
+  mu <- unlist(Map(function(a,m) exp(curve10(a$fit$draws,m,t-a$set$anchor,a$prior)),
+                   parts,mods),use.names=FALSE)
+  settings <- c(names(tilts[[1]]),"Omit_M4")
+  bind22(lapply(settings,function(k) {
+    weight <- if(k=="Omit_M4") w$omit_M4 else w$primary
+    key <- if(k=="Omit_M4") "Original" else k
+    p <- unlist(Map(function(z,v) v*unit22(z[[key]]),tilts,weight),use.names=FALSE)
+    q <- wq22(mu,p)
+    data.frame(year=t,setting=k,lo=q[1],mid=q[2],hi=q[3],width=q[3]-q[1],
+      supported=perturb$supported[match(k,perturb$setting)])
+  }))
+}))
+tab(subset(long,setting %in% c("Original","Faster","Slower","Omit_M4")))
+pool <- get22("11B","scenario_comparisons")
+borrow <- groups22(subset(pool,pass & model!="M0"),"scenario",function(z)
+  data.frame(n=nrow(z),narrower=sum(z$width_ratio<1),width_ratio=median(z$width_ratio),
+             max_abs_shift=max(abs(z$shift_sd))))
+tab(borrow)
+flags <- get22("11B","flag_summary")
+precision <- get22("11B","forecast")
+alerts <- groups22(precision,"model",function(z) data.frame(rows=nrow(z),
+  center=sum(z$center_review),endpoint=sum(z$tail_review),upper=sum(z$shape_review),
+  shift=sum(z$shift_review),linked_upper=sum(z$shape_review & z$linked_target)))
+tab(alerts)
+tab(flags)
+```
+
+The longer horizons concern the HOPE-B latent mean on the reference assay. Years 7 and 10 are extrapolations here. Borrowing comparisons summarize Stage 11B fits, with stable controls excluded. Precision screens address Monte Carlo error. A broad upper tail or prior-sensitive direction raises a separate model question.
+
+## Risk 3 | Assay transport
+
+```{r transport}
+core <- get22("19","core_predictions")
+source6 <- get22("06","source_sensitivity")
+delete6 <- get22("06","leave_family_out")
+tab(delete6[c("screen","contrast","groups","median","family_balanced")])
+transfer <- get22("19","transfer")
+
+# Rebuild the donor estimate after deleting a study on both sides of transfer.
+rebuild22 <- function(z,omit="None",rule="balanced",benchmark=1.6) {
+  a <- z[z$trial_name!=omit,]
+  if(length(unique(a$product_id))<2) return(NULL)
+  bind22(lapply(split(a,a$product_id),function(test) {
+    tr <- a[a$product_id!=test$product_id[1],]
+    stopifnot(!any(tr$family_id %in% test$family_id))
+    tr$lr <- log(tr$num/tr$ref)
+    f <- aggregate(lr~family_id+cohort_id,tr,median)
+    pred <- switch(rule,balanced=mean(aggregate(lr~family_id,f,mean)$lr),
+      pooled=mean(tr$lr),median=median(tr$lr),weighted=weighted.mean(tr$lr,tr$n_ref))
+    obs <- log(test$num/test$ref)
+    data.frame(omit,rule,product=test$product_id,study=test$trial_name,pair=test$pair_id,
+      donors=paste(sort(unique(tr$trial_name)),collapse=" + "),ratio=exp(pred),
+      raw=abs(obs),cal=abs(obs-pred),constant=abs(obs-log(benchmark)),
+      replay=abs(pred-log(test$predicted_ratio)))
+  }))
+}
+omissions <- c("None",unique(core$trial_name))
+resample <- bind22(lapply(omissions,function(k) bind22(lapply(
+  c("balanced","pooled","median","weighted"),function(rule) rebuild22(core,k,rule)))))
+stopifnot(max(subset(resample,omit=="None" & rule=="balanced")$replay)<1e-8)
+transport <- groups22(resample,c("omit","rule"),function(z) {
+  p <- aggregate(cbind(raw,cal,constant)~product,z,mean)
+  data.frame(visits=nrow(z),gains=sum(z$cal<z$raw),losses_fixed=sum(z$cal>z$constant),
+    mae_raw=mean(z$raw),mae_cal=mean(z$cal),mae_fixed=mean(z$constant),
+    gain_pct=100*(1-mean(z$cal)/mean(z$raw)),
+    balanced_pct=100*(1-mean(p$cal)/mean(p$raw)))
+})
+unavailable <- setdiff(omissions,transport$omit)
+blocked <- data.frame(omitted=unavailable,reason=rep("One product left",length(unavailable)))
+tab(transport)
+tab(blocked)
+expanded <- groups22(transfer,"design",function(z) data.frame(n=nrow(z),
+  gains=sum(z$better),losses=sum(z$worse),mae_before=mean(z$raw_abs_log),mae_after=mean(z$abs_log)))
+tab(expanded)
+rolling <- get22("19","rolling_summary")
+tab(subset(rolling,design=="FIX"))
+later <- get22("19","reference_only")
+later_summary <- groups22(later,"uncertain_n",function(z) data.frame(n=nrow(z),
+  gains=sum(z$transfer_ae<z$raw_ae),losses=sum(z$transfer_ae>z$raw_ae),
+  better_fixed=sum(z$transfer_ae<z$fixed_ae)))
+tab(later_summary)
+assay_sim <- get22("15","transfer_summary")
+tab(assay_sim[c("assay","settings","raw_rmse","ratio_rmse","ref_raw","ref_rmse")])
+```
+
+Error is absolute log error for the OSA to CSA ratio. Each product is evaluated using donors from the other product. The core analysis balances donor families and cohorts. Alternative centers use pooled log ratios, a median, or reference sample-size weights. The fixed 1.6 comparator is a benchmark, not a conversion recommendation. Expanded screens overlap. FIX contrasts come from the same product.
+
+```{r historical}
+history <- get22("20","assay_stress")
+hist_sens <- bind22(lapply(c("Primary","All",paste0("Drop_",unique(history$week))),function(k) {
+  u <- if(k=="Primary") subset(history,group=="Stage 19") else
+    history[paste0("Drop_",history$week)!=k,]
+  data.frame(screen=k,groups22(u,"metric",function(z) data.frame(n=nrow(z),
+    matched=mean(z$ae_csa),mismatched=mean(z$ae_wrong),
+    ratio=mean(z$ae_wrong)/mean(z$ae_csa),worse=sum(z$ae_wrong>z$ae_csa))))
+}))
+tab(hist_sens)
+alta <- subset(get22("18","exploratory_ALTA"),trajectory=="Average")
+tab(alta[c("year","calibration","family","crps","delta_crps","mcse")])
+hope_law <- get22("18","exploratory_HOPE")
+tab(subset(hope_law,strategy=="primary",c(family,median,crps,width,min_kish)))
+```
+
+The historical check changes the comparison assay while holding forecasts fixed. ALTA instead changes how calibration and distribution shape enter the forecast. These are different questions. ALTA uses normal-percent units. No participant-level conversion is inferred from mean ratios.
+
+## Distribution assumptions and partial identification
+
+```{r distribution}
+cut_scores <- subset(get22("07","threshold_scores"),preferred & use=="main" & op=="ge")
+# Compare only matched records with all three preferred estimates.
+cut_scores$key <- paste(cut_scores$record,cut_scores$cut)
+matched <- subset(cut_scores,key %in% names(which(table(cut_scores$key)==3)))
+stopifnot(!anyDuplicated(matched[c("key","model")]))
+accuracy <- groups22(matched,c("unit","cut","model"),function(z)
+  data.frame(sets=nrow(z),studies=length(unique(z$trial)),mae=mean(z$absolute_pp),
+             worst=max(z$absolute_pp)))
+tab(accuracy)
+bounds <- get22("08","widths")
+tab(subset(bounds,unit=="IU_dL" & stage=="range",c(cut,records,median_width,point_identified)))
+rounding <- get22("08","sensitivity")
+grid <- get22("08","grid_stability")
+numerics <- data.frame(rows=nrow(rounding),changed=sum(rounding$centers_changed,na.rm=TRUE),
+  grid_rows=nrow(grid),max_grid_shift=max(grid$shift_pp,na.rm=TRUE))
+tab(numerics)
+tab(subset(bounds,unit=="IU_dL" & cut==5,c(stage,records,median_width,point_identified)))
+bound_checks <- get22("08","held_out_checks")
+held <- groups22(bound_checks,c("pool","kind"),function(z)
+  data.frame(rows=nrow(z),assessable=sum(!is.na(z$agrees)),agree=sum(z$agrees,na.rm=TRUE)))
+tab(held)
+denom <- get22("08","hope_full_cohort")
+tab(denom[c("cut","n","full_n","confirmed_lower","upper_unknown","upper_failure")])
+scale_check <- get22("09","scale_pilot")
+stopifnot(max(abs(with(scale_check,coverage_joint-coverage_diag-gain_coverage)))<1e-8)
+tab(scale_check[c("trial","model","coverage_joint","coverage_diag","gain_coverage","mcse_difference")])
+pair14 <- subset(get22("14","paired_summary"),grepl("Diagonal",contrast))
+tab(pair14[c("contrast","scenarios","change","coverage_gain_pp","gain_mcse","higher")])
+cal <- rbind(data.frame(series="Original",get22("14A","mixed")),
+             data.frame(series="Additional",get22("14A","additional_mixed")))
+tab(subset(cal,method %in% c("Hull_Empirical","Mix_Pooled","Mix_Max","All_Max"),
+           c(series,method,settings,coverage,minimum,under90,width,score)))
+```
+
+Stage 07 errors and Stage 08 widths are percentage points. Stage 08 constraints bound compatible empirical counts. They are distinct from repeated-sampling coverage. HOPE-B uses alternative treatment of six people outside the activity summary. The Stage 09 pilot reports fractions. Stage 14 contrasts compare joint minus diagonal covariance. A positive coverage gain need not imply a lower RMSE. Calibration rules trade width against worst-case coverage within the tested settings.
+
+## Simulation stress tests
+
+```{r simulations}
+sim <- subset(get22("16","scores"),origin==3 & year==5)
+methods22 <- c("base","no_curve","no_cal","no_shape","no_M4","ordinary","equal","regularized")
+sim <- subset(sim,method %in% methods22)
+stopifnot(!anyDuplicated(sim[c("id","target","method")]),
+          all(table(paste(sim$id,sim$target))==length(methods22)))
+# Every contrast compares the same scenario, target and horizon.
+base16 <- subset(sim,method=="regularized")
+index <- match(paste(sim$id,sim$target),paste(base16$id,base16$target))
+sim$gain <- base16$coverage[index]-sim$coverage
+sim$score_gain <- sim$crps-base16$crps[index]
+sim$cal_gain <- abs(sim$coverage-95)-abs(base16$coverage[index]-95)
+stopifnot(!anyNA(index),max(abs(sim$score_gain-sim$delta_crps))<1e-7)
+compare16 <- function(z) data.frame(settings=nrow(z),coverage=mean(z$coverage),
+  width=mean(z$width),rmse=mean(z$rmse),pooled_rmse=sqrt(mean(z$mse)),crps=mean(z$crps),
+  gain=mean(z$gain),closer=sum(z$cal_gain>1e-8),lower_crps=sum(z$score_gain>1e-8),
+  clear_crps=sum(z$score_gain>1.96*z$delta_crps_se),under90=sum(z$coverage<90))
+summary16 <- groups22(sim,c("tier","target","method"),compare16)
+tab(subset(summary16,target=="population",c(tier,method,settings,coverage,width,crps,gain,closer,lower_crps)))
+# Marginal stress screens retain dependence, factor and visit-design strata.
+strata <- bind22(lapply(c("factor_type","n","trajectory","rho","schedule"),function(v) {
+  u <- transform(sim,axis=v,level=as.character(sim[[v]]))
+  groups22(u,c("tier","target","method","axis","level"),compare16)
+}))
+pr16 <- get22("16","probability")
+tab(pr16)
+confirmation <- get22("16A","confirmation")
+tab(confirmation[c("tier","method","rmse","coverage","width","crps")])
+```
+
+Gains compare regularized averaging with each row. Closer counts settings nearer to 95% coverage. Lower CRPS counts settings with better probabilistic scores for regularized averaging. The reduction of a variance component holds the point prediction fixed. Each tier has its own scenario distribution. The confirmation sample checks the stacking comparison on separate simulated replicates.
+
+```{r robustness}
+stress17 <- get22("17","scores")
+stress5 <- subset(stress17,year==5 & target=="population" & method=="regularized")
+tab(stress5[c("stress","rmse","bias","coverage","coverage_se","width","crps")])
+drift <- get22("17","drift")
+tab(subset(drift,method=="regularized",c(year,drift_rmse,flat_rmse,delta_rmse,delta_rmse_se)))
+donor <- subset(get22("17","versus_independent"),stress=="donor_conflict" & target=="population")
+tab(subset(donor,year==5,c(method,delta_rmse,delta_rmse_se,coverage,crps)))
+ipd <- subset(get22("17","ipd"),format=="ipd" & target=="population" & year==5)
+tab(ipd[c("stress","rmse","delta_rmse","delta_rmse_se")])
+twins <- merge(get22("17","twins"),get22("17A","twins"),by="year")
+stopifnot(max(abs(twins$radius-twins$worst_error_floor))<1e-7,
+          max(abs(twins$radius-(twins$plateau-twins$delayed)/2))<1e-7)
+tab(twins[c("year","plateau","delayed","radius","plateau_coverage","delayed_coverage")])
+guards <- subset(get22("17A","relative_sets"),method=="regularized")
+tab(subset(guards,rule %in% c("model","full_rate","combined"),
+  c(year,rule,width,pair_cover,pair_se)))
+```
+
+The two generating curves have the same early history. The worst absolute error for any single point prediction is at least half their separation. The rate guard expands the interval under an explicit decline assumption. Joint coverage of the two simulated truths is a sensitivity check, not observed clinical coverage.
+
+## Bleeding application
+
+```{r bleeding}
+hope <- get22("21","hope_rows")
+geno <- get22("21","gen_rows")
+rho <- function(z) cor(z$fix,z$treated,method="spearman")
+# Separately remove each low-activity group and treatment-related marker.
+screens <- list(All=rep(TRUE,nrow(hope)),No_restart=!hope$restart,
+                No_steroid=!hope$steroid,Month60=!hope$substitution,
+                Above5=hope$fix>=5,Above10=hope$fix>=10)
+bleeding <- bind22(lapply(names(screens),function(k) {
+  z <- hope[screens[[k]],]
+  data.frame(screen=k,n=nrow(z),rho=rho(z),binary=cor(z$fix,z$treated>0,method="spearman"),
+    min_delete=min(vapply(seq_len(nrow(z)),function(i) rho(z[-i,]),0)),
+    max_delete=max(vapply(seq_len(nrow(z)),function(i) rho(z[-i,]),0)))
+}))
+tab(bleeding)
+gen_cuts <- get22("21","gen_cuts")
+reclass <- groups22(gen_cuts,"cut",function(z) {
+  changed <- z$OSA_only+z$CSA_only
+  data.frame(n=z$n,changed,percent=100*changed/z$n,
+    min_delete=100*max(0,changed-1)/(z$n-1),max_delete=100*min(z$n-1,changed)/(z$n-1))
+})
+stopifnot(sum(geno$class5=="OSA only")==reclass$changed[reclass$cut==5])
+tab(reclass)
+spk <- get22("21","spk_sensitivity")
+tab(spk)
+```
+
+HOPE-B uses late FIX plotted against overlapping treated bleeding history. Deletions show dependence on case mix. GENEr8-1 is restricted to returners. SPK-9001 deltas compare distribution minus median MAE. A single aligned next-year check cannot distinguish the two rules.
+
+## Which conclusions survive?
+
+```{r conclusions}
+robust <- subset(perturb,supported & !startsWith(setting,"Omit_"))
+comparators <- subset(compare,tier=="Main" & mode=="design")
+stopifnot(nrow(comparators)==4,all(perturb$supported[perturb$setting=="Original"]),
+  abs(drop_model$crps[drop_model$setting=="Omit_M4"]-
+      comparators$crps[comparators$strategy=="omit_M4"])<1e-6)
+regular <- subset(summary16,target=="population" & method=="regularized")
+primary_transfer <- subset(transport,omit=="None" & rule=="balanced")
+fix_bad <- subset(rolling,design=="FIX" & rule=="Mismatched")
+summary_alert <- get22("11B","run_summary")
+source_check <- get22("19","run_summary")
+prior12 <- get22("12","prior_change")
+risk <- data.frame(risk=c(1,3,5),
+  status=c("Open","Conditional","Open"),
+  evidence=c("Retrospective timing and cohort screens",
+             "FVIII group means versus uncorrected comparison",
+             "Year-five local prior and correlation checks"),
+  unresolved=c("Independent calendar-matched validation",
+    "FIX product transfer, personal classification and fixed-ratio superiority",
+    "Trajectory selection and unobserved late decline"))
+run_summary <- data.frame(item=c("Eligible plans","Distinct lead endpoints","Main retrospective tests",
+  "Certified historical forecasts","Strict historical matches","Posterior settings",
+  "Overlap screens passed","Lowest local median","Highest local median",
+  "Lowest local CRPS","Highest local CRPS","Local gains versus original equal",
+  "Local gains versus original stable","Median without M0","Core FVIII visits",
+  "Matched gains versus equal","Matched gains versus stable",
+  "Core gains versus identity","Core losses versus 1.6","Evaluable transport settings",
+  "Lowest transport improvement percent","Highest transport improvement percent",
+  "Mismatched FIX losses","Eligible FIX product holdouts","Held checks agreeing",
+  "Stage 18 model links flagged","Late decline coverage at year five"),
+  value=c(nrow(eligible),nrow(lead),nrow(primary),sum(lead$calendar_certified),
+    sum(hist_time$strict_match),nrow(perturb),sum(perturb$supported),
+    range(robust$median),range(robust$crps),
+    sum(robust$crps<comparators$crps[comparators$strategy=="equal"]),
+    sum(robust$crps<comparators$crps[comparators$strategy=="stable"]),
+    perturb$median[perturb$setting=="Omit_M0"],primary_transfer$visits,
+    sum(local_pairs$vs_equal<0),sum(local_pairs$vs_stable<0),
+    primary_transfer$gains,primary_transfer$losses_fixed,nrow(transport),range(transport$gain_pct),
+    sum(fix_bad$worse),source_check$value[source_check$item=="Eligible FIX product holdouts"],
+    sum(held$agree),nrow(review),twins$delayed_coverage[twins$year==5]))
+tab(risk)
+tab(run_summary)
+```
+
+The 12 local settings include the original fit and exclude model deletion. Comparisons against the original equal and stable strategies leave those benchmarks unchanged. Reweighting is a local check. Independence of historical validation depends on source chronology and prior access to outcomes. Changing the prior cannot create new validation cohorts.
+
+```{r figure,fig.width=10,fig.height=5.8,fig.retina=2}
+figure22 <- function(p,transport,comparators) {
+  op <- par(mfrow=c(1,2),mar=c(4.3,8,3.3,1.5),mgp=c(2.4,.7,0),las=1,bty="n",
+            col.axis="#294355",col.lab="#294355",fg="#91A3AB",tcl=-.2)
+  on.exit(par(op))
+  teal <- "#047267"
+  red <- "#B64928"
+  a <- p[p$supported,]
+  y <- rev(seq_len(nrow(a)))
+  ref <- setNames(comparators$crps,comparators$strategy)
+  plot(NA,xlim=range(c(0,a$crps,ref))*1.05,ylim=c(.5,max(y)+1.7),ylab="",
+       xlab="Year 5 CRPS (IU/dL)",yaxt="n",main="HOPE-B",cex.main=1)
+  abline(h=y,col="#E9ECEE")
+  axis(2,at=y,labels=gsub("_"," ",a$setting),tick=FALSE,cex.axis=.78)
+  abline(v=ref[c("stable","equal")],lty=2,col="#708594")
+  text(ref[c("stable","equal")],max(y)+1,c("Stable","Equal"),cex=.8,col="#344655")
+  points(a$crps,y,col=ifelse(startsWith(a$setting,"Omit"),red,teal),pch=19)
+  b <- transport[order(transport$omit,transport$rule),]
+  lab <- paste(ifelse(b$omit=="None","All",paste("No",b$omit)),b$rule)
+  y <- rev(seq_len(nrow(b)))
+  par(mar=c(4.3,9,3.3,1.5))
+  plot(NA,xlim=c(0,max(b$mae_raw)*1.03),ylim=c(.5,max(y)+1.7),yaxt="n",
+    xlab="Mean absolute log error",ylab="",main="FVIII transfer",cex.main=1)
+  axis(2,at=y,labels=lab,tick=FALSE,cex.axis=.77)
+  segments(b$mae_fixed,y,b$mae_raw,y,col="#BFCCD0")
+  points(b$mae_raw,y,pch=1,col="#536773")
+  points(b$mae_cal,y,pch=19,col=teal)
+  points(b$mae_fixed,y,pch=17,col=red)
+  legend("top",legend=c("Raw","Transfer","Fixed 1.6"),pch=c(1,19,17),
+    col=c("#536773",teal,red),bty="n",horiz=TRUE,cex=.76,text.col="#294355")
+}
+figure22(perturb,transport,comparators)
+```
+
+Left, orange markers omit one trajectory and renormalize the remaining weights. Right, study deletion removes both donor and evaluation rows before recalibration. Omitting GENEr8-1 leaves one FVIII product, so the cross-product comparison is undefined. Smaller scores favor the evaluated method in both panels.
+
+## Implications
+
+- The strongest interval gain in the year-five simulations comes from retaining uncertainty across trajectories. Single-component omissions for shape or calibration have much smaller effects in the shared-ratio design.
+- The HOPE-B result depends on the comparator. A stable trajectory has the lowest CRPS among the four original strategies in the main case. Neither the sensitivity grid nor the correlated visits supply independent replications.
+- FVIII mean conversion improves over no correction across the evaluable screens. The fixed-ratio comparator is competitive. FIX results depend on the reagent. Assay-specific threshold reporting is warranted.
+- Intervals calibrated on the studied trajectory set do not cover all delayed declines. Late follow-up or explicit structural assumptions are needed. Bleeding associations are exploratory and do not establish clinical protection.
+
+```{r export,include=FALSE}
+inputs <- data.frame(path=sort(ls(log22)))
+inputs$sha256 <- vapply(inputs$path,function(k) log22[[k]],"")
+tables <- list(run_summary=run_summary,risk_followup=risk,inputs=inputs,eligibility=windows,
+  historical_timing=hist_time,variants=variants,reported=compare,reported_wide=reported_wide,
+  local_pairs=local_pairs,alta_window=window_check,annual_sim=annual,
+  population_wide=pop_wide,leave_study=loo,posterior=perturb,long_term=long,borrowing=borrow,
+  prior12=prior12,precision=alerts,parameter_flags=flags,review_links=review,
+  source_profiles=source6,family_deletion=delete6,transfer_detail=resample,transport=transport,
+  unevaluable=blocked,expanded=expanded,rolling=rolling,later=later_summary,assay_sim=assay_sim,
+  historical=hist_sens,alta=alta,hope_law=hope_law,threshold_accuracy=accuracy,
+  bounds=bounds,bound_checks=held,rounding=numerics,denominator=denom,covariance=scale_check,
+  paired_reconstruction=pair14,calibration=cal,simulation=summary16,sim_strata=strata,
+  threshold_sim=pr16,confirmation=confirmation,stress=stress5,stress_all=stress17,
+  drift=drift,borrowing_conflict=donor,ipd=ipd,twins=twins,guards=guards,
+  bleeding=bleeding,reclassification=reclass,abr_comparison=spk)
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+helper <- file.path(root,"R",paste0("22_sensitivity_",id,".R"))
+fn <- c("bind22","groups22","wide22","leave22","unit22","cor22","tilts22",
+        "wq22","rebuild22","compare16","figure22")
+dump(fn,file=helper,envir=environment(),control=c("keepInteger","keepNA","showAttributes","digits17"))
+e <- new.env(parent=as.environment("package:stats"))
+sys.source(helper,envir=e)
+stopifnot(isTRUE(all.equal(e$rebuild22(core),rebuild22(core))))
+for(k in names(tables)) write.csv(tables[[k]],file.path(out,paste0(k,".csv")),row.names=FALSE,na="")
+result <- list(snapshot=id,params=params,tables=tables,notebook=sha(book),helper=sha(helper))
+f <- file.path(out,"sensitivity.rds")
+saveRDS(result,f)
+stopifnot(identical(readRDS(f),result))
+pdf(file.path(out,"sensitivity.pdf"),width=10,height=5.8,useDingbats=FALSE)
+tryCatch(figure22(perturb,transport,comparators),finally=invisible(dev.off()))
+writeLines(capture.output(sessionInfo()),file.path(out,"session.txt"))
+files <- c(paste0(names(tables),".csv"),"sensitivity.rds","sensitivity.pdf","session.txt")
+writeLines(paste(vapply(file.path(out,files),sha,""),files,sep="  "),file.path(out,"SHA256SUMS"))
+```

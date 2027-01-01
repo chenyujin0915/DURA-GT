@@ -1,0 +1,403 @@
+---
+title: "DURA-GT | Historical prediction audit"
+subtitle: "Stage 20 | GENEr8-1 activity, threshold prevalence and assay alignment"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  readiness: "r2"
+  revision: "r3"
+---
+
+<style>
+body{max-width:1040px;margin:30px auto;padding:0 24px;color:#20384b;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#085d55;line-height:1.2}h2{border-top:1px solid #c4dcd7;padding-top:18px;margin-top:36px}
+a{color:#116453}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:16px 0 26px}
+td,th{padding:6px 11px;border-bottom:1px solid #dae6e8}th{background:#e5f3ef}img{max-width:100%}
+</style>
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+stage <- "20_historical_prediction_audit"
+book <- knitr::current_input(dir=TRUE)
+if (!length(book)) {
+  f <- file.path(c("Rmd","."),paste0(stage,".Rmd"))
+  book <- f[file.exists(f)][1]
+  params <- rmarkdown::yaml_front_matter(book)$params
+}
+root <- dirname(normalizePath(book,winslash="/"))
+while (!file.exists(file.path(root,"config","project.rds"))) {
+  if (root==dirname(root)) stop("Save this notebook inside the DURA-GT project.")
+  root <- dirname(root)
+}
+id <- params$snapshot
+rev18 <- params$readiness
+base <- file.path(root,"data","interim")
+out <- file.path(base,stage,id,params$revision)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+log20 <- new.env(parent=emptyenv())
+track <- function(f) {
+  if (!file.exists(f)) stop("Missing required Stage 20 input: ",f)
+  key <- substring(normalizePath(f,winslash="/"),nchar(root)+2L)
+  log20[[key]] <- sha(f)
+  log20[[key]]
+}
+read20 <- function(s,file,revision=NULL) {
+  d <- file.path(base,s,id)
+  if (length(revision)) d <- file.path(d,revision)
+  f <- file.path(d,file)
+  stopifnot(paste(track(f),file,sep="  ") %in% readLines(file.path(d,"SHA256SUMS")))
+  if (endsWith(f,".rds")) readRDS(f) else read.csv(f,stringsAsFactors=FALSE)
+}
+r19 <- function(f) read20("19_cross_assay_product_validation",f)
+s18 <- "18_temporal_validation"
+s18a <- "18A_temporal_validation_readiness"
+d18a <- file.path(base,s18a,id,rev18)
+provenance <- read20(s18,"provenance.csv",rev18)
+stopifnot(nrow(provenance)==1L,provenance$snapshot==id,provenance$readiness==rev18)
+dates <- read20(s18,"dates.csv",rev18)
+
+# The Stage 18 release records the exact Stage 18A checksum manifest.
+lock <- file.path(d18a,"SHA256SUMS")
+has_index <- file.exists(file.path(d18a,"inputs.csv"))
+has_archive <- file.exists(file.path(d18a,"readiness.rds"))
+if (file.exists(lock) && track(lock)!=provenance$lock)
+  stop("The Stage 18A manifest does not match Stage 18. Restore the matching release.")
+if (file.exists(lock) && has_index) {
+  index_source <- "Stage 18A inputs.csv"
+  idx <- read20(s18a,"inputs.csv",rev18)
+} else if (file.exists(lock) && has_archive) {
+  index_source <- "Stage 18A readiness.rds"
+  archive <- read20(s18a,"readiness.rds",rev18)
+  stopifnot(archive$snapshot==id,archive$revision==rev18)
+  idx <- archive$tables$inputs
+} else {
+  # Use the audited snapshot hashes only when the Stage 18A index is unavailable.
+  index_source <- "Stage 11A verified Stage 01 inventory"
+  inv <- read20("11A_computational_reproducibility_audit","integrity.csv")
+  inv <- inv[inv$stage %in% c("01","1") & startsWith(inv$file,"files/"),]
+  stopifnot(nrow(inv)>0,all(inv$pass),all(inv$expected==inv$actual))
+  cfg <- readRDS(file.path(root,"config","project.rds"))
+  idx <- data.frame(path=file.path(cfg$frozen,id,inv$file),sha256=inv$expected)
+}
+stopifnot(all(c("path","sha256") %in% names(idx)),nrow(idx)>0)
+message("Verified source index: ",index_source)
+raw20 <- function(name) {
+  k <- which(basename(idx$path)==name)
+  stopifnot(length(k)==1L)
+  f <- file.path(root,idx$path[k])
+  stopifnot(track(f)==idx$sha256[k])
+  f
+}
+pdfs <- vapply(c("F37","F02","F04","F01"),function(s) raw20(paste0(s,".pdf")),"")
+reg <- jsonlite::fromJSON(raw20("F43.json"))$protocolSection
+stopifnot(reg$identificationModule$nctId=="NCT03370913",
+          reg$statusModule$startDateStruct$type=="ACTUAL")
+h <- read20("04_quality_audit","audited.rds")$historical
+a <- read20("05A_source_adjudication","activity.csv")
+w <- read20("06A_validation_cohort_review","gen_windows.csv")
+bands <- read20("06A_validation_cohort_review","gen_final_bands.csv")
+leads <- read20("18_temporal_validation","lead_forecasts.csv",rev18)
+v <- r19("visit_contrasts.csv")
+transfer <- r19("reference_only.csv")
+fixed <- unique(r19("fixed.csv")$predicted_ratio)
+stopifnot(length(fixed)==1L,all(h$hold),length(unique(h$cohort_id))==1L)
+tab <- function(z) knitr::kable(z,digits=3,row.names=FALSE)
+bind20 <- function(z) {
+  d <- do.call(rbind,unname(z))
+  rownames(d) <- NULL
+  d
+}
+```
+
+```{r extraction,include=FALSE}
+# Document-specific transcriptions. Week 104 is a reference, never a test.
+# F37, EMA/685615/2022, pp. 99-100, Table 20.15.
+model <- data.frame(trial="GENEr8-1",cohort=unique(h$cohort_id),assay="CSA",
+  unit="IU_dL",treated=134L,fit_n=120L,records=926L,zero_added=11L,
+  prediction_n=131L,fit_start=76L,fit_end=104L,limit=3,cut=5,
+  data_cut=as.Date("2021-11-15"),public=as.Date(dates$first_public[dates$source=="F37"]))
+ema <- data.frame(week=c(104,156,208,260),mean=c(22.3,16.9,13.6,11.8),
+  sd=c(29.7,25,22.4,21),median=c(11.1,8.9,7.2,5.7),
+  below=c(30L,40L,54L,63L),printed=c(22.9,30.5,41.2,48.1))
+stopifnot(model$fit_n+model$zero_added==model$prediction_n,
+          unique(h$n_cohort)==model$treated,all(h$trial_name==model$trial),
+          all(round(100*ema$below/model$prediction_n,1)==ema$printed))
+f <- subset(ema,week>model$fit_end)
+# F02, page 6, Figure 2A. Use a single final release at every horizon.
+final <- data.frame(week=c(156,208,260),mean=c(18.4,15.9,13.7),
+                    median=c(8.3,6.5,6.2),n=132L)
+stopifnot(identical(f$week,final$week))
+w <- w[match(f$week,w$week),]
+stopifnot(all(w$n==final$n),all(w$mean==final$mean),all(w$median==final$median))
+# Check original links separately. A later release need not match the earlier N.
+link <- a[match(h$observed_id,a$activity_id),]
+k <- match(h$target_time,f$week)
+lookup <- function(d,m) ifelse(m=="mean",d$mean,d$median)
+stopifnot(!anyNA(k),all(h$target_unit=="week"),all(h$target_metric %in% c("mean","median")),
+  !anyDuplicated(h[c("target_time","target_metric")]),all(h$assay==model$assay),
+  all(h$estimate_unit_std==model$unit),all(h$point_estimate==lookup(f[k,],h$target_metric)),
+  all(link$nominal_week==h$target_time),all(link$cohort_id==model$cohort),
+  all(link$assay_std==model$assay),all(link$unit_std==model$unit))
+original <- data.frame(id=h$prediction_id,week=h$target_time,metric=h$target_metric,
+  prediction=h$point_estimate,record=link$activity_id,release=link$source_id,
+  original_n=link$n_analyzed,original_value=ifelse(h$target_metric=="mean",link$mean_std,link$median_std),
+  final_n=final$n[k],final_value=lookup(final[k,],h$target_metric))
+original$original_ae <- abs(original$prediction-original$original_value)
+original$final_ae <- abs(original$prediction-original$final_value)
+# F02 Figure 2B uses a strict <5 boundary. Invert the printed rounding
+# only if each band has a unique feasible integer and the full set sums to N.
+recover20 <- function(pct,n,precision) {
+  counts <- 0:n
+  ok <- counts[abs(counts*100/n-pct)<=0.5*10^(-precision)+1e-10]
+  if (length(ok)!=1L) stop("Ambiguous published percentage")
+  ok
+}
+b <- subset(bands,week %in% f$week & source_id=="F02" & cohort_id==model$cohort)
+stopifnot(all(b$assay_std==model$assay),all(b$unit_std==model$unit),all(b$is_band),
+          all(b$n_total==final$n[match(b$week,final$week)]),!any(b$blocked))
+b$count_inferred <- mapply(recover20,b$percent_raw,b$n_total,b$rounding_precision)
+low <- vapply(f$week,function(t) {
+  d <- b[b$week==t,]
+  d <- d[order(d$lower_std),]
+  stopifnot(nrow(d)==4L,sum(d$count_inferred)==unique(d$n_total),
+    identical(d$category_label_std,c("<3",">=3 <5",">=5 <40",">=40")),
+    all(!d$upper_closed[1:3]),all(d$lower_closed[2:4]),d$upper_std[2]==model$cut)
+  sum(d$count_inferred[d$upper_std<=model$cut])
+},0)
+# The final article also reports 39 and 16 participants in the two lowest bands.
+stopifnot(low[f$week==260]==39+16)
+threshold <- data.frame(week=f$week,predicted_n=model$prediction_n,observed_n=final$n,
+  predicted_low=f$below,observed_low=low,forecast_pct=100*f$below/model$prediction_n,
+  observed_pct=100*low/final$n)
+threshold$gap_pp <- threshold$forecast_pct-threshold$observed_pct
+```
+
+```{r chronology,include=FALSE}
+start <- as.Date(reg$statusModule$startDateStruct$date)
+# Start is a conservative lower bound on infusion. Day 1 is infusion day.
+timing <- data.frame(week=f$week,window_from=w$start_day,window_to=w$end_day,
+  past_fit=(w$start_day-1)>7*model$fit_end,earliest=start+w$start_day-1)
+timing$days_after_cut <- as.integer(timing$earliest-model$data_cut)
+timing$days_after_public <- as.integer(timing$earliest-model$public)
+timing$public_before_window <- timing$days_after_public>0
+timing$same_population_verified <- rep(FALSE,nrow(timing))
+timing$strict_match <- timing$public_before_window & timing$same_population_verified & model$prediction_n==final$n
+timing$qualification_subset <- timing$week==156
+stopifnot(all(timing$past_fit),model$data_cut<model$public,
+          model$public<as.Date(dates$first_public[dates$source=="F02"]))
+# Bounds on the difference in low-activity proportions in common participants.
+# Both analysis sets belong to the same 134 treated participants.
+bounds20 <- function(total,np,no,kp,ko) {
+  m <- seq.int(max(1,np+no-total),min(np,no))
+  lo <- 100*(pmax(0,kp-(np-m))-pmin(m,ko))/m
+  hi <- 100*(pmin(m,kp)-pmax(0,ko-(no-m)))/m
+  data.frame(common_n=m,lower_pp=lo,upper_pp=hi)
+}
+overlap <- bind20(lapply(seq_len(nrow(f)),function(i)
+  data.frame(week=f$week[i],bounds20(model$treated,model$prediction_n,final$n[i],f$below[i],low[i]))))
+threshold$lower_pp <- as.numeric(tapply(overlap$lower_pp,factor(overlap$week,levels=f$week),min))
+threshold$upper_pp <- as.numeric(tapply(overlap$upper_pp,factor(overlap$week,levels=f$week),max))
+points <- bind20(lapply(c("mean","median"),function(m)
+  data.frame(week=f$week,metric=m,predicted=f[[m]],observed=final[[m]])))
+points$error <- points$predicted-points$observed
+points$ae <- abs(points$error)
+scores <- bind20(lapply(split(points,points$metric),function(d)
+  data.frame(metric=unique(d$metric),visits=nrow(d),bias=mean(d$error),mae=mean(d$ae),
+             rmse=sqrt(mean(d$error^2)))))
+stopifnot(!anyDuplicated(points[c("week","metric")]),sum(scores$visits)==nrow(points))
+```
+
+```{r assay,include=FALSE}
+# Compare methods within release. The earlier year 4 pair is a separate sensitivity.
+q <- subset(a,cohort_id==model$cohort & nominal_week %in% f$week &
+  pair_id!="" & source_id %in% c("F04","F01","F02") & !blocked)
+cs <- subset(q,assay_std=="CSA")
+cs <- cs[order(cs$nominal_week),]
+os <- subset(q,assay_std=="OSA")
+stopifnot(!anyDuplicated(cs$pair_id),!anyDuplicated(os$pair_id),setequal(cs$pair_id,os$pair_id))
+os <- os[match(cs$pair_id,os$pair_id),]
+stopifnot(all(cs$source_id==os$source_id),all(cs$n_analyzed==os$n_analyzed),
+          all(cs$nominal_week==os$nominal_week),all(cs$unit_std==model$unit),
+          all(os$unit_std==cs$unit_std),all(cs$within_person==os$within_person),
+          all(cs$analysis_population==os$analysis_population),all(cs$analysis_population=="mITT"))
+main <- cs$pair_id %in% v$pair_id
+stopifnot(all(cs$n_analyzed[main]==final$n[match(cs$nominal_week[main],final$week)]),
+          all(cs$mean_std[main]==final$mean[match(cs$nominal_week[main],final$week)]),
+          all(os$mean_std[main]==v$num[match(cs$pair_id[main],v$pair_id)]))
+stress <- bind20(lapply(c("mean","median"),function(m) {
+  col <- paste0(m,"_std")
+  y <- f[[m]][match(cs$nominal_week,f$week)]
+  data.frame(week=cs$nominal_week,source=cs$source_id,metric=m,n=cs$n_analyzed,
+    group=ifelse(main,"Stage 19","Alternate"),csa_id=cs$activity_id,osa_id=os$activity_id,
+    forecast=y,csa=cs[[col]],osa=os[[col]],ae_csa=abs(y-cs[[col]]),ae_wrong=abs(y-os[[col]]))
+}))
+stress$extra <- stress$ae_wrong-stress$ae_csa
+paired <- subset(stress,group=="Stage 19" & metric=="mean")
+penalty <- mean(paired$ae_wrong)/mean(paired$ae_csa)
+# Apply pre-existing Stage 19 mean ratios to the historical mean, never a median.
+donor <- subset(transfer,trial==model$trial & recipient!=donor)
+stopifnot(nrow(donor)==1L,donor$donor_last<=donor$last_year,
+          donor$last_year*52<=model$fit_end,donor$ratio>0)
+transport <- subset(stress,metric=="mean",select=c(week,group,n,forecast,osa))
+transport$offset <- donor$ratio
+transport$translated <- transport$forecast*transport$offset
+transport$identity_ae <- abs(transport$forecast-transport$osa)
+transport$translated_ae <- abs(transport$translated-transport$osa)
+transport$fixed_ae <- abs(transport$forecast*fixed-transport$osa)
+d <- subset(leads,trial==model$trial & cohort==model$cohort & lead)
+u <- match(d$horizon,f$week/52)
+stopifnot(nrow(d)>0,!anyNA(u),all(d$observed==final$mean[u]),
+          all(d$unit==model$unit),all(startsWith(d$method,"CSA/")))
+context <- data.frame(split=d$split,tier=d$tier,week=f$week[u],observed=d$observed,
+   historical=f$mean[u],stage18=d$median,historical_ae=abs(f$mean[u]-d$observed),stage18_ae=d$ae)
+```
+
+## What the historical model predicted
+
+The GENEr8-1 model projected lower mean FVIII activity at all three visits. At year 5, the median was within **`r round(tail(points$ae,1),2)` IU/dL** of the later report, while the projected proportion below 5 IU/dL exceeded the reported proportion by **`r round(tail(threshold$gap_pp,1),2)` percentage points**. The two summaries describe different parts of the distribution.
+
+This audit uses one historical model, one product and one cohort. All contrasts are descriptive. No result enters the training data or changes earlier scoring decisions.
+
+```{r figure,fig.width=11,fig.height=4.15,dpi=145}
+plot20 <- function(points,threshold) {
+  old <- par(mfrow=c(1,3),mar=c(4,4.2,2.6,.8),oma=c(1.3,0,0,0),las=1,mgp=c(2.6,.7,0))
+  on.exit(par(old))
+  panel <- function(week,p,o,title,unit) {
+    at <- week/52
+    plot(at,o,type="n",ylim=c(0,max(p,o)*1.15),xaxt="n",main=title,
+         xlab="Year",ylab=unit,bty="l",col.main="#183A50")
+    abline(h=axTicks(2),col="#E3EBED")
+    axis(1,at)
+    lines(at,p,type="b",pch=17,lty=2,col="#B34822",lwd=2)
+    lines(at,o,type="b",pch=1,col="#007267",lwd=2,cex=1.2)
+  }
+  for (m in unique(points$metric)) {
+    x <- subset(points,metric==m)
+    panel(x$week,x$predicted,x$observed,paste("CSA",m),"IU/dL")
+  }
+  panel(threshold$week,threshold$forecast_pct,threshold$observed_pct,"CSA below 5 IU/dL","Percent")
+  mtext("Dashed triangles = EMA projection (131)      Open circles = final mITT report (132)",
+        outer=TRUE,side=1,line=.1,cex=.85)
+}
+plot20(points,threshold)
+```
+
+### Source and population
+
+The [EMA report](https://www.ema.europa.eu/en/documents/assessment-report/roctavian-epar-public-assessment-report_en.pdf) records the prediction before the [two-year journal report](https://doi.org/10.1056/NEJMoa2211075). Table 20.15 includes thresholds alongside the summaries. The two documents concern the same predictions. Week 104 is a reference visit. The SD describes participant dispersion. No comparable future group prediction interval was available.
+
+```{r source-table}
+tab(ema)
+tab(model)
+```
+
+The model used log CSA values from 120 people and random intercepts and slopes. Predictions below 3 IU/dL were set to zero. Eleven excluded participants contributed zeros under the model rules. The forecast denominator was 131. The [final report](https://doi.org/10.1016/j.rpth.2026.103416), Figure 2, summarizes 132 mITT participants using four- to six-week medians and includes those restarting prophylaxis. The fitting data excluded post-restart measurements. The prediction and outcome definitions therefore differ beyond sample size.
+
+## Risk 1. Calendar order and information available
+
+```{r calendar}
+tab(timing)
+```
+
+The study started on `r as.character(start)` according to [NCT03370913](https://clinicaltrials.gov/study/NCT03370913). The earliest possible planned window begins on the study start date plus the planned start day minus one. Positive values indicate a window starting after the corresponding date. Negative values leave the ordering unresolved. The [EMA publication record](https://www.ema.europa.eu/en/medicines/human/EPAR/roctavian) dates the public report to `r as.character(model$public)`.
+
+The documented fit used weeks 76 through 104. A subset at week 156 was already used for model qualification. The year 4 window follows the two-year data cut, but publication before every year 4 measurement is unverified. The year 5 lower bound exceeds public release by `r tail(timing$days_after_public,1)` days. This is a planned-window bound, conditional on infusion after study entry. It does not date every individual measurement or every value used for imputation. The prior DURA-GT forecasts retain their Stage 18 status.
+
+## Point agreement
+
+```{r performance}
+tab(points)
+tab(scores)
+tab(original)
+```
+
+Errors subtract the reported value from the projection. Both MAE and RMSE use IU/dL. The original four links are retained, including the earlier 130-person week 208 version. All main comparisons use Figure 2A from the final report. Repeated targets from this cohort carry no independent-study interpretation.
+
+## Low activity and population overlap
+
+```{r threshold-table}
+tab(threshold)
+```
+
+Observed counts invert the four rounded Figure 2B percentages only when each count is uniquely determined and they sum to 132. Year 5 also agrees with the printed counts of 39 and 16. The strict boundary is below 5 IU/dL. The earlier year 3 article uses a different boundary in its text. No counts from that definition enter the analysis.
+
+Given 134 treated participants, the two sets share 129 to 131 people. For each possible overlap size m, a set with k low values among n contributes between max(0, k - n + m) and min(k, m) low values to the overlap. Subtract opposite endpoints, divide by m, and take extrema across feasible sizes. The resulting percentage-point bounds address membership differences alone. They do not quantify sampling error, misclassification or changes in missing-data rules. Positive bounds at year 5 show that membership alone cannot explain the difference under the shared-cohort assumption.
+
+## Risk 3. Evaluation scale and prediction scale
+
+```{r comparison}
+tab(stress)
+tab(transport)
+tab(context)
+```
+
+The first table deliberately evaluates a CSA forecast against one-stage assay (OSA) outcomes. The mean absolute error ratio across the two Stage 19 pairs was `r round(penalty,2)`. The earlier year 4 release is a separate sensitivity check. The second table instead targets OSA means. It applies the Stage 19 donor multiplier and the Stage 10 fixed benchmark without using observed OSA to fit either. This retrospective translation does not establish historical availability of donor data. Mean multipliers are never applied to medians or to patient threshold probabilities.
+
+The last table shows one shared Stage 18 endpoint. The earlier individual-level model and the DURA-GT aggregate forecast had different inputs, populations and restart policies. The comparison cannot establish model superiority. The published prediction has no matching future interval for probabilistic scoring.
+
+## Evidence ledger
+
+```{r release}
+risk <- data.frame(risk=c(1,3),status="Partial",
+  supported=c("Training window and pre-window year 5 release","Matched CSA evaluation and OSA stress tests"),
+  unresolved=c("Population, restart rules and independent validation","FIX transport and reagent-specific threshold transfer"))
+sources <- data.frame(id=c("F37","F43","F02","F04","F01"),
+  location=c("pp. 99-100, Table 20.15","Study start date","Figure 2A-B and section 3.3",
+             "Section 3.3 and Figure 2","Week 208 activity and supplementary Figure S3A"),
+  reference=c("EMA/685615/2022","NCT03370913","10.1016/j.rpth.2026.103416",
+              "10.1016/j.jtha.2024.04.001","10.1016/j.rpth.2024.102615"))
+run_summary <- data.frame(item=c("Original records verified","Additional mean or median points",
+  "Threshold projections","Distinct follow-up visits","Documented fit participants",
+  "Forecast population","Final mITT population","Windows after public release by lower bound",
+  "Strict matching calendar tests","Stage 19 mean pairs","Additional alternate pairs",
+  "Matched mean MAE","Mismatched mean MAE","Error ratio","Year 5 gap in percentage points"),
+  value=c(nrow(h),nrow(points)-nrow(h),nrow(threshold),nrow(f),model$fit_n,
+    model$prediction_n,unique(final$n),sum(timing$public_before_window),sum(timing$strict_match),
+    nrow(paired),sum(!main),mean(paired$ae_csa),mean(paired$ae_wrong),penalty,tail(threshold$gap_pp,1)))
+tab(run_summary)
+tab(risk)
+tab(sources)
+paths <- sort(ls(log20))
+inputs <- data.frame(path=paths,sha256=unname(vapply(paths,function(nm) log20[[nm]],"")))
+tables <- list(run_summary=run_summary,index_source=data.frame(source=index_source),sources=sources,inputs=inputs,model=model,ema=ema,
+  final=final,original_links=original,chronology=timing,points=points,performance=scores,
+  bands=b[c("threshold_id","week","category_label_std","n_total","percent_raw","count_inferred")],
+  threshold=threshold,overlap=overlap,assay_stress=stress,transport=transport,
+  donor=donor,stage18_context=context,risk_followup=risk)
+result <- list(tables=tables,code=sha(book),snapshot=id,revision=params$revision)
+dir.create(dirname(out),recursive=TRUE,showWarnings=FALSE)
+verify20 <- function(d) {
+  sums <- readLines(file.path(d,"SHA256SUMS"))
+  files <- substring(sums,67)
+  stopifnot(setequal(files,setdiff(list.files(d),"SHA256SUMS")),
+    all(vapply(file.path(d,files),sha,"")==substr(sums,1,64)),
+    identical(readRDS(file.path(d,"audit.rds")),result))
+}
+helper <- paste0("20_historical_",id,"_",params$revision,".R")
+if (!dir.exists(out)) {
+  tmp <- tempfile("stage20_",tmpdir=dirname(out))
+  dir.create(tmp)
+  for (nm in names(tables)) write.csv(tables[[nm]],file.path(tmp,paste0(nm,".csv")),
+      row.names=FALSE,na="",fileEncoding="UTF-8")
+  saveRDS(result,file.path(tmp,"audit.rds"),version=3)
+  capture.output(sessionInfo(),file=file.path(tmp,"session.txt"))
+  pdf(file.path(tmp,"historical.pdf"),width=11,height=4.15,useDingbats=FALSE)
+  tryCatch(plot20(points,threshold),finally=dev.off())
+  dump(c("recover20","bounds20","plot20"),file=file.path(tmp,helper),envir=environment())
+  fs <- list.files(tmp,full.names=TRUE)
+  writeLines(paste(vapply(fs,sha,""),basename(fs),sep="  "),file.path(tmp,"SHA256SUMS"))
+  verify20(tmp)
+  stopifnot(file.rename(tmp,out))
+}
+verify20(out)
+dest <- file.path(root,"R",helper)
+if (!file.exists(dest)) stopifnot(file.copy(file.path(out,helper),dest))
+stopifnot(sha(dest)==sha(file.path(out,helper)))
+if (!length(knitr::current_input())) print(run_summary,row.names=FALSE)
+```

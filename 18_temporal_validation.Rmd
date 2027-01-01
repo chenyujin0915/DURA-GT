@@ -1,0 +1,665 @@
+---
+title: "DURA-GT | Temporal validation of factor activity forecasts"
+subtitle: "Stage 18 | Retrospective tests at years 3, 5 and 7 with year 6 checks"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    toc: true
+    mathjax: null
+    self_contained: true
+params:
+  snapshot: "v1"
+  revision: "r2"
+---
+
+<style>
+body{max-width:990px;margin:38px auto;padding:0 24px;color:#1d384a;font:16px/1.55 system-ui,sans-serif}
+h1,h2,h3{color:#0d5756;line-height:1.25}h2{border-top:1px solid #c8dedd;padding-top:20px;margin-top:38px}
+a{color:#17665d}table{display:block;overflow:auto;font-size:14px;border-collapse:collapse;margin:15px 0 26px}
+td,th{padding:6px 10px;border-bottom:1px solid #dce7e9}th{background:#e5f1f0;color:#184342}
+tr:nth-child(even){background:#f6f9fb}pre{background:#f2f6f7;padding:14px;overflow:auto}img{max-width:100%}
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,message=FALSE,error=FALSE)
+stage <- "18_temporal_validation"
+book <- knitr::current_input(dir=TRUE)
+if (!length(book)) {
+  params <- list(snapshot="v1",revision="r2")
+  f <- file.path(c("Rmd","."),paste0(stage,".Rmd"))
+  book <- f[file.exists(f)][1]
+}
+id <- params$snapshot
+rev_id <- params$revision
+stopifnot(all(grepl("^[A-Za-z0-9_-]+$",c(id,rev_id))),file.exists(book))
+root <- dirname(normalizePath(book,winslash="/"))
+prior_stage <- "18A_temporal_validation_readiness"
+while (!dir.exists(file.path(root,"data","interim",prior_stage,id,rev_id))) {
+  if (root==dirname(root)) stop("Run 18A r2 locally and save this notebook in the project.")
+  root <- dirname(root)
+}
+path <- function(...) file.path(root,...)
+locked <- path("data","interim",prior_stage,id,rev_id)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+helper <- paste0("18A_readiness_",id,"_",rev_id,".R")
+sums <- readLines(file.path(locked,"SHA256SUMS"))
+stopifnot(paste(sha(path("R",helper)),helper,sep="  ") %in% sums)
+sys.source(path("R",helper),envir=environment())
+audit <- verify18A(root,id,rev_id)
+tab <- function(z) knitr::kable(z,digits=3,row.names=FALSE)
+T18 <- audit$tables
+getfile <- function(name) {
+  z <- T18$inputs$path
+  q <- z[basename(z)==name]
+  if (length(q)!=1L) stop("Missing or ambiguous locked input ",name)
+  path(q)
+}
+for (s in c("09_aggregate_likelihood","10_trajectory"))
+  sys.source(getfile(paste0(s,"_",id,".R")),envir=environment())
+x <- readRDS(getfile("refined_models.rds"))$independent
+plan <- subset(T18$eligibility,eligible)
+main <- subset(plan,tier=="Main")
+models <- x$models$model
+mc <- T18$model_checks
+stopifnot(nrow(main)==1,main$lead,main$earlier,!anyDuplicated(plan$split),
+  all(mc$pass_fit & mc$pass_link),!any(mc$tail_review|mc$center_review),
+  setequal(mc$split,plan$split),all(table(mc$split,mc$model)==1),
+  all(tapply(plan$lead,plan$record,sum)==1),all(plan$last_year<=plan$origin),
+  all(plan$origin<plan$horizon),is.null(audit$late_scores))
+for (i in seq_len(nrow(plan))) {
+  r <- plan[i,]
+  z <- x$sets[[r$split]]
+  stopifnot(z$reference==r$method,z$horizon==r$horizon,max(z$z$year)==r$last_year,
+            !r$record %in% z$z$record,all(z$z$unit==r$unit))
+}
+bind <- function(lst) {
+  d <- do.call(rbind,unname(lst))
+  rownames(d) <- NULL
+  d
+}
+out <- path("data","interim",stage,id,rev_id)
+cache <- file.path(dirname(out),"cache")
+dir.create(cache,recursive=TRUE,showWarnings=FALSE)
+lock <- sha(file.path(locked,"SHA256SUMS"))
+RNGkind("Mersenne-Twister","Inversion","Rejection")
+```
+
+
+```{r draws, include=FALSE}
+# Reuse the same augmented covariance for identical training, horizon, N and shape.
+# The original Stage 10 sampler and Stage 18A seeds remain unchanged.
+generate18 <- function(x,s,h,n,models) {
+  memo <- new.env(parent=emptyenv())
+  prepare <- ag_prepare
+  ag_prepare <- function(...) {
+    key <- digest::digest(list(...),algo="xxhash64")
+    if (is.null(memo[[key]])) memo[[key]] <- prepare(...)
+    memo[[key]]
+  }
+  sampler <- observed10
+  environment(sampler) <- environment()
+  observed10 <- sampler
+  draw <- draw18A
+  environment(draw) <- environment()
+  draw(x,s,h,n,models)
+}
+get_draws <- function(s,h,n) {
+  key <- digest::digest(list(lock,s,h,n,models,body(generate18),R.version.string,RNGkind()),
+                        algo="sha256")
+  f <- file.path(cache,paste0(key,".rds"))
+  if (!file.exists(f)) {
+    value <- generate18(x,s,h,n,models)
+    tmp <- tempfile(tmpdir=cache)
+    saveRDS(list(key=key,value=value,hash=digest::digest(value,algo="sha256")),tmp)
+    stopifnot(file.rename(tmp,f))
+  }
+  d <- readRDS(f)
+  stopifnot(identical(d$key,key),identical(d$hash,digest::digest(d$value,algo="sha256")))
+  d$value
+}
+prob <- subset(plan,scope=="Reported mean")
+forecasts <- list()
+for (i in seq_len(nrow(prob))) {
+  r <- prob[i,]
+  ns <- c(design=r$n_design,conditional=r$n_reported)
+  forecasts[[r$split]] <- if (r$split==main$split) audit$reported_draws else
+    lapply(ns,function(n) get_draws(r$split,r$horizon,n))
+}
+```
+
+
+```{r explore, include=FALSE}
+# Exploratory matched restrictions for multi-assay probability targets.
+# Hold the log assay ratio at its prior mean. For each trajectory and shape
+# draw, weight by the conditional normal density at the restriction.
+# Its prior density cancels within each model. Update training residuals too.
+restrict18 <- function(x,s,m) {
+  a <- resolve10(x,s,m)
+  g <- design10(a$set)
+  d <- a$fit$draws
+  b <- a$bank
+  stopifnot(g$J==1L)
+  nm <- paste0("eta.",seq_len(g$N))
+  base <- as.matrix(d[nm])-tcrossprod(d$delta.1,as.vector(g$H))
+  loc <- sweep(base,2,drop(g$H*g$mu_delta),"+")
+  logw <- numeric(nrow(d))
+  for (k in unique(d$shape)) {
+    ii <- which(d$shape==k)
+    Q <- matrix(b$precision_flat[k,],g$N)
+    v <- 1/(drop(crossprod(g$H,Q%*%g$H))+1/g$sd_delta^2)
+    score <- sum(g$H*b$linear_term[k,])-drop(loc[ii,,drop=FALSE]%*%Q%*%g$H)
+    logw[ii] <- dnorm(0,v*score,sqrt(v),log=TRUE)
+  }
+  d[nm] <- as.data.frame(loc)
+  d$delta.1 <- g$mu_delta
+  list(job=a$job,draws=d,logw=logw,ratio=exp(g$mu_delta))
+}
+multi <- subset(prob,methods>1 & lead)
+fixed <- list()
+for (i in seq_len(nrow(multi))) {
+  r <- multi[i,]
+  s <- r$split
+  alt <- x
+  alt$fits <- list()
+  parts <- setNames(lapply(models,function(m) restrict18(x,s,m)),models)
+  for (p in parts) alt$fits[[p$job]] <- list(draws=p$draws)
+  key <- digest::digest(list(lock,s,body(restrict18),body(generate18),R.version.string,
+                             RNGkind(),"conditional-normal"),algo="sha256")
+  f <- file.path(cache,paste0(key,".rds"))
+  if (!file.exists(f)) {
+    value <- generate18(alt,s,r$horizon,r$n_design,models)
+    tmp <- tempfile(tmpdir=cache)
+    saveRDS(list(key=key,value=value,hash=digest::digest(value,algo="sha256")),tmp)
+    stopifnot(file.rename(tmp,f))
+  }
+  d <- readRDS(f)
+  stopifnot(identical(d$key,key),identical(d$hash,digest::digest(d$value,algo="sha256")))
+  fixed[[s]] <- list(draws=d$value,logw=lapply(parts,function(u) u$logw),
+                     ratio=parts[[1]]$ratio)
+}
+```
+
+
+```{r outcomes, include=FALSE}
+# Join once after generating predictions. Stage 18A locks the full input files.
+read18 <- function(file) read.csv(getfile(paste0(file,".csv")),stringsAsFactors=FALSE)
+targets <- T18$targets
+act <- read18("activity")
+bmn <- read18("bmn_endpoints")
+ann <- read18("spk_annual")
+y5 <- read18("year5_targets")
+stopifnot(setequal(targets$record,plan$record),!anyDuplicated(targets$record),
+          !anyDuplicated(act$activity_id))
+for (i in seq_len(nrow(targets))) {
+  t <- targets[i,]
+  a <- subset(act,activity_id==t$record)
+  values <- numeric()
+  if (nrow(a)) {
+    stopifnot(!a$blocked,a$source_id==t$source,a$cohort_id==t$cohort,a$n_analyzed==t$n,
+      a$nominal_year==t$year,a$unit_std==t$unit,a$measure_type=="absolute",
+      a$mean_type=="arithmetic",paste(a$assay_std,a$reagent_std,sep="/")==t$method,
+      a$denominator_basis==t$basis,a$analysis_population==t$population)
+    values <- c(values,activity=a$mean_std)
+  }
+  for (k in c("y5","ann","bmn")) {
+    v <- get(k)
+    b <- v[v$record==t$record,]
+    if (!nrow(b)) next
+    stopifnot(nrow(b)==1,b$n==t$n,b$unit==t$unit,b$assay==sub("/.*","",t$method))
+    if (k!="y5") stopifnot(b$source==t$source,b$year==t$year,b$cohort==t$cohort)
+    if (k=="bmn") stopifnot(!b$score_density,b$score_mean || b$intermediate_check)
+    if (k=="ann") stopifnot(b$within=="geometric_mean",b$mean_type=="arithmetic")
+    values[k] <- b$mean
+  }
+  stopifnot(length(values)>0,all(is.finite(values)),all(values>0),diff(range(values))<1e-9)
+  targets$observed[i] <- unname(values[1])
+  targets$tables[i] <- paste(names(values),collapse="+")
+}
+ii <- match(plan$record,targets$record)
+stopifnot(all(plan$horizon==targets$year[ii]),all(plan$target_source==targets$source[ii]),
+          all(plan$method==targets$method[ii]),all(plan$n_reported==targets$n[ii]),
+          all(plan$unit==targets$unit[ii]),all(plan$cohort==targets$cohort[ii]))
+plan$observed <- targets$observed[ii]
+plan$flag <- vapply(plan$split,function(s) {
+  q <- subset(mc,split==s & (shape_review|gap_review|shift_review))
+  if (nrow(q)) paste(q$model,collapse="+") else "None"
+},"")
+ix <- c("split","trial","cohort","record","horizon","last_year","lag","unit","method",
+        "n_design","n_reported","lead","tier","scope","flag","observed")
+join18 <- function(d) {
+  j <- match(d$split,plan$split)
+  stopifnot(!anyNA(j))
+  cbind(plan[j,ix],d[setdiff(names(d),"split")],row.names=NULL)
+}
+pop <- join18(T18$population_forecasts[c("split","strategy","median")])
+pop$error <- pop$median-pop$observed
+pop$ae <- abs(pop$error)
+point <- subset(pop,strategy=="primary" & scope!="Reported mean")
+guards <- join18(T18$envelopes)
+guards$position <- with(guards,ifelse(observed<lower,"Below",
+                               ifelse(observed>upper,"Above","Between")))
+```
+
+
+```{r score, include=FALSE}
+# Each trajectory contributes its locked probability, regardless of draw count.
+weight18 <- function(s) {
+  w <- subset(T18$weights,split==s)
+  stopifnot(identical(w$model,models))
+  A <- cbind(as.matrix(w[c("primary","equal","stable","omit_M4")]),diag(length(models)))
+  dimnames(A) <- list(models,c("primary","equal","stable","omit_M4",models))
+  stopifnot(all(A>=0),max(abs(colSums(A)-1))<1e-10)
+  A
+}
+score18 <- function(d,w,y) {
+  ok <- w>0
+  stopifnot(length(w)==nrow(d),all(is.finite(w)),all(w>=0),abs(sum(w)-1)<1e-8,
+            is.finite(y),y>0,all(d$log_sd>0))
+  v <- d$replicate_mean
+  j <- order(v)
+  v <- v[j]
+  p <- w[j]
+  F <- cumsum(p)
+  q <- v[vapply(c(.025,.5,.975),function(b) which(F>=b)[1],1L)]
+  # Weighted empirical CRPS via sorted pairwise distances.
+  crps <- sum(p*(abs(v-y)-v*(2*F-p-1)))
+  # Independent check by integrating the two empirical CDF tails.
+  gap <- diff(c(v[1],v))
+  integral <- sum(gap*head(c(0,F),length(v))^2*(v<=y)) +
+    sum(diff(c(v,tail(v,1)))*(1-F)^2*(v>=y))
+  k <- findInterval(y,v)
+  if (k>0) integral <- integral+(y-v[k])*F[k]^2
+  if (k<length(v)) integral <- integral+(v[k+1]-y)*(1-if (k) F[k] else 0)^2
+  stopifnot(abs(crps-integral)<1e-7*max(1,crps),crps>=0)
+  ll <- log(w[ok])+dlnorm(y,d$log_location[ok],d$log_sd[ok],log=TRUE)
+  logp <- max(ll)+log(sum(exp(ll-max(ll))))
+  width <- q[3]-q[1]
+  data.frame(lower=q[1],median=q[2],upper=q[3],error=q[2]-y,ae=abs(q[2]-y),
+             crps=crps,logp=logp,hit=q[1]<=y & y<=q[3],width=width,
+             interval_score=width+40*max(q[1]-y,y-q[3],0),cdf_error=abs(crps-integral))
+}
+components18 <- function(s,d,restriction=NULL) {
+  stopifnot(identical(names(d),models))
+  bind(lapply(models,function(m) {
+    a <- resolve10(x,s,m)
+    fit <- a$fit$draws
+    g <- a$bank$grid
+    stopifnot(nrow(d[[m]])==nrow(fit),all(is.finite(as.matrix(d[[m]]))))
+    lw <- if (is.null(restriction)) rep(0,nrow(fit)) else restriction[[m]]
+    data.frame(model=m,chain=fit$chain,law=g$law[fit$shape],logw=lw,d[[m]])
+  }))
+}
+evaluate18 <- function(s,d,A,chain=0L) {
+  if (chain>0) d <- d[d$chain==chain,]
+  i <- match(d$model,rownames(A))
+  stopifnot(!anyNA(i),setequal(d$model,rownames(A)))
+  u <- ave(d$logw,d$model,FUN=function(v) {
+    z <- exp(v-max(v))
+    z/sum(z)
+  })
+  kish <- 1/tapply(u^2,d$model,sum)
+  y <- plan$observed[match(s,plan$split)]
+  bind(lapply(colnames(A),function(k) {
+    active <- rownames(A)[A[,k]>0]
+    data.frame(split=s,strategy=k,chain=chain,min_kish=min(kish[active]),
+               max_share=max(u[d$model %in% active]),score18(d,u*A[i,k],y))
+  }))
+}
+# Synthetic unit test with an exact two-point score.
+unit_test <- data.frame(replicate_mean=c(1,3),log_location=c(0,1),log_sd=1)
+stopifnot(abs(score18(unit_test,c(.5,.5),2)$crps-.5)<1e-12)
+runs <- list()
+for (s in names(forecasts)) for (mode in names(forecasts[[s]])) {
+  d <- components18(s,forecasts[[s]][[mode]])
+  A <- weight18(s)
+  chains <- sort(unique(d$chain))
+  stopifnot(length(chains)>=2)
+  z <- bind(lapply(c(0L,chains),function(j) evaluate18(s,d,A,j)))
+  z$mode <- mode
+  runs[[paste(s,mode)]] <- z
+}
+all_scores <- join18(bind(runs))
+scores <- subset(all_scores,chain==0)
+scores$n <- with(scores,ifelse(mode=="design",n_design,n_reported))
+saved <- T18$reported_forecasts
+now <- subset(scores,split==main$split)
+qcols <- c("lower","median","upper")
+ord <- match(paste(saved$mode,saved$strategy),paste(now$mode,now$strategy))
+replay <- max(abs(as.matrix(saved[qcols])-as.matrix(now[ord,qcols])))
+stopifnot(replay<1e-9,all(scores$hit==(scores$lower<=scores$observed &
+  scores$observed<=scores$upper)))
+paired <- function(z,keys,ref="primary") {
+  group <- do.call(paste,z[keys])
+  idx <- which(z$strategy==ref)
+  stopifnot(!anyDuplicated(group[idx]))
+  j <- idx[match(group,group[idx])]
+  stopifnot(!anyNA(j))
+  for (k in c("crps","ae","width","interval_score","logp"))
+    z[[paste0("delta_",k)]] <- z[[k]][j]-z[[k]]
+  z
+}
+delta <- paired(all_scores,c("split","mode","chain"))
+contrast <- subset(delta,chain==0 & strategy!="primary")
+# Variation across the four chain-specific paired differences estimates simulation error.
+chain_se <- function(z) {
+  a <- subset(z,chain>0)
+  aggregate(cbind(delta_crps,delta_ae,delta_logp)~split+mode+strategy,a,
+            function(v) sd(v)/sqrt(length(v)))
+}
+ses <- chain_se(delta)
+names(ses)[4:6] <- c("se_crps","se_ae","se_logp")
+contrast <- merge(contrast,ses,by=c("split","mode","strategy"))
+```
+
+
+```{r sensitivity, include=FALSE}
+# Secondary mechanism analysis. No selection or changes to the locked weights.
+# Restriction to one family retains uncertainty over its CV grid.
+cmp <- list()
+for (s in multi$split) {
+  a <- forecasts[[s]]$design
+  f <- fixed[[s]]
+  A <- weight18(s)[,c("primary","M0")]
+  for (assay in c("Integrated","Fixed")) {
+    b <- if (assay=="Fixed") components18(s,f$draws,f$logw) else components18(s,a)
+    for (law in c("All","Lognormal")) {
+      d <- if (law=="All") b else b[b$law==law,]
+      z <- bind(lapply(c(0L,sort(unique(b$chain))),function(j) evaluate18(s,d,A,j)))
+      z$trajectory <- ifelse(z$strategy=="primary","Average","M0")
+      z$calibration <- assay
+      z$ratio_fixed <- if (assay=="Fixed") f$ratio else NA_real_
+      z$family <- law
+      z$strategy <- paste(z$trajectory,assay,law,sep="_")
+      z$mode <- "design"
+      cmp[[paste(s,assay,law)]] <- z
+    }
+  }
+}
+mechanism <- paired(bind(cmp),c("split","chain"),"Average_Integrated_All")
+explore <- subset(mechanism,chain==0)
+explore$mcse <- chain_se(mechanism)$delta_crps[match(
+   paste(explore$split,explore$strategy),with(chain_se(mechanism),paste(split,strategy)))]
+explore$year <- plan$horizon[match(explore$split,plan$split)]
+explore <- explore[order(explore$year,explore$trajectory),]
+for (s in multi$split) {
+  full <- subset(explore,split==s & strategy=="Average_Integrated_All")
+  ref <- subset(scores,split==s & strategy=="primary" & mode=="design")
+  stopifnot(abs(full$crps-ref$crps)<1e-9)
+}
+# Evaluate the model's sensitivity to the use of a nominally later origin.
+point_leads <- subset(point,lead)
+focus <- subset(scores,mode=="design" & strategy=="primary")
+main_scores <- subset(scores,tier=="Main" & mode=="design" & strategy!="stable")
+main_contrasts <- subset(contrast,tier=="Main" & mode=="design" & strategy!="stable")
+repeats <- subset(plan,duplicated(record) | duplicated(record,fromLast=TRUE))
+lead_forecasts <- rbind(transform(focus,kind="Reported mean")[c(ix,"kind","median","error","ae")],
+                     transform(point,kind="Latent mean")[c(ix,"kind","median","error","ae")])
+lead_forecasts <- lead_forecasts[order(lead_forecasts$horizon,lead_forecasts$trial),]
+stopifnot(setequal(lead_forecasts$split,plan$split),!anyDuplicated(lead_forecasts$split))
+lead_table <- subset(lead_forecasts,lead)
+variant_table <- subset(lead_forecasts,record %in% repeats$record)
+risk <- data.frame(risk=c(1L,3L,5L),status=c("Partly addressed","Partly addressed","Partly addressed"),
+  finding=c("Training chronology checked. One primary retrospective case. No certified historical forecast.",
+  "ALTA permits within-cohort calibration contrasts. No cross-product transfer test here.",
+  "M4 exclusion and origin checks quantify sensitivity. Prior dependence and identification persist."),
+  next_stage=c("20 and 23","19, 20 and 23","22 and 23"))
+ho <- components18(main$split,forecasts[[main$split]]$design)
+A <- weight18(main$split)[,c("primary","M0")]
+family_scores <- bind(lapply(c("All",sort(unique(ho$law))),function(law) {
+  d <- if (law=="All") ho else ho[ho$law==law,]
+  data.frame(family=law,evaluate18(main$split,d,A))
+}))
+```
+
+
+```{r checks, include=FALSE}
+# Check the fixed-ratio weights by a second calculation using the Gaussian
+# likelihood with and without the rank-one prior covariance contribution.
+log_kernel18 <- function(z,V) {
+  R <- chol(V)
+  -sum(log(diag(R)))-colSums(forwardsolve(t(R),z)^2)/2
+}
+check_fixed <- function(s,m) {
+  a <- resolve10(x,s,m)
+  g <- design10(a$set)
+  fit <- a$fit$draws
+  cases <- split(seq_len(nrow(fit)),fit$shape)
+  err <- vapply(cases,function(idx) {
+    i <- head(idx,3)
+    f <- a$bank$kernels[[fit$shape[i[1]]]]
+    stopifnot(f$offset==0,all(abs(f$base_mean-1)<1e-8))
+    j <- f$map$index
+    h <- g$H[j,,drop=FALSE]
+    eta <- as.matrix(fit[i,paste0("eta.",j),drop=FALSE])
+    z <- f$y-f$center-t(eta)+tcrossprod(h,fit$delta.1[i]-g$mu_delta)
+    log_ratio <- log_kernel18(z,f$cov)-
+      log_kernel18(z,f$cov+tcrossprod(h)*g$sd_delta^2)
+    max(abs(log_ratio+dnorm(0,0,g$sd_delta,log=TRUE)-fixed[[s]]$logw[[m]][i]))
+  },0)
+  data.frame(split=s,model=m,shapes=length(err),max_error=max(err))
+}
+weight_checks <- bind(lapply(names(fixed),function(s)
+   bind(lapply(models,function(m) check_fixed(s,m)))))
+stopifnot(max(weight_checks$max_error)<1e-6)
+# Reconstruction of signed score differences and unaltered reference forecasts.
+stopifnot(!anyDuplicated(scores[c("split","mode","strategy")]),
+          nrow(scores)==2*nrow(prob)*length(unique(pop$strategy)),
+          all(is.finite(scores$logp)),all(is.finite(contrast$se_crps)),
+          all(is.finite(explore$mcse)),all(is.finite(guards$upper)),
+          all(guards$lower<=guards$upper))
+h <- subset(scores,tier=="Main" & strategy=="primary")
+h_eq <- subset(main_scores,strategy=="equal")
+h0 <- subset(main_scores,strategy=="M0")
+h1 <- subset(h,mode=="design")
+annual_summary <- T18$horizons
+annual_summary$scored_leads <- as.integer(table(factor(lead_table$horizon,
+                                                     levels=annual_summary$year)))
+annual_summary$probability_leads <- vapply(annual_summary$year,function(y)
+  sum(lead_table$horizon==y & lead_table$scope=="Reported mean"),1L)
+stopifnot(all(annual_summary$scored_leads==annual_summary$targets))
+run_summary <- data.frame(item=c("Eligible plans evaluated","Lead endpoints","Year 3, 5 and 7 leads",
+  "Supplementary year 6 leads","Reported mean leads","Primary retrospective tests",
+  "Certified historical forecasts","Blocked plans scored","Stage 18A quantile replay error",
+  "Max CRPS check error","Max ratio log weight check error","Minimum ALTA component Kish size",
+  "Upper tail review links","Shift review links","Main CRPS","Equal CRPS","Stable CRPS"),
+  value=c(nrow(lead_forecasts),nrow(lead_table),sum(lead_table$horizon %in% c(3,5,7)),
+          sum(lead_table$horizon==6),sum(prob$lead),nrow(main),sum(plan$calendar_certified),
+          sum(lead_forecasts$split %in% subset(T18$eligibility,!eligible)$split),replay,
+          max(c(all_scores$cdf_error,mechanism$cdf_error)),max(weight_checks$max_error),
+          min(explore$min_kish),sum(mc$shape_review),sum(mc$shift_review),h1$crps,h_eq$crps,h0$crps))
+```
+
+
+```{r plot, include=FALSE}
+figure18 <- function(d) {
+  old <- par(no.readonly=TRUE)
+  on.exit(par(old))
+  ink <- "#233F51"
+  teal <- "#00776F"
+  rust <- "#BC5025"
+  gray <- "#9BABB4"
+  lab <- c(primary="Regularized",equal="Equal",omit_M4="Omit M4",M0="Stable (M0)",
+    M1="Exponential",M2="Plateau",M3="Biphasic",M4="Log spline")
+  a <- d[match(names(lab),d$strategy),]
+  n <- nrow(a)
+  y <- rev(seq_len(n))
+  col <- ifelse(a$strategy=="primary",teal,ifelse(a$strategy=="M0",rust,ink))
+  par(mfrow=c(1,2),mar=c(3.8,7.7,3.2,1),las=1,fg=ink,col.axis=ink,
+      col.lab=ink,col.main=ink,cex.axis=.92,mgp=c(2.2,.7,0))
+  plot(0,type="n",xlim=c(0,max(a$upper,a$observed)*1.03),ylim=c(.5,n+.65),
+       axes=FALSE,xlab="Reported FIX mean (IU/dL)",ylab="",main="Year 5 median and 95% interval")
+  axis(1)
+  axis(2,at=y,labels=lab,tick=FALSE)
+  abline(h=y,col="#E5EBED")
+  abline(v=a$observed[1],col=rust,lty=2,lwd=1.5)
+  segments(a$lower,y,a$upper,y,col=col,lwd=2.4)
+  points(a$median,y,pch=19,cex=1.15,col=col)
+  par(mar=c(3.8,1.1,3.2,2))
+  plot(0,type="n",xlim=c(0,max(a$crps)*1.2),ylim=c(.5,n+.65),
+       axes=FALSE,xlab="CRPS (IU/dL)",ylab="",main="Predictive loss, lower is better")
+  axis(1)
+  abline(h=y,col="#E5EBED")
+  segments(0,y,a$crps,y,col=col,lwd=5)
+  text(a$crps,y,sprintf("%.2f",a$crps),pos=4,cex=.92,col=col)
+}
+```
+
+
+```{r release, include=FALSE}
+# Save scores separately from the readiness archive. No earlier release is modified.
+tables <- list(run_summary=run_summary,horizons=annual_summary,endpoint_ledger=targets,
+   eligibility=plan,lead_forecasts=lead_table,variants=variant_table,
+   reported_scores=scores,paired_comparisons=contrast,chain_scores=subset(all_scores,chain>0),
+   population_points=pop,structural_checks=guards,weights=T18$weights,
+   model_checks=mc,exploratory_ALTA=explore,exploratory_HOPE=family_scores,
+   exploratory_chain_checks=mechanism,calibration_replay=weight_checks,
+   risk_followup=risk,scoring=T18$scoring,dates=T18$dates,
+   provenance=data.frame(snapshot=id,readiness=rev_id,lock=lock,code=sha(book)))
+result <- list(tables=tables,reported_draws=forecasts,exploratory_fixed=fixed)
+tmp <- tempfile("build_",tmpdir=dirname(out))
+dir.create(tmp)
+for (nm in names(tables)) write.csv(tables[[nm]],file.path(tmp,paste0(nm,".csv")),
+  row.names=FALSE,na="",fileEncoding="UTF-8")
+saveRDS(result,file.path(tmp,"validation.rds"),version=3)
+capture.output(sessionInfo(),file=file.path(tmp,"session.txt"))
+pdf(file.path(tmp,"HOPE_B_year5.pdf"),width=10,height=4.8,useDingbats=FALSE)
+tryCatch(figure18(main_scores),finally=dev.off())
+helper18 <- paste0("18_validation_",id,"_",rev_id,".R")
+dump(c("score18","paired","figure18"),file=file.path(tmp,helper18),envir=environment())
+files <- list.files(tmp,full.names=TRUE)
+writeLines(paste(vapply(files,sha,""),basename(files),sep="  "),file.path(tmp,"SHA256SUMS"))
+check18 <- function(folder) {
+  sums <- readLines(file.path(folder,"SHA256SUMS"))
+  files <- substring(sums,67L)
+  stopifnot(setequal(files,setdiff(list.files(folder),"SHA256SUMS")),
+            all(vapply(file.path(folder,files),sha,"")==substr(sums,1,64)))
+  obj <- readRDS(file.path(folder,"validation.rds"))
+  if (!identical(obj,result)) stop("Results differ. Preserve the prior folder before a new run.")
+}
+check18(tmp)
+if (dir.exists(out)) {
+  check18(out)
+  unlink(tmp,recursive=TRUE)
+} else stopifnot(file.rename(tmp,out))
+dest <- path("R",helper18)
+if (!file.exists(dest)) stopifnot(file.copy(file.path(out,helper18),dest))
+stopifnot(sha(dest)==sha(file.path(out,helper18)))
+if (is.null(knitr::current_input())) print(run_summary,row.names=FALSE)
+```
+
+## What did the early forecasts predict?
+
+The primary test uses HOPE-B central OSA reports from months 12, 18 and 24. The nominal eligibility cutoff is year 3. The last input is year 2, three years before the year 5 target. Its published mean was **`r h1$observed` IU/dL**. The locked predictive median was **`r round(h1$median,2)` IU/dL** with a 95% interval from **`r round(h1$lower,2)` to `r round(h1$upper,2)`**. The design denominator was `r h1$n`. The report included `r h1$n_reported` valid measurements.
+
+Regularized weighting reduced absolute error by `r round(100*(1-h1$ae/h_eq$ae),1)`% and continuous ranked probability score (CRPS) by `r round(100*(1-h1$crps/h_eq$crps),1)`% relative to equal weighting. Both strategies propagate the same within-model uncertainty. This comparison isolates trajectory weighting. The stable model gave lower loss on this endpoint. The primary result therefore supports a conditional advantage over equal weighting and several declining curves. A universal gain from combining all three sources of uncertainty is unestablished.
+
+```{r main-figure, fig.width=10, fig.height=4.8, dpi=135}
+figure18(main_scores)
+```
+
+The dashed line marks the published mean. Forecast intervals refer to a future reported mean. The stable strategy duplicates M0 and appears once here. Smaller absolute error, CRPS and interval score are preferable. Higher log density is preferable. Signed error equals forecast minus observation.
+
+```{r main-table}
+tab(main_scores[c("strategy","median","error","ae","crps","logp","width","hit","interval_score")])
+```
+
+### Differences against each alternative
+
+Differences subtract the comparator from the primary strategy. Chain-based Monte Carlo standard errors describe numerical variability conditional on the fitted likelihood and weights. They exclude between-trial uncertainty and variability from estimating the covariance bank. No significance test across endpoints was performed.
+
+```{r differences}
+tab(main_contrasts[c("strategy","delta_ae","delta_crps","se_crps","delta_width","delta_logp")])
+```
+
+### Denominator and early visit sensitivity
+
+The design forecast uses the last early denominator on the reference assay. The conditional version uses the published endpoint denominator. The early-start sensitivity adds month 6 with the same weights. Each row below uses the same outcome.
+
+```{r hope-variants}
+tab(subset(scores,trial==main$trial & strategy=="primary",
+           select=c(split,mode,n,median,lower,upper,ae,crps)))
+```
+
+## Temporal evidence by horizon
+
+Each endpoint has one lead specification. A single cohort contributes correlated visits. The main, nominal, annual and imputation analyses answer separate questions. No rates of coverage are pooled.
+
+```{r counts}
+tab(annual_summary)
+```
+
+The first table scores future reported means. The second compares a latent population median forecast of the group mean with a reported summary. These descriptive point comparisons carry no distribution score. Units are IU/dL or percentage points of normal activity as indicated.
+
+```{r reports}
+tab(subset(focus,lead,select=c(trial,horizon,unit,n,observed,median,lower,upper,ae,crps)))
+```
+
+```{r descriptive}
+tab(subset(lead_table,kind=="Latent mean",
+           select=c(split,horizon,n_reported,unit,observed,median,error,tier,flag)))
+```
+
+GENEr8-1 uses the earlier week 104 release in a sensitivity fit. Its strict plan lacks sufficient early visits. BENEGENE-2 uses the selected imputed CSA series. SPK-9001 reports arithmetic means of individual annual geometric means. The 270-201 comparisons condition on observed participants. The high-dose year 6 row is an intermediate check. The upper-tail review column preserves any Stage 11B alert without changing eligibility.
+
+### Repeated forecasts of the same endpoint
+
+```{r variants}
+tab(variant_table[c("split","lead","record","last_year","horizon","observed","median","error")])
+```
+
+The year 7 high-dose comparison uses the same five-person report across three specifications. The lead excludes years 2 and 5. Adding year 5 changes both history and extrapolation distance. Variation across these rows measures sensitivity to the choice of early evidence.
+
+## Exploratory analysis of uncertainty sources
+
+The comparisons below extend the frozen score table. They did not determine the main model, weights, inclusion or scoring rules. HOPE-B has one assay and no estimated method contrast. ALTA has paired methods at the cohort level and supports the three-way comparison. Its two validation visits come from one registry release. A continuous positive model approximates a reported summary with a floor. A hit in a wide interval does not establish calibration.
+
+### ALTA, years 3 and 5
+
+Average uses the locked equal weights. All includes lognormal, Gamma and low-component mixture shapes. Lognormal retains CV uncertainty within one family. Fixed holds the OSA to CSA ratio at the Stage 10 prior median, `r unique(na.omit(explore$ratio_fixed))`. Integrated estimates the ratio and carries its uncertainty forward. The comparison changes both location and uncertainty of the assay coefficient. Delta CRPS equals the full average score minus the row score.
+
+```{r contrasts}
+tab(explore[c("year","trajectory","calibration","family","median","ae","crps","delta_crps","mcse","width")])
+```
+
+For the averaged curves, integrating over families lowered CRPS relative to the lognormal restriction at both visits, alongside wider intervals. Estimating the assay ratio raised CRPS slightly relative to fixing the ratio at its prior median. The comparison with stable activity varied with the forecast horizon. Neither ALTA comparison validates calibration transfer to another product.
+
+### HOPE-B family restrictions
+
+```{r family}
+tab(family_scores[c("family","strategy","median","ae","crps","width","min_kish")])
+```
+
+Family restrictions condition on the sampled shape class within each trajectory, then restore the original trajectory weights. These checks assess the role of family choice, retaining uncertainty in dispersion.
+
+## Structural sensitivity at year 7
+
+The relative sets start at the forecast median. The absolute sets start at the last reported mean. The lower multiplier is J exp(-R d) for retention J, rate bound R and lag d from the last input. Comparing a noisy reported mean against a plug-in range is descriptive. The range carries no probability or nominal coverage level. All lead scenarios appear in the archive.
+
+```{r boundary}
+tab(subset(guards,horizon==7,select=c(rule,base,lag,lower,upper,observed,position)))
+```
+
+## Interpretation and reproducibility
+
+Earlier and later reports were ordered retrospectively. Some outcomes were visible in earlier methodological work. The primary case uses one internal fold. No split has a contemporaneous calendar-certified forecast. The only model ranking here concerns these specific published summaries.
+
+```{r risk}
+tab(risk)
+```
+
+### Calculation checks
+
+Draw masses sum to the assigned trajectory weight. CRPS uses weighted empirical draws and an independent CDF integral check. Log scores integrate the mixture of conditional lognormal densities on the reported scale. The central 95% interval score adds 40 times the missed distance to the width.
+
+For the exploratory fixed-ratio comparison, each draw of the other parameters and shape receives weight proportional to the conditional Gaussian density of the assay log ratio at its fixed value. The prior density cancels within a model. The observation model then uses the restricted training residuals with the same simulation seeds. An independent check integrates the Gaussian assay prior via a rank-one covariance update. Both calculations use the Stage 10 relative low-component kernel. Kish size checks concentration of importance weights, without accounting for chain dependence.
+
+```{r diagnostics}
+tab(run_summary)
+```
+
+Use the locally generated 18A r2 release with its original upstream inputs. The notebook reads its verified helpers, draws and targets, then writes a separate validation release. The optional cache uses the readiness digest, generator body, R version and random number settings. Reuse the same project for reruns. Keep any reference archive outside a local working release. No new Stan sampling is required.
+
+Source identifiers and URLs are in the endpoint ledger and dates table. Key reports include [HOPE-B](https://pubmed.ncbi.nlm.nih.gov/41358585/), [ALTA](https://clinicaltrials.gov/study/NCT03061201?tab=history) and [270-201](https://pubmed.ncbi.nlm.nih.gov/38975624/).
+
+Stage 18A manifest digest is `r lock`.

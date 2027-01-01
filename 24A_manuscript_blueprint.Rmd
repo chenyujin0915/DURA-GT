@@ -1,0 +1,275 @@
+---
+title: "DURA-GT | Methods paper and exhibit plan"
+subtitle: "24A   /   Editorial decisions and checked inputs for Stage 24"
+output:
+  html_document:
+    toc: true
+    self_contained: true
+    theme: null
+    highlight: null
+    mathjax: null
+params:
+  release: "v1.0"
+  export: true
+---
+
+<style>
+body{max-width:1080px;margin:auto;padding:3vw;color:#193447;font:16px/1.55 system-ui,sans-serif}h1,h2,h3,a{color:#09685e}h2{margin-top:35px;border-top:1px solid #c4ded9;padding-top:16px}table{display:block;overflow:auto;border-collapse:collapse;font-size:14px;margin:18px 0}th{background:#e3f2ee}td,th{padding:7px 10px;border-bottom:1px solid #d6e2e3}code{overflow-wrap:anywhere}blockquote{margin:16px 0;background:#eff6f4;padding:12px 20px;border-left:4px solid #19776e}
+</style>
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,error=FALSE,message=FALSE)
+name <- "24A_manuscript_blueprint"
+book <- knitr::current_input(dir=TRUE)
+if (!length(book) || !nzchar(book)) {
+  paths <- file.path(c("Rmd","."),paste0(name,".Rmd"))
+  book <- paths[file.exists(paths)][1]
+  if (is.na(book)) stop("Place the notebook in the project Rmd directory.")
+  params <- rmarkdown::yaml_front_matter(book)$params
+}
+book <- normalizePath(book,winslash="/")
+root <- dirname(book)
+while (!dir.exists(file.path(root,"data","release"))) {
+  if (dirname(root)==root) stop("Release directory missing.")
+  root <- dirname(root)
+}
+id <- params$release
+stopifnot(grepl("^[A-Za-z0-9][A-Za-z0-9._-]*$",id))
+d <- file.path(root,"data","release",id)
+sha <- function(p) digest::digest(file=p,algo="sha256")
+sums <- readLines(file.path(d,"SHA256SUMS"),warn=FALSE)
+frozen <- setNames(substr(sums,1,64),substring(sums,67))
+stopifnot(!anyDuplicated(names(frozen)))
+for (f in c("release.rds","read23B.R"))
+  stopifnot(identical(sha(file.path(d,f)),frozen[[f]]))
+source(file.path(d,"read23B.R"),local=TRUE)
+db <- readRDS(file.path(d,"release.rds"))
+m <- db$tables$release_manifest
+summary23 <- db$tables$run_summary
+stopifnot(identical(db$version,id),all(db$tables$summary_checks$pass),
+          identical(as.numeric(summary23$value[summary23$item=="Blocking conflicts"]),0))
+bind <- function(x) do.call(rbind,x)
+tab <- function(x,k=3) knitr::kable(x,digits=k,row.names=FALSE)
+fmt <- function(x,k=2) formatC(x,format="f",digits=k)
+one <- function(x) {
+  if (length(x)!=1L || is.na(x)) stop("Expected a unique nonmissing value.")
+  unname(x)
+}
+```
+
+## Central claim
+
+**Sharp sensitivity bounds for long-term ratios of population means under assay drift and persistent loss**
+
+A future change compares two visits on one path. A common multiplicative assay offset cancels in the ratio. Persistent losses before the earlier visit cancel as well. Constraining future increments identifies the attainable range of the contrast for a given reference trajectory. The Bayesian model supplies the reference. A separate calibration step addresses uncertainty in its estimation under a finite library of generators.
+
+The extension was developed after the original prediction analyses. Use the added simulations to evaluate the contrast method. Keep the original retrospective scores as evidence about the reference model.
+
+## Editorial map
+
+```{r exhibits}
+exhibits <- data.frame(
+  id=c("F1","T1","F2","T2","T3","F3"),
+  title=c("Identical histories and divergent futures",
+          "How persistence changes the width of a log ratio",
+          "Simultaneous coverage across generating mechanisms",
+          "Three-contrast coverage under future path perturbations",
+          "Retrospective prediction of reported activity means",
+          "Year 7 to year 5 mean ratios under residual assay shifts"),
+  purpose=c("Motivate identification and test path feasibility",
+            "Separate time restrictions from shared assay cancellation",
+            "Locate the coverage boundary and its width cost",
+            "Distinguish admissible paths from scalar projections",
+            "Evaluate the forecast scale with observed outcomes",
+            "Show sensitivity of two cohort projections"),
+  layout=c("A: two population paths. B: cumulative log losses for two half jumps.",
+           "Five rows. Compare the adjusted box with the common path.",
+           "A: direct coverage by cell. B: mean width by calibration method and domain.",
+           "Group by validity. Show reference, marginal box and path for every world.",
+           "Separate trial and year blocks. Retain original units and denominators.",
+           "Two trial panels. Log ratio axis, unity line, three assay settings."))
+tab(exhibits)
+```
+
+```{r sources,include=FALSE}
+link <- function(panel,stage,files,selection) {
+  files <- paste0(strsplit(files," ",fixed=TRUE)[[1]],".csv")
+  rows <- vapply(files,function(f)
+    one(which(m$stage==stage & m$role=="output" & basename(m$path)==f)),1L)
+  data.frame(panel,stage,file=files,selection,path=m$path[rows],sha256=m$sha256[rows],
+             row.names=NULL)
+}
+sources <- bind(list(
+  link("F1A","13","twin_truth","Both trajectories, all scheduled years"),
+  link("F1A","17A","twins","Match future years to both means"),
+  link("F1B","23A","worlds stress_comparison","Two half jumps, step_only"),
+  link("T1","23A","decomposition rules contrasts","Y7_Y5 shared, all five rules"),
+  link("F2A","23A","reference grid","Direct, separate off-grid"),
+  link("F2B","23A","reference_summary","All estimable methods by domain"),
+  link("T2","23A","worlds stress_summary","All worlds and methods, library only"),
+  link("T3","18","reported_scores","Lead design reported means, four strategies"),
+  link("F3","23A","clinical eligibility","Included splits, primary, Y7_Y5, full_rate"),
+  link("S1","02","study_map cohort_map","Study and cohort keys for included examples"),
+  link("S1","18A","eligibility dates denominators","Report all plan dispositions and time origins"),
+  link("S2","23A","structural lp","Proof checks, all signed contrasts and structural offsets"),
+  link("S3","09","block_plan projection_pilot","Summary dependence and likelihood approximation"),
+  link("S3","10","models priors","Candidate definitions and priors"),
+  link("S3","12","folds totals","Inner folds and development scores"),
+  link("S3","18A","weights","Final weights by split, separate from development"),
+  link("S4","23A","calibration jobs reference performance","Cell cutoffs, sample sizes and all 45 settings"),
+  link("S5","23A","contrasts decisions stress","Inclusion, declaration rates, and cell-level stress checks"),
+  link("S6","18","lead_forecasts reported_scores","All leads plus conditional and individual-model scores"),
+  link("S6","23A","clinical","All rules, flags and omit_M4"),
+  link("S7","19","core_product fixed_summary vs_fixed rolling_summary","FVIII identity and fixed comparators, FIX mismatch"),
+  link("S7","22","transport leave_study","Transfer sensitivity and study deletion"),
+  link("S8","23","convergence sbc predictive_summary","Sampler, simulation-based calibration and predictive checks"),
+  link("S8","11B","precision","Monte Carlo precision before and after refinement"),
+  link("S9","16","main numerics","Reference prediction performance and approximation"),
+  link("S9","17","comparison drift","Reference robustness to misspecification and drift"),
+  link("S9","17A","origin_scores","Origins in the matched-history experiment")
+))
+keys <- paste(sources$stage,sources$file,sep="/")
+files <- unique(keys)
+inputs <- setNames(lapply(files,function(key) {
+  i <- match(key,keys)
+  read23B(d,sources$stage[i],sources$file[i])
+}),files)
+get_csv <- function(file,stage="23A") inputs[[paste0(stage,"/",file,".csv")]]
+```
+
+## Methods and proof order
+
+1. Define the positive population arithmetic mean at each future visit and the signed log contrast. Specify the assay scale, cutoff and reference model. Distinguish the ratio of means from an average of individual ratios.
+2. Reverse the order of summation. Each rate increment has the tail sum of the contrast weights as coefficient. Put the single jump at a maximizing segment, allowing zero. Each fixed-location projection contains the reference value, so the scalar extrema bound a filled interval.
+3. Give a separate path test conditional on the reference and assay offset. Loss increments must be nonnegative. At most one exceeds its rate cap and the excess is bounded by the jump budget. A divisible budget has the same linear extrema and different feasible paths.
+4. Calibrate the maximum absolute standardized error over the three contrasts. Use the sum of marginal log SDs as a scale. Take the maximum of within-cell rank cutoffs. Under exchangeability within a fixed library cell, simultaneous reference coverage extends to each entire scalar set by adding its structural offsets. Report the stronger tolerance construction separately.
+5. Describe the simulation engine, independent calibration and evaluation streams, and the clinical paired posterior draws. Explain how the reference model handles correlated summaries, distribution shape and assay calibration before additional future perturbations enter.
+
+## Figure 1. From extrapolation to identification
+
+```{r twins}
+tw <- get_csv("twin_truth","13")
+ends <- get_csv("twins","17A")
+wide <- reshape(tw[c("year","trajectory","mean")],idvar="year",timevar="trajectory",direction="wide")
+wide <- wide[order(wide$year),]
+i <- match(ends$year,wide$year)
+stopifnot(!anyNA(i),all(abs(wide$mean.M2[i]-ends$hi)<1e-8),
+          all(abs(wide$mean.Delayed[i]-ends$lo)<1e-8),
+          all(wide$mean.M2[-i]==wide$mean.Delayed[-i]))
+worlds <- get_csv("worlds")
+half <- subset(worlds,world=="Two half jumps")
+stopifnot(nrow(half)==1,!half$valid)
+tab(wide)
+```
+
+Mark the last common visit. Connect scheduled population values without adding observations. For panel B plot the negative offsets in the two-half-jump example. Each scalar contrast passes the projection check, yet two positive increments violate the single-jump assumption at zero rate.
+
+## Table 1. Structural width comparison
+
+```{r width}
+rules <- get_csv("rules")
+dec <- get_csv("decomposition")
+dec <- dec[match(rules$rule,dec$rule),]
+cc <- subset(get_csv("contrasts"),pair=="Y7_Y5" & assay=="shared")
+stopifnot(setequal(dec$rule,cc$rule),!anyDuplicated(dec$rule),!anyDuplicated(cc$rule),
+          all(abs(dec$width_path-cc$width_path[match(dec$rule,cc$rule)])<1e-8),
+          all(abs(dec$width_box-dec$assay_saved-dec$box_net)<1e-8),
+          all(abs(dec$box_net-dec$width_path-dec$time_saved)<1e-8),
+          all(abs(100*(1-dec$width_path/dec$box_net)-dec$net_reduction)<1e-8))
+focus <- subset(dec,rule=="full_rate")
+tab(dec[c("rule","rate","retention","box_net","width_path","time_saved","net_reduction")])
+```
+
+With a shared assay multiplier removed from both approaches, the mean log width fell from
+`r fmt(one(focus$box_net),3)` to `r fmt(one(focus$width_path),3)` under the full rate bound without a jump.
+The relative reduction was `r fmt(one(focus$net_reduction))`%. The absolute saving follows algebraically from persistence. The percentage depends on the common reference uncertainty. Keep all five rules, including the zero-loss control.
+
+## Figure 2. Calibration and generalization
+
+```{r calibration}
+cells <- subset(get_csv("reference"),method=="direct")
+rs <- get_csv("reference_summary")
+lib <- subset(cells,!off_grid)
+outside <- subset(cells,off_grid)
+stopifnot(!anyDuplicated(cells$cell),setequal(cells$cell,get_csv("grid")$cell),
+          all(vapply(c(FALSE,TRUE),function(flag) {
+            a <- subset(rs,off_grid==flag & method=="direct")
+            b <- subset(cells,off_grid==flag)
+            abs(one(a$simultaneous)-mean(b$simultaneous))<1e-8 && one(a$histories)==sum(b$n)
+          },TRUE)))
+tab(rs[c("method","off_grid","histories","simultaneous","mcse","width")])
+```
+
+Simultaneous coverage of the three reference contrasts averaged `r fmt(mean(lib$simultaneous))`% in the library, with a minimum of `r fmt(min(lib$simultaneous))`%. The separate stress cell reached `r fmt(one(outside$simultaneous))`%. Mark 95% as the target. Width is the mean log width for year 7 versus year 5 alone. The oracle requires the true generator. The level-based calibration uses a different cutoff from the structural comparator in Table 1. Monte Carlo errors condition on the realized calibration sample.
+
+## Table 2. Perturbations and path membership
+
+```{r stress}
+stress <- get_csv("stress_summary")
+ss <- get_csv("stress_comparison")
+stopifnot(!anyDuplicated(ss$world),setequal(ss$world,worlds$world),
+          with(subset(ss,world=="Two half jumps"),inside && !valid))
+for (method_id in c("path","box","reference_only")) {
+  z <- subset(stress,method==method_id)
+  field <- if (method_id=="path") "simultaneous" else method_id
+  stopifnot(setequal(z$world,ss$world),!anyDuplicated(z$world),
+            all(abs(z$simultaneous[match(ss$world,z$world)]-ss[[field]])<1e-8))
+}
+tab(ss[c("world","valid","inside","reference_only","box","simultaneous")],2)
+```
+
+Report simultaneous point coverage for all contrasts in each world. Retrieve method-specific Monte Carlo errors from stress_summary. Group by path validity. The same evaluation histories recur across worlds. The scalar set-inclusion metric belongs in S5. Do not interpret a wide interval as evidence for decline.
+
+## Table 3. Observed outcomes
+
+```{r reported}
+strategies <- c("primary","equal","stable","omit_M4")
+obs <- subset(get_csv("reported_scores","18"),lead & mode=="design" &
+              scope=="Reported mean" & strategy %in% strategies)
+stopifnot(all(table(obs$split,factor(obs$strategy,levels=strategies))==1),
+          !anyDuplicated(obs$record[obs$strategy=="primary"]),all(obs$n==obs$n_design))
+obs <- obs[order(obs$tier!="Main",obs$trial,obs$horizon,match(obs$strategy,strategies)),]
+tab(obs[c("trial","horizon","unit","n_design","n_reported","observed","strategy","median",
+          "lower","upper","ae","crps")])
+```
+
+Label the main retrospective test and nominal comparisons separately. Keep design and reported sample sizes distinct. Lower CRPS is preferable within a target. Never pool different units or count stable and M0 twice. S6 retains conditional results and all trajectory components.
+
+## Figure 3. Projected ratios
+
+```{r clinical}
+eligible <- subset(get_csv("eligibility"),include)
+proj <- subset(get_csv("clinical"),strategy=="primary" & pair=="Y7_Y5" & rule=="full_rate")
+stopifnot(setequal(eligible$split,proj$split),all(proj$lo>0 & proj$lo<=proj$hi),
+          all(table(proj$split,factor(proj$assay,levels=c("shared","drift","separate")))==1))
+proj <- proj[order(proj$tier!="Main",proj$trial,match(proj$assay,c("shared","drift","separate"))),]
+tab(proj[c("trial","last_year","training_n","reference","assay","ref_median","lo","hi","flagged")])
+```
+
+Plot each paired reference median once. Draw the three sensitivity envelopes using the central 95% posterior reference interval plus structural offsets. Identify any flags and report the actual last observation separately from the planned cutoff. There are no observed ratio scores. The finite-library result does not calibrate these clinical projections.
+
+## Supporting material and handoff
+
+S1 documents eligibility. S2 gives proofs and numerical checks. S3 specifies the reference model. S4 and S5 report calibration and all sensitivity settings. S6 gives clinical comparators. S7 assesses assay transfer, including the fixed-ratio comparator. S8 documents computational reliability. S9 explains robustness of the reference model. Retain other analyses in the research archive.
+
+```{r export}
+selected <- list(F1A=wide,F1B=half,T1=dec,F2A=cells,F2B=rs,T2=stress,T3=obs,F3=proj)
+plan <- list(release=id,release_hash=sha(file.path(d,"SHA256SUMS")),
+             notebook_hash=sha(book),exhibits=exhibits,sources=sources,selected=selected)
+if (isTRUE(params$export)) {
+  out <- file.path(root,"results",name,id)
+  dir.create(out,recursive=TRUE,showWarnings=FALSE)
+  file <- file.path(out,"plan.rds")
+  if (file.exists(file) && !identical(readRDS(file),plan))
+    stop("A different plan exists. Preserve the earlier plan before exporting.")
+  saveRDS(plan,file)
+  write.csv(exhibits,file.path(out,"exhibits.csv"),row.names=FALSE)
+  write.csv(sources,file.path(out,"sources.csv"),row.names=FALSE)
+  stopifnot(identical(readRDS(file),plan))
+}
+tab(sources[c("panel","stage","file","selection")])
+```
+
+Release `r id`. Digest of the release checksum file: `r plan$release_hash`.
+
+For Stage 24, check the release and plan hashes, then read the reviewed objects in plan$selected. Use the release reader for supporting tables. Round only for presentation.
