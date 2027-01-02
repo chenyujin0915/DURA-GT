@@ -1,0 +1,2884 @@
+<!DOCTYPE html>
+
+<html>
+
+<head>
+
+<meta charset="utf-8" />
+<meta name="generator" content="pandoc" />
+<meta http-equiv="X-UA-Compatible" content="IE=EDGE" />
+
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+
+
+
+<title>DURA-GT | Stage 25 Reproducibility Audit</title>
+
+<script>// Pandoc 2.9 adds attributes on both header and div. We remove the former (to
+// be compatible with the behavior of Pandoc < 2.8).
+document.addEventListener('DOMContentLoaded', function(e) {
+  var hs = document.querySelectorAll("div.section[class*='level'] > :first-child");
+  var i, h, a;
+  for (i = 0; i < hs.length; i++) {
+    h = hs[i];
+    if (!/^h[1-6]$/i.test(h.tagName)) continue;  // it should be a header h1-h6
+    a = h.attributes;
+    while (a.length > 0) h.removeAttribute(a[0].name);
+  }
+});
+</script>
+
+<style type="text/css">
+code{white-space: pre-wrap;}
+span.smallcaps{font-variant: small-caps;}
+span.underline{text-decoration: underline;}
+div.column{display: inline-block; vertical-align: top; width: 50%;}
+div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+ul.task-list{list-style: none;}
+.display.math{display: block; text-align: center; margin: 0.5rem auto;}
+</style>
+
+
+
+
+
+
+
+
+
+
+
+</head>
+
+<body>
+
+
+
+
+<h1 class="title toc-ignore">DURA-GT | Stage 25 Reproducibility
+Audit</h1>
+<h3 class="subtitle">Analysis release v1.0 · 24_tables_figures</h3>
+
+
+<div id="TOC">
+<ul>
+<li><a href="#audit-conclusion" id="toc-audit-conclusion">Audit
+conclusion</a></li>
+<li><a href="#evidence-and-version-history" id="toc-evidence-and-version-history">Evidence and version
+history</a></li>
+<li><a href="#theory-and-simulation" id="toc-theory-and-simulation">Theory and simulation</a></li>
+<li><a href="#retrospective-temporal-validation" id="toc-retrospective-temporal-validation">Retrospective temporal
+validation</a></li>
+<li><a href="#exhibits-and-replay-scope" id="toc-exhibits-and-replay-scope">Exhibits and replay scope</a></li>
+<li><a href="#detailed-checks" id="toc-detailed-checks">Detailed
+checks</a></li>
+<li><a href="#reproduction-instructions" id="toc-reproduction-instructions">Reproduction instructions</a></li>
+</ul>
+</div>
+
+<style>
+body{max-width:900px;margin:42px auto;padding:0 22px;color:#222c33;background:#fff;font:16px/1.78 system-ui,sans-serif}
+h1,h2{font-weight:620;line-height:1.32;letter-spacing:-.02em}
+h1{font-size:1.94em}h2{font-size:1.34em;margin-top:2em;border-top:1px solid #cad4d7;padding-top:1em;color:#154e56}
+a{color:#15555d}#TOC ul{display:flex;gap:1em;list-style:none;flex-wrap:wrap;padding:0;font-size:.89em}
+table{width:100%;border-collapse:collapse;font-size:.86em;line-height:1.45;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:7px 6px;vertical-align:top;border-bottom:1px solid #e3e8ea}
+th{border-top:1.6px solid #34454e;border-bottom:1px solid #34454e}
+code,pre{font-size:.88em;overflow-wrap:anywhere;white-space:pre-wrap}strong{color:#134e54}
+@media print{body{font-size:10pt}tr{break-inside:avoid}#TOC{display:none}h2{break-after:avoid}}
+</style>
+<div id="audit-conclusion" class="section level2">
+<h2>Audit conclusion</h2>
+<p><strong>Passed for the frozen analysis release.</strong> The audit
+passed 42 of 42 checks. Across 18 notebook runs, 438 of 447 selected
+original files matched the originals byte for byte. The audit covers
+release v1.0 and the approved v3 figure and table code.</p>
+<p><strong>Main finding.</strong> Under a shared assay offset, an annual
+log loss cap of R = 0.38 and no jump, the mean log interval width for
+the year 7 to year 5 activity ratio fell from 3.808 with the adjusted
+marginal box to 2.288 with the path restriction. The 39.92% reduction
+measures interval width. Both methods remove the shared assay offset and
+use the same reference uncertainty. The comparison does not measure
+prediction error.</p>
+<p><strong>Scope.</strong> The audit extracted the original archives
+again and reran data preparation, temporal validation, cross-product
+validation, the theoretical extension, release assembly and exhibit
+production. The Bayesian analyses used frozen model fits. The audit did
+not resample all Stan chains, rerun the full simulation grid from Stages
+14 through 17A or manually extract every published value a second
+time.</p>
+</div>
+<div id="evidence-and-version-history" class="section level2">
+<h2>Evidence and version history</h2>
+<p>The audit compared 63 files from two original archives with the
+frozen inventory. The 733 extracted records had 857 evidence links. Each
+of 1086 key results was traced to a source file, row and field. The
+working directory differed from the snapshot in 0 files.</p>
+<p>The release manifest covers 951 files, including 937 snapshot files.
+Earlier checksums were available for 801 snapshot files. The freeze
+established the first checksum for the other 136 files. Of the 34
+indexed stages, 17 lacked a prior notebook checksum. The audit verified
+the historical link between Stages 16 and 13 through the embedded input
+manifest.</p>
+<p>The audit verifies the local Stage 23B manifest against the saved
+Stage 24A plan and two Stage 24 records. Each original and rebuilt file
+must match its own manifest. The comparison between releases uses
+relative paths and checksums. The top-level session log records runtime
+metadata. Different bytes in read23B.R require identical parsed R
+expressions. Other release files must match byte for byte. The audit
+records all differences in <code>release_replay_differences.csv</code>.
+This check establishes consistency within the local project. It does not
+establish identity with a separate machine’s release.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align:left;">
+source
+</th>
+<th style="text-align:right;">
+fits
+</th>
+<th style="text-align:right;">
+passed
+</th>
+<th style="text-align:right;">
+max_rhat
+</th>
+<th style="text-align:right;">
+min_bulk
+</th>
+<th style="text-align:right;">
+min_tail
+</th>
+<th style="text-align:right;">
+min_bfmi
+</th>
+<th style="text-align:right;">
+divergences
+</th>
+<th style="text-align:right;">
+depth
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left;">
+11B | Unique fits
+</td>
+<td style="text-align:right;">
+112
+</td>
+<td style="text-align:right;">
+112
+</td>
+<td style="text-align:right;">
+1.005395
+</td>
+<td style="text-align:right;">
+1203.108
+</td>
+<td style="text-align:right;">
+1177.598
+</td>
+<td style="text-align:right;">
+0.7334062
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+11B | Side replay
+</td>
+<td style="text-align:right;">
+144
+</td>
+<td style="text-align:right;">
+144
+</td>
+<td style="text-align:right;">
+1.005395
+</td>
+<td style="text-align:right;">
+1203.108
+</td>
+<td style="text-align:right;">
+1177.598
+</td>
+<td style="text-align:right;">
+0.7334062
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+12 | Rolling fits
+</td>
+<td style="text-align:right;">
+89
+</td>
+<td style="text-align:right;">
+89
+</td>
+<td style="text-align:right;">
+1.003864
+</td>
+<td style="text-align:right;">
+2174.785
+</td>
+<td style="text-align:right;">
+2124.342
+</td>
+<td style="text-align:right;">
+0.8393743
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+16A | Reference
+</td>
+<td style="text-align:right;">
+50
+</td>
+<td style="text-align:right;">
+50
+</td>
+<td style="text-align:right;">
+1.004133
+</td>
+<td style="text-align:right;">
+1554.349
+</td>
+<td style="text-align:right;">
+1746.097
+</td>
+<td style="text-align:right;">
+0.8292789
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+</tbody>
+</table>
+<p>The diagnostic groups overlap. The first row covers 112 distinct
+model fits. All diagnostics come from saved sampling results.</p>
+</div>
+<div id="theory-and-simulation" class="section level2">
+<h2>Theory and simulation</h2>
+<p>For a fixed reference trajectory, the audit enumerated decay rates
+and assay shifts at their extreme values for each possible jump
+location. The smallest and largest attainable values define the bounds
+for each ratio. All jump locations permit zero offset, so their scalar
+intervals intersect at the reference value. A trajectory with two half
+jumps illustrates why satisfying each ratio bound separately does not
+establish joint feasibility under a one-jump restriction.</p>
+<p>The maximum absolute difference was 5.11e-15 across 45 structural
+settings and 1.27e-11 across 500 linear programming comparisons. A
+separate test assessed jump location and feasibility for 745 paths.</p>
+<p>Calibration and evaluation used 25 distinct random number streams.
+The design allocated 24,000 histories to calibration, 24,000 to
+evaluation within the scenario library and 2,000 to the M4 scenario
+outside the library. The calibration procedure selected the score at
+rank 1901 in each of 12 scenarios and took the largest of these scores.
+The resulting direct cutoff was 1.268950.</p>
+<p><strong>Simultaneous coverage of all three contrasts.</strong> The
+equally weighted mean across the 12 library scenarios was 99.50%, with a
+minimum of 95.40%. Coverage in the M4 scenario outside the library was
+88.30%. The finite-library guarantee assumes exchangeability of a new
+history with calibration histories in the corresponding scenario and
+averages over repeated calibration. Monte Carlo standard errors below
+condition on the calibration sample and use percentage points. Stress
+tests reuse histories across mechanisms, so their sample sizes should
+not be added.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align:left;">
+Cell
+</th>
+<th style="text-align:left;">
+Model
+</th>
+<th style="text-align:left;">
+Law
+</th>
+<th style="text-align:left;">
+Scope
+</th>
+<th style="text-align:right;">
+N
+</th>
+<th style="text-align:left;">
+Coverage
+</th>
+<th style="text-align:left;">
+MCSE
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left;">
+C01
+</td>
+<td style="text-align:left;">
+M0
+</td>
+<td style="text-align:left;">
+Lognormal
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+100.00
+</td>
+<td style="text-align:left;">
+0.00
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C02
+</td>
+<td style="text-align:left;">
+M1
+</td>
+<td style="text-align:left;">
+Lognormal
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+99.45
+</td>
+<td style="text-align:left;">
+0.17
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C03
+</td>
+<td style="text-align:left;">
+M2
+</td>
+<td style="text-align:left;">
+Lognormal
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+100.00
+</td>
+<td style="text-align:left;">
+0.00
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C04
+</td>
+<td style="text-align:left;">
+M3
+</td>
+<td style="text-align:left;">
+Lognormal
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+100.00
+</td>
+<td style="text-align:left;">
+0.00
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C05
+</td>
+<td style="text-align:left;">
+M0
+</td>
+<td style="text-align:left;">
+Gamma
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+100.00
+</td>
+<td style="text-align:left;">
+0.00
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C06
+</td>
+<td style="text-align:left;">
+M1
+</td>
+<td style="text-align:left;">
+Gamma
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+99.15
+</td>
+<td style="text-align:left;">
+0.21
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C07
+</td>
+<td style="text-align:left;">
+M2
+</td>
+<td style="text-align:left;">
+Gamma
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+100.00
+</td>
+<td style="text-align:left;">
+0.00
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C08
+</td>
+<td style="text-align:left;">
+M3
+</td>
+<td style="text-align:left;">
+Gamma
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+100.00
+</td>
+<td style="text-align:left;">
+0.00
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C09
+</td>
+<td style="text-align:left;">
+M0
+</td>
+<td style="text-align:left;">
+Mixture
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+100.00
+</td>
+<td style="text-align:left;">
+0.00
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C10
+</td>
+<td style="text-align:left;">
+M1
+</td>
+<td style="text-align:left;">
+Mixture
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+95.40
+</td>
+<td style="text-align:left;">
+0.47
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C11
+</td>
+<td style="text-align:left;">
+M2
+</td>
+<td style="text-align:left;">
+Mixture
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+100.00
+</td>
+<td style="text-align:left;">
+0.00
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C12
+</td>
+<td style="text-align:left;">
+M3
+</td>
+<td style="text-align:left;">
+Mixture
+</td>
+<td style="text-align:left;">
+Library
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+100.00
+</td>
+<td style="text-align:left;">
+0.00
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+C13
+</td>
+<td style="text-align:left;">
+M4
+</td>
+<td style="text-align:left;">
+Lognormal
+</td>
+<td style="text-align:left;">
+Outside
+</td>
+<td style="text-align:right;">
+2000
+</td>
+<td style="text-align:left;">
+88.30
+</td>
+<td style="text-align:left;">
+0.72
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div id="retrospective-temporal-validation" class="section level2">
+<h2>Retrospective temporal validation</h2>
+<p>The 15 eligible splits contained 59 training records counted across
+splits. Selecting one lead split per endpoint yielded 11 distinct
+endpoints. Training data appeared in earlier reports for 5 endpoints and
+in the same report as the target for 6 endpoints. Method development had
+already used the relevant HOPE-B and GENEr8-1 endpoints. No split had a
+documented prospective calendar lock. Use the term <em>retrospective
+temporal validation</em> and distinguish earlier publications from visit
+truncation within a single report.</p>
+<p>The maximum absolute difference in independently estimated weights
+was 2.29e-09. The audit recomputed 72 score rows across four splits,
+nine strategies and two sample size definitions. The largest absolute
+difference in continuous ranked probability score (CRPS) was
+7.78e-13.</p>
+<p>The table uses the design sample size. For HOPE-B, the nominal cutoff
+was year 3 and the last training observation was at year 2. The design
+specified 50 participants, and the year 5 report included 48. The stable
+model had a lower CRPS than the primary strategy for this endpoint. The
+year 7 to year 5 ratio is a model projection. A mean observed at a
+single visit does not directly validate this ratio.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align:left;">
+Group
+</th>
+<th style="text-align:left;">
+Strategy
+</th>
+<th style="text-align:left;">
+Observed
+</th>
+<th style="text-align:left;">
+Median
+</th>
+<th style="text-align:left;">
+95% interval
+</th>
+<th style="text-align:left;">
+Absolute error
+</th>
+<th style="text-align:left;">
+CRPS
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left;">
+HOPE-B | Year 5 | IU/dL | Design n = 50, reported n = 48
+</td>
+<td style="text-align:left;">
+Primary
+</td>
+<td style="text-align:left;">
+36.10
+</td>
+<td style="text-align:left;">
+32.47
+</td>
+<td style="text-align:left;">
+13.72 to 48.80
+</td>
+<td style="text-align:left;">
+3.63
+</td>
+<td style="text-align:left;">
+2.758
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+HOPE-B | Year 5 | IU/dL | Design n = 50, reported n = 48
+</td>
+<td style="text-align:left;">
+Equal
+</td>
+<td style="text-align:left;">
+36.10
+</td>
+<td style="text-align:left;">
+29.17
+</td>
+<td style="text-align:left;">
+12.54 to 51.77
+</td>
+<td style="text-align:left;">
+6.93
+</td>
+<td style="text-align:left;">
+3.994
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+HOPE-B | Year 5 | IU/dL | Design n = 50, reported n = 48
+</td>
+<td style="text-align:left;">
+Stable
+</td>
+<td style="text-align:left;">
+36.10
+</td>
+<td style="text-align:left;">
+38.68
+</td>
+<td style="text-align:left;">
+31.57 to 47.08
+</td>
+<td style="text-align:left;">
+2.58
+</td>
+<td style="text-align:left;">
+1.578
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+HOPE-B | Year 5 | IU/dL | Design n = 50, reported n = 48
+</td>
+<td style="text-align:left;">
+Omit M4
+</td>
+<td style="text-align:left;">
+36.10
+</td>
+<td style="text-align:left;">
+33.13
+</td>
+<td style="text-align:left;">
+17.62 to 45.30
+</td>
+<td style="text-align:left;">
+2.97
+</td>
+<td style="text-align:left;">
+2.407
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+ALTA | Year 3 | % normal | Design n = 5, reported n = 5
+</td>
+<td style="text-align:left;">
+Primary
+</td>
+<td style="text-align:left;">
+25.46
+</td>
+<td style="text-align:left;">
+20.24
+</td>
+<td style="text-align:left;">
+5.76 to 69.86
+</td>
+<td style="text-align:left;">
+5.22
+</td>
+<td style="text-align:left;">
+3.743
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+ALTA | Year 3 | % normal | Design n = 5, reported n = 5
+</td>
+<td style="text-align:left;">
+Equal
+</td>
+<td style="text-align:left;">
+25.46
+</td>
+<td style="text-align:left;">
+20.24
+</td>
+<td style="text-align:left;">
+5.76 to 69.86
+</td>
+<td style="text-align:left;">
+5.22
+</td>
+<td style="text-align:left;">
+3.743
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+ALTA | Year 3 | % normal | Design n = 5, reported n = 5
+</td>
+<td style="text-align:left;">
+Stable
+</td>
+<td style="text-align:left;">
+25.46
+</td>
+<td style="text-align:left;">
+25.34
+</td>
+<td style="text-align:left;">
+8.28 to 79.92
+</td>
+<td style="text-align:left;">
+0.12
+</td>
+<td style="text-align:left;">
+3.259
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+ALTA | Year 3 | % normal | Design n = 5, reported n = 5
+</td>
+<td style="text-align:left;">
+Omit M4
+</td>
+<td style="text-align:left;">
+25.46
+</td>
+<td style="text-align:left;">
+20.03
+</td>
+<td style="text-align:left;">
+5.68 to 64.83
+</td>
+<td style="text-align:left;">
+5.43
+</td>
+<td style="text-align:left;">
+3.727
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+ALTA | Year 5 | % normal | Design n = 5, reported n = 4
+</td>
+<td style="text-align:left;">
+Primary
+</td>
+<td style="text-align:left;">
+23.55
+</td>
+<td style="text-align:left;">
+18.75
+</td>
+<td style="text-align:left;">
+3.18 to 88.89
+</td>
+<td style="text-align:left;">
+4.80
+</td>
+<td style="text-align:left;">
+4.242
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+ALTA | Year 5 | % normal | Design n = 5, reported n = 4
+</td>
+<td style="text-align:left;">
+Equal
+</td>
+<td style="text-align:left;">
+23.55
+</td>
+<td style="text-align:left;">
+18.75
+</td>
+<td style="text-align:left;">
+3.18 to 88.89
+</td>
+<td style="text-align:left;">
+4.80
+</td>
+<td style="text-align:left;">
+4.242
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+ALTA | Year 5 | % normal | Design n = 5, reported n = 4
+</td>
+<td style="text-align:left;">
+Stable
+</td>
+<td style="text-align:left;">
+23.55
+</td>
+<td style="text-align:left;">
+26.78
+</td>
+<td style="text-align:left;">
+6.45 to 99.00
+</td>
+<td style="text-align:left;">
+3.23
+</td>
+<td style="text-align:left;">
+4.445
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+ALTA | Year 5 | % normal | Design n = 5, reported n = 4
+</td>
+<td style="text-align:left;">
+Omit M4
+</td>
+<td style="text-align:left;">
+23.55
+</td>
+<td style="text-align:left;">
+18.59
+</td>
+<td style="text-align:left;">
+3.27 to 76.90
+</td>
+<td style="text-align:left;">
+4.96
+</td>
+<td style="text-align:left;">
+4.068
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div id="exhibits-and-replay-scope" class="section level2">
+<h2>Exhibits and replay scope</h2>
+<p>The main text includes three tables and three figures. The supplement
+includes 23 tables and six figures. The audit compared table and
+plotting data as CSV files and Word document bodies as XML. TIFF and PNG
+sets are required. SVG export is optional. When both runs produced SVG
+files, the audit compares their hashes. EPS comparisons excluded the
+creation date. The audit compared layout files without rerunning the
+external alignment tool.</p>
+<p>Each production PDF has two checks. The first compares the original
+bytes with the Stage 24 manifest. The second compares the original and
+regenerated single-page figures at 180 dpi. Matching pixels do not
+establish file identity or explain a checksum mismatch. A checksum
+mismatch keeps the production manifest check open. NO_RENDERER and
+RENDER_ERROR mean the page comparison could not be completed.</p>
+<p>Stages 02 through 09 ran sequentially from the frozen Stage 01 files
+and extraction workbooks. The other notebooks read their own frozen
+inputs in separate directories. Stages 18 and 19 used the R helper
+preserved in the Stage 18A output directory. Stage 23A regenerated
+simulation histories. Independent calculations used the resulting fit
+summaries. Stage 24 used the approved v3 notebook. The table counts byte
+comparisons. After verifying input links, the audit records integer and
+double storage differences separately when values and attributes agree
+exactly. The early object comparison lists affected fields and the first
+five unresolved paths per object. The detailed checks below cover
+additional content comparisons.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align:left;">
+stage
+</th>
+<th style="text-align:right;">
+files
+</th>
+<th style="text-align:right;">
+identical
+</th>
+<th style="text-align:right;">
+extra
+</th>
+<th style="text-align:right;">
+unresolved
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left;">
+02
+</td>
+<td style="text-align:right;">
+14
+</td>
+<td style="text-align:right;">
+14
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+03
+</td>
+<td style="text-align:right;">
+19
+</td>
+<td style="text-align:right;">
+19
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+04
+</td>
+<td style="text-align:right;">
+34
+</td>
+<td style="text-align:right;">
+33
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+05
+</td>
+<td style="text-align:right;">
+30
+</td>
+<td style="text-align:right;">
+29
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+05A
+</td>
+<td style="text-align:right;">
+14
+</td>
+<td style="text-align:right;">
+13
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06
+</td>
+<td style="text-align:right;">
+21
+</td>
+<td style="text-align:right;">
+20
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06A
+</td>
+<td style="text-align:right;">
+29
+</td>
+<td style="text-align:right;">
+28
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+07
+</td>
+<td style="text-align:right;">
+20
+</td>
+<td style="text-align:right;">
+19
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08
+</td>
+<td style="text-align:right;">
+19
+</td>
+<td style="text-align:right;">
+18
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08A
+</td>
+<td style="text-align:right;">
+19
+</td>
+<td style="text-align:right;">
+18
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+09
+</td>
+<td style="text-align:right;">
+19
+</td>
+<td style="text-align:right;">
+18
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+18A
+</td>
+<td style="text-align:right;">
+20
+</td>
+<td style="text-align:right;">
+20
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+18
+</td>
+<td style="text-align:right;">
+21
+</td>
+<td style="text-align:right;">
+21
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+19
+</td>
+<td style="text-align:right;">
+33
+</td>
+<td style="text-align:right;">
+33
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+23A
+</td>
+<td style="text-align:right;">
+21
+</td>
+<td style="text-align:right;">
+21
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+23B
+</td>
+<td style="text-align:right;">
+10
+</td>
+<td style="text-align:right;">
+10
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+24A
+</td>
+<td style="text-align:right;">
+3
+</td>
+<td style="text-align:right;">
+3
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+24
+</td>
+<td style="text-align:right;">
+101
+</td>
+<td style="text-align:right;">
+101
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:right;">
+0
+</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th style="text-align:left;">
+format
+</th>
+<th style="text-align:right;">
+original
+</th>
+<th style="text-align:right;">
+replay
+</th>
+<th style="text-align:right;">
+exact
+</th>
+<th style="text-align:left;">
+optional
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left;">
+tiff
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+png
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+svg
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:right;">
+0
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th style="text-align:left;">
+stage
+</th>
+<th style="text-align:left;">
+field
+</th>
+<th style="text-align:left;">
+target
+</th>
+<th style="text-align:left;">
+verified
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left;">
+04
+</td>
+<td style="text-align:left;">
+code_sha256
+</td>
+<td style="text-align:left;">
+04_data_quality_audit.Rmd
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+05
+</td>
+<td style="text-align:left;">
+input_sha256
+</td>
+<td style="text-align:left;">
+data/interim/04_quality_audit/v1/audited.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+05
+</td>
+<td style="text-align:left;">
+code_sha256
+</td>
+<td style="text-align:left;">
+05_descriptive_analysis.Rmd
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+05A
+</td>
+<td style="text-align:left;">
+stage04_sha256
+</td>
+<td style="text-align:left;">
+data/interim/04_quality_audit/v1/audited.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+05A
+</td>
+<td style="text-align:left;">
+stage05_sha256
+</td>
+<td style="text-align:left;">
+data/interim/05_descriptive/v1/descriptive.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+05A
+</td>
+<td style="text-align:left;">
+code_sha256
+</td>
+<td style="text-align:left;">
+05A_source_adjudication.Rmd
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06
+</td>
+<td style="text-align:left;">
+stage05a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/05A_source_adjudication/v1/adjudicated.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06
+</td>
+<td style="text-align:left;">
+stage04_sha256
+</td>
+<td style="text-align:left;">
+data/interim/04_quality_audit/v1/audited.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06
+</td>
+<td style="text-align:left;">
+code_sha256
+</td>
+<td style="text-align:left;">
+06_assay_discrepancy.Rmd
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06A
+</td>
+<td style="text-align:left;">
+stage04_sha256
+</td>
+<td style="text-align:left;">
+data/interim/04_quality_audit/v1/audited.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06A
+</td>
+<td style="text-align:left;">
+stage05a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/05A_source_adjudication/v1/adjudicated.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06A
+</td>
+<td style="text-align:left;">
+stage06_sha256
+</td>
+<td style="text-align:left;">
+data/interim/06_assay_discrepancy/v1/assay_discrepancy.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06A
+</td>
+<td style="text-align:left;">
+code_sha256
+</td>
+<td style="text-align:left;">
+06A_validation_cohort_review.Rmd
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+07
+</td>
+<td style="text-align:left;">
+stage04_sha256
+</td>
+<td style="text-align:left;">
+data/interim/04_quality_audit/v1/audited.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+07
+</td>
+<td style="text-align:left;">
+stage05a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/05A_source_adjudication/v1/adjudicated.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+07
+</td>
+<td style="text-align:left;">
+stage06_sha256
+</td>
+<td style="text-align:left;">
+data/interim/06_assay_discrepancy/v1/assay_discrepancy.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+07
+</td>
+<td style="text-align:left;">
+stage06a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/06A_validation_cohort_review/v1/cohort_review.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+07
+</td>
+<td style="text-align:left;">
+code_sha256
+</td>
+<td style="text-align:left;">
+07_distribution_reconstruction.Rmd
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08
+</td>
+<td style="text-align:left;">
+stage04_sha256
+</td>
+<td style="text-align:left;">
+data/interim/04_quality_audit/v1/audited.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08
+</td>
+<td style="text-align:left;">
+stage05a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/05A_source_adjudication/v1/adjudicated.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08
+</td>
+<td style="text-align:left;">
+stage06a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/06A_validation_cohort_review/v1/cohort_review.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08
+</td>
+<td style="text-align:left;">
+stage07_sha256
+</td>
+<td style="text-align:left;">
+data/interim/07_distribution_reconstruction/v1/distribution_reconstruction.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08
+</td>
+<td style="text-align:left;">
+code_sha256
+</td>
+<td style="text-align:left;">
+08_partial_identification.Rmd
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08A
+</td>
+<td style="text-align:left;">
+stage04_sha256
+</td>
+<td style="text-align:left;">
+data/interim/04_quality_audit/v1/audited.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08A
+</td>
+<td style="text-align:left;">
+stage05a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/05A_source_adjudication/v1/adjudicated.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08A
+</td>
+<td style="text-align:left;">
+stage06a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/06A_validation_cohort_review/v1/cohort_review.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08A
+</td>
+<td style="text-align:left;">
+stage07_sha256
+</td>
+<td style="text-align:left;">
+data/interim/07_distribution_reconstruction/v1/distribution_reconstruction.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08A
+</td>
+<td style="text-align:left;">
+stage08_sha256
+</td>
+<td style="text-align:left;">
+data/interim/08_partial_identification/v1/partial_identification.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08A
+</td>
+<td style="text-align:left;">
+code_sha256
+</td>
+<td style="text-align:left;">
+08A_longitudinal_cohort_review.Rmd
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+09
+</td>
+<td style="text-align:left;">
+stage04_sha256
+</td>
+<td style="text-align:left;">
+data/interim/04_quality_audit/v1/audited.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+09
+</td>
+<td style="text-align:left;">
+stage05a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/05A_source_adjudication/v1/adjudicated.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+09
+</td>
+<td style="text-align:left;">
+stage06_sha256
+</td>
+<td style="text-align:left;">
+data/interim/06_assay_discrepancy/v1/assay_discrepancy.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+09
+</td>
+<td style="text-align:left;">
+stage06a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/06A_validation_cohort_review/v1/cohort_review.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+09
+</td>
+<td style="text-align:left;">
+stage07_sha256
+</td>
+<td style="text-align:left;">
+data/interim/07_distribution_reconstruction/v1/distribution_reconstruction.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+09
+</td>
+<td style="text-align:left;">
+stage08_sha256
+</td>
+<td style="text-align:left;">
+data/interim/08_partial_identification/v1/partial_identification.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+09
+</td>
+<td style="text-align:left;">
+stage08a_sha256
+</td>
+<td style="text-align:left;">
+data/interim/08A_longitudinal_cohort_review/v1/longitudinal_review.rds
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+</tr>
+</tbody>
+</table>
+<table>
+<thead>
+<tr>
+<th style="text-align:left;">
+stage
+</th>
+<th style="text-align:left;">
+file
+</th>
+<th style="text-align:left;">
+exact
+</th>
+<th style="text-align:left;">
+verified
+</th>
+<th style="text-align:left;">
+storage_only
+</th>
+<th style="text-align:left;">
+unresolved
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left;">
+04
+</td>
+<td style="text-align:left;">
+audited.rds
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+<td style="text-align:left;">
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+05
+</td>
+<td style="text-align:left;">
+descriptive.rds
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+<td style="text-align:left;">
+object/input_manifest/cutoff | object/input_manifest/target |
+object/input_manifest/threshold |
+object/input_manifest/minimum_early_visits |
+object/observed_means/cutoff | object/observed_means/target
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+05A
+</td>
+<td style="text-align:left;">
+adjudicated.rds
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+<td style="text-align:left;">
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06
+</td>
+<td style="text-align:left;">
+assay_discrepancy.rds
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+<td style="text-align:left;">
+object/input_manifest/cutoff_year | object/input_manifest/min_n
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+06A
+</td>
+<td style="text-align:left;">
+cohort_review.rds
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+<td style="text-align:left;">
+object/input_manifest/minimum_visits | object/time_screen/minimum
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+07
+</td>
+<td style="text-align:left;">
+distribution_reconstruction.rds
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+<td style="text-align:left;">
+object/input_manifest/primary_cut | object/input_manifest/low_upper |
+object/mixture_sensitivity/cut
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08
+</td>
+<td style="text-align:left;">
+partial_identification.rds
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+<td style="text-align:left;">
+object/input_manifest/primary_cut | object/input_manifest/grid_size
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+08A
+</td>
+<td style="text-align:left;">
+longitudinal_review.rds
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+<td style="text-align:left;">
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+09
+</td>
+<td style="text-align:left;">
+aggregate_likelihood.rds
+</td>
+<td style="text-align:left;">
+FALSE
+</td>
+<td style="text-align:left;">
+TRUE
+</td>
+<td style="text-align:left;">
+object/input_manifest/primary_cut
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+</tbody>
+</table>
+<p>File identity and content verification are separate. For changed
+input manifests, the audit checks each changed field against the files
+from both runs. After reconciling verified input hashes, upstream R
+objects must agree in structure, attributes and values. Unclassed
+integer and double vectors with equal values and matching attributes
+qualify as equivalent at zero tolerance. Changes to analysis settings
+require review. See manifest_field_differences.csv and
+replay_exceptions.csv.</p>
+<p>Original code hashes absent in Stages 04 through 08A: 8 among
+compared differences. A missing historical hash stays missing. The audit
+checks the replayed notebook against the frozen copy and compares the
+saved analysis objects. This establishes reproducibility from the freeze
+without certifying which code ran before the freeze.</p>
+</div>
+<div id="detailed-checks" class="section level2">
+<h2>Detailed checks</h2>
+<p>The default absolute tolerance was 1e-8 for numerical comparisons and
+1e-10 for structural endpoints. File comparisons used SHA-256. Each
+value of n counts the objects in one check. Counts overlap across
+checks.</p>
+<table>
+<thead>
+<tr>
+<th style="text-align:left;">
+domain
+</th>
+<th style="text-align:left;">
+item
+</th>
+<th style="text-align:right;">
+n
+</th>
+<th style="text-align:left;">
+status
+</th>
+<th style="text-align:left;">
+detail
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:left;">
+Release
+</td>
+<td style="text-align:left;">
+Release file digests
+</td>
+<td style="text-align:right;">
+951
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Release
+</td>
+<td style="text-align:left;">
+Unique snapshot paths and sizes
+</td>
+<td style="text-align:right;">
+937
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Release
+</td>
+<td style="text-align:left;">
+Dependency file links
+</td>
+<td style="text-align:right;">
+1173
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Release
+</td>
+<td style="text-align:left;">
+Embedded design manifest
+</td>
+<td style="text-align:right;">
+1
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+Internal manifest comparison, no historical checksum of the full Stage
+13 object.
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Release
+</td>
+<td style="text-align:left;">
+Local working tree against snapshot
+</td>
+<td style="text-align:right;">
+937
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+0 differences
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Release
+</td>
+<td style="text-align:left;">
+Key results traced to file, row and field
+</td>
+<td style="text-align:right;">
+1086
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Sources
+</td>
+<td style="text-align:left;">
+Frozen source IDs and digests
+</td>
+<td style="text-align:right;">
+63
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Sources
+</td>
+<td style="text-align:left;">
+Original ZIP files
+</td>
+<td style="text-align:right;">
+2
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Sources
+</td>
+<td style="text-align:left;">
+ZIP members re-extracted against source IDs
+</td>
+<td style="text-align:right;">
+63
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Sources
+</td>
+<td style="text-align:left;">
+Evidence IDs and source membership
+</td>
+<td style="text-align:right;">
+857
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Sources
+</td>
+<td style="text-align:left;">
+One primary link per extracted record
+</td>
+<td style="text-align:right;">
+733
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Sources
+</td>
+<td style="text-align:left;">
+Registry fields after locator review
+</td>
+<td style="text-align:right;">
+291
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+247 measurements
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Models
+</td>
+<td style="text-align:left;">
+Saved sampler diagnostics
+</td>
+<td style="text-align:right;">
+112
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+No new posterior chains.
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Validation
+</td>
+<td style="text-align:left;">
+Training rows precede their own endpoints
+</td>
+<td style="text-align:right;">
+59
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Validation
+</td>
+<td style="text-align:left;">
+Blocked plan excluded and one lead per endpoint
+</td>
+<td style="text-align:right;">
+16
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Validation
+</td>
+<td style="text-align:left;">
+Inner training restrictions
+</td>
+<td style="text-align:right;">
+15
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Validation
+</td>
+<td style="text-align:left;">
+Stacking weights from permitted fold
+</td>
+<td style="text-align:right;">
+75
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+Maximum absolute weight difference 2.29e-09
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Validation
+</td>
+<td style="text-align:left;">
+Reported-mean scoring rows
+</td>
+<td style="text-align:right;">
+72
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+Largest CRPS discrepancy 7.78e-13
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Validation
+</td>
+<td style="text-align:left;">
+FVIII held-product predictions
+</td>
+<td style="text-align:right;">
+11
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Validation
+</td>
+<td style="text-align:left;">
+Earlier visits in rolling calibration
+</td>
+<td style="text-align:right;">
+23
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Simulation
+</td>
+<td style="text-align:left;">
+Disjoint seeded streams
+</td>
+<td style="text-align:right;">
+25
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Theory
+</td>
+<td style="text-align:left;">
+Sharp scalar endpoints by corner enumeration
+</td>
+<td style="text-align:right;">
+45
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+Maximum log-scale difference 5.11e-15
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Theory
+</td>
+<td style="text-align:left;">
+Signed contrast LP comparisons
+</td>
+<td style="text-align:right;">
+500
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+Maximum absolute difference 1.27e-11
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Simulation
+</td>
+<td style="text-align:left;">
+Calibration ranks and cutoffs
+</td>
+<td style="text-align:right;">
+12
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Simulation
+</td>
+<td style="text-align:left;">
+Independent calculations for reference
+</td>
+<td style="text-align:right;">
+51
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+Largest difference 1.42e-14
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Simulation
+</td>
+<td style="text-align:left;">
+Independent calculations for performance
+</td>
+<td style="text-align:right;">
+1755
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+Largest difference 5.15e-14
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Simulation
+</td>
+<td style="text-align:left;">
+Independent calculations for stress
+</td>
+<td style="text-align:right;">
+507
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+Largest difference 2.49e-13
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Replay
+</td>
+<td style="text-align:left;">
+Selected files from isolated notebook runs
+</td>
+<td style="text-align:right;">
+447
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+18 notebooks. See replay_exceptions.csv and early_object_comparison.csv.
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Replay
+</td>
+<td style="text-align:left;">
+Rebuilt freeze inventory
+</td>
+<td style="text-align:right;">
+951
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+See release_replay_differences.csv for session and reader checks.
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Production manifests and approved v3 source
+</td>
+<td style="text-align:right;">
+2
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Trace to release sources
+</td>
+<td style="text-align:right;">
+54
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Trace to release additional_sources
+</td>
+<td style="text-align:right;">
+4
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Main and supplementary table files
+</td>
+<td style="text-align:right;">
+26
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Nine TIFF and PNG sets with optional SVG
+</td>
+<td style="text-align:right;">
+18
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+SVG counts in production and replay: 0 9
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Word document bodies and captions
+</td>
+<td style="text-align:right;">
+3
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+EPS excluding creation date
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Rendered PDF pages at 180 dpi
+</td>
+<td style="text-align:right;">
+9
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Theory
+</td>
+<td style="text-align:left;">
+Path feasibility by possible jump location
+</td>
+<td style="text-align:right;">
+745
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Clinical ratio limits against reference quantiles
+</td>
+<td style="text-align:right;">
+75
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Table 1 adjusted widths and reductions
+</td>
+<td style="text-align:right;">
+5
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Table 2 simultaneous coverage and MCSE
+</td>
+<td style="text-align:right;">
+39
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+<tr>
+<td style="text-align:left;">
+Exhibits
+</td>
+<td style="text-align:left;">
+Table 3 displayed predictions and scores
+</td>
+<td style="text-align:right;">
+12
+</td>
+<td style="text-align:left;">
+PASS
+</td>
+<td style="text-align:left;">
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<div id="reproduction-instructions" class="section level2">
+<h2>Reproduction instructions</h2>
+<p>Keep all working notebooks in the project root alongside
+<code>data/</code> and <code>results/</code>. Stage 25 uses the root
+copy first and records each mapping in <code>notebook_paths.csv</code>.
+Isolated replays retain the paths recorded in the frozen snapshot. Stage
+25 accepts the approved v3 source under the new filename and the bundled
+version with the updated output name. If matching production files are
+missing, knit Stage 24 first. Start a clean R session at the project
+root and run the command below. The full audit requires the original
+archives, the v1.0 snapshot, the corresponding working files, R
+dependencies and Pandoc. Page comparisons use Poppler’s
+<code>pdftoppm</code> or the R package <code>pdftools</code>. Each
+default run uses a fresh temporary directory and writes separate records
+under <code>results/25_reproducibility/v1.0</code>. Differences in
+fonts, software versions or file metadata across platforms affect strict
+file hashes.</p>
+<pre class="r"><code>rmarkdown::render(&quot;25_reproducibility.Rmd&quot;)</code></pre>
+<pre><code>## Release 81a33ce98fa371b68515b8c272e4cb51cb621412f92044a1cc1881b57b70eff7
+## Stage 24 v3 706d797e9016f74f1754aec06df3807b71214354b8bfa260abee7e618fa7bdc2
+## Stage 25 2cde906c9c25a60e8461ba5d5aedeca8f679efdf1553ace70b5086d8c792960b
+## Comparison uses staged replay outputs TRUE</code></pre>
+<pre><code>## R version 4.5.1 (2025-06-13) 
+##  aarch64-apple-darwin20</code></pre>
+</div>
+
+
+
+<!-- code folding -->
+
+
+
+</body>
+</html>
