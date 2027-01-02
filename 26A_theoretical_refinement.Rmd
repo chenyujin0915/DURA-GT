@@ -1,0 +1,561 @@
+---
+title: "DURA-GT | Shared histories and simultaneous bounds"
+subtitle: "Stage 26A • Post-freeze methods extension • Analysis v1.0"
+output:
+  html_document:
+    self_contained: true
+    theme: null
+    highlight: null
+    mathjax: null
+    toc: true
+params:
+  checks: 500
+  repetitions: 20000
+  seed: 260107
+---
+
+<style>
+body{font:16px/1.55 system-ui,sans-serif;color:#193447;max-width:1060px;margin:auto;padding:24px}
+h1,h2,h3,a{color:#00685f;line-height:1.24}h2{margin-top:36px;border-top:1px solid #c9d8de;padding-top:20px}
+table{border-collapse:collapse;font-size:14px;display:block;overflow:auto;font-variant-numeric:tabular-nums}
+td,th{padding:7px 11px;border-bottom:1px solid #d0dce0}th{background:#e4f2ef}
+blockquote,pre{background:#eef6f6;border-left:4px solid #087b74;margin:16px 0;padding:12px 18px;overflow:auto}
+img{max-width:100%}#TOC{font-size:14px}.subtitle{font-weight:500;color:#557281}
+</style>
+
+```{r setup,include=FALSE}
+# Knit at the Analysis Process root or next to the portable input.
+# Required packages: rmarkdown, knitr, digest, lpSolve, matrixStats.
+knitr::opts_chunk$set(echo=FALSE,warning=TRUE,message=FALSE,fig.width=10,fig.height=5)
+if (!exists("params")) params <- rmarkdown::yaml_front_matter("26A_theoretical_refinement.Rmd")$params
+stopifnot(params$checks >= 1, params$repetitions >= 1000)
+root <- normalizePath(getwd(),winslash="/")
+out <- file.path(root,"results","26A_theoretical_refinement")
+dir.create(out,showWarnings=FALSE,recursive=TRUE)
+sha <- function(f) digest::digest(file=f,algo="sha256")
+bind <- function(x) { z <- do.call(rbind,x); rownames(z) <- NULL; z }
+tab <- function(x,d=4) knitr::kable(x,digits=d,row.names=FALSE)
+cfg <- params
+input <- file.path(root,"26A_reference_input.rds")
+# Replay only the setup and reference chunks from a verified Stage 23A.
+# Redirect all writes, including regenerated caches, to a temporary directory.
+recover <- function() {
+  sub <- file.path("data","interim","23A_theoretical_extension","v1")
+  candidates <- c(file.path(root,"data","release","v1.0","snapshot"),root)
+  src <- candidates[file.exists(file.path(candidates,sub,"extension.rds"))][1]
+  if(is.na(src)) stop("Use the project root or place 26A_reference_input.rds beside this notebook.")
+  d <- file.path(src,sub)
+  sums <- readLines(file.path(d,"SHA256SUMS"))
+  x <- file.path(d,"extension.rds")
+  stopifnot(sha(x)==substr(sums[match("extension.rds",substring(sums,67))],1,64))
+  ext <- readRDS(x)
+  book <- file.path(src,c("Rmd","."),"23A_theoretical_extension.Rmd")
+  book <- book[file.exists(book)][1]
+  expected <- subset(ext$tables$inputs,basename(path)==basename(book))$sha256
+  stopifnot(length(expected)==1,sha(book)==expected)
+  code <- readLines(book,warn=FALSE)
+  chunk <- function(name) {
+    k <- which(startsWith(code,paste0("```{r ",name,",")))
+    stopifnot(length(k)==1)
+    code[(k+1):(min(which(seq_along(code)>k & code=="```"))-1)]
+  }
+  z <- new.env(parent=globalenv())
+  z$params <- ext$config
+  z$params$workers <- 1L
+  z$book <- book
+  z$tmp <- tempfile("stage26A")
+  dir.create(z$tmp)
+  on.exit(unlink(z$tmp,recursive=TRUE),add=TRUE)
+  a <- chunk("setup")
+  a <- a[match("book <- normalizePath(book,winslash=\"/\",mustWork=TRUE)",a):length(a)]
+  a[startsWith(a,"out <-")] <- "out <- tmp"
+  stopifnot(any(a=="out <- tmp"))
+  eval(parse(text=a,keep.source=FALSE),z)
+  cache_files <- list.files(file.path(root,sub,"cache"),pattern="[.]rds$",full.names=TRUE)
+  if(length(cache_files)) stopifnot(all(file.copy(cache_files,z$cache)))
+  before <- list.files(z$cache)
+  eval(parse(text=chunk("fresh-reference"),keep.source=FALSE),z)
+  stopifnot(identical(z$jobs$stream,ext$tables$jobs$stream))
+  tr <- t(vapply(z$jobs$i,function(i) log(z$engine$curve13(z$spec(i),z$g,z$years)),numeric(3)))
+  list(ext=ext,truth=tr,fits=z$fits,source_sha=sha(x),
+       rebuilt=length(setdiff(list.files(z$cache),before)))
+}
+if(file.exists(input)) {
+  if(file.exists(paste0(input,".sha256")))
+    stopifnot(sha(input)==readLines(paste0(input,".sha256"))[1])
+  dat <- readRDS(input)
+} else dat <- recover()
+e <- dat$ext
+tb <- e$tables
+jobs <- tb$jobs
+grid <- tb$grid
+W <- e$contrast
+years <- e$years
+dt <- diff(c(e$origin,years))
+m <- length(dt)
+rules <- tb$rules
+G <- sum(!grid$off_grid)
+cal <- which(jobs$phase=="calibration")
+ev <- which(jobs$phase=="evaluation")
+n <- e$config$calibration
+alpha <- e$config$alpha
+beta <- e$config$calibration_risk
+stopifnot(length(cal)==G,length(ev)==G+1,m==3,all(dt>0),
+          length(dat$fits)==nrow(jobs),!anyDuplicated(jobs$stream),
+          all(jobs$B[cal]==n),all(jobs$B[ev]==e$config$evaluation),
+          identical(jobs$cell[cal],grid$cell[!grid$off_grid]),
+          identical(jobs$cell[ev],grid$cell),all(is.finite(dat$truth)))
+RNGkind("L'Ecuyer-CMRG","Inversion","Rejection")
+set.seed(cfg$seed)
+```
+
+## 26A.1 | What linear contrasts identify
+
+For a positive reference b on a fixed grid, let log μ = log b + Hδ − C(z + q), where C is the cumulative sum matrix. The incremental losses satisfy 0 ≤ zᵢ ≤ R dᵢ. Each |δⱼ| ≤ uⱼ. All choices are jointly available. Write K = −log J ≥ 0. Compare the one-jump set Q = ∪ᵢ[0,K]eᵢ with the divisible budget D = {q ≥ 0 : Σqᵢ ≤ K}.
+
+**Proposition 1.** For fixed b, the convex hull of the one-jump log paths equals the divisible-budget log paths. Every signed scalar contrast has the same full range under both models.
+
+**Proof.** If K = 0 both jump sets contain zero alone. Otherwise any q in D is a mixture of the vertices Keᵢ with weights qᵢ/K and zero with the remaining weight. Conversely D is convex and contains Q. Convexification commutes with the affine map and the addition of the convex shift and rate sets. Linear extrema agree. For each jump position the scalar image is an interval containing the unperturbed contrast. Their union is the whole interval between the extreme endpoints. This argument applies on the log scale.
+
+**Proposition 2.** Fix b and δ. Difference log b + Hδ − log μ starting from zero to obtain increments x. A one-jump path requires x ≥ 0, at most one positive excess (xᵢ − R dᵢ)₊, and maximum excess at most K. A divisible path requires x ≥ 0 and total excess at most K.
+
+**Proof.** Each excess is a lower bound on the required jump at that position. Setting zᵢ = min(xᵢ,R dᵢ) attains all these lower bounds at once. For two or more intervals and K > 0, allocate K/2 above the rate cap in two intervals. The resulting path belongs to D alone, yet passes every scalar contrast check. Unknown δ requires a common feasible shift across all visits.
+
+**Rate sensitivity.** For nonnegative x the smallest admissible one-jump rate is the maximum of zero, the second-largest xᵢ/dᵢ and the largest (xᵢ−K)/dᵢ. The first rate constraint permits at most one excess and the second caps its size. Ties count separately. This yields a direct check of the rate assumption.
+
+```{r paths}
+one <- function(x,d,r,k,tol=1e-10) {
+  v <- pmax(x-r*d,0)
+  all(x >= -tol) && sum(v>tol)<=1L && max(v)<=k+tol
+}
+rmin <- function(x,d,k) max(0,sort(x/d,decreasing=TRUE)[2],(x-k)/d)
+K <- -log(min(rules$retention))
+R <- max(rules$rate)
+patterns <- expand.grid(rep(list(c(-.5,0,.25,.5,1,1.25)),m))
+paths <- bind(lapply(seq_len(nrow(rules)),function(i){
+  k <- -log(rules$retention[i])
+  r <- rules$rate[i]
+  mat <- sweep(as.matrix(patterns)*K,2,r*dt,"+")
+  bind(lapply(seq_len(nrow(mat)),function(j) {
+    x <- mat[j,]
+    valid <- one(x,dt,r,k)
+    enum <- any(vapply(seq_len(m),function(l)
+      all(x>=-1e-10 & x<=r*dt+k*(seq_len(m)==l)+1e-10),TRUE))
+    split <- all(x>=-1e-10) && sum(pmax(x-r*dt,0))<=k+1e-10
+    rate <- if(min(x)< -1e-10) Inf else rmin(x,dt,k)
+    stopifnot(valid==enum,valid==(rate<=r+1e-10),!valid || split)
+    data.frame(rule=rules$rule[i],case=j,one=valid,divisible=split,
+               split_only=split && !valid,min_rate=rate)
+  }))
+}))
+path_counts <- aggregate(cbind(one,divisible,split_only)~rule,paths,sum)
+stopifnot(sum(paths$split_only)>0)
+tab(path_counts)
+```
+
+The grid uses six deviations per interval around each rate cap. Counts describe designed configurations, without population weighting.
+
+## 26A.2 | Direct increments versus signed projections
+
+Let sᵢ = Σⱼ≥ᵢ wⱼ, A = Σⱼ uⱼ |(Hᵀw)ⱼ| and f(s) = R Σᵢ dᵢ(sᵢ)₊ + K maxᵢ(sᵢ)₊. Reversing the cumulative sum makes each loss coefficient −sᵢ. Choosing each rate endpoint and putting the jump on the most influential interval gives exact offsets [−A−f(s), A+f(−s)] about wᵀlog b.
+
+For visits a and b the tail weights equal one on (a,b] and zero elsewhere. The direct increment gives [−R(tᵦ−tₐ)−K−A, A]. Both derivations must match. A marginal box after common-offset removal has extra log width 2R(tₐ−t₀)+K, using the same reference radius.
+
+```{r increments}
+bounds <- function(w,d,r,k,a) {
+  s <- rev(cumsum(rev(w)))
+  A <- sum(abs(drop(crossprod(a$H,w)))*a$error)
+  f <- function(x) r*sum(d*pmax(x,0))+k*max(0,x)
+  c(-A-f(s),A+f(-s))
+}
+inc <- bind(lapply(seq_len(nrow(tb$structural)),function(i) {
+  b <- tb$structural[i,]
+  w <- W[b$pair,]
+  a <- e$assays[[b$assay]]
+  h <- subset(rules,rule==b$rule)
+  k <- -log(h$retention)
+  A <- sum(abs(a$H[which.max(w),]-a$H[which.min(w),])*a$error)
+  z <- c(-h$rate*diff(years[w!=0])-k-A,A)
+  data.frame(pair=b$pair,rule=b$rule,assay=b$assay,lower=z[1],upper=z[2],
+             error=max(abs(z-c(b$lo,b$hi)),abs(z-bounds(w,dt,h$rate,k,a))))
+}))
+net <- tb$decomposition
+net$identity <- 2*net$rate*dt[1]-log(net$retention)
+tab(net[c("rule","box_net","width_path","identity","net_reduction")])
+```
+
+## 26A.3 | Independent optimization check
+
+The LP variables are nonnegative rate losses, jump sizes and translated assay coefficients. One program uses a total jump budget. A second family places the entire allowance on each position in turn. Both optimize the original cumulative matrix objective.
+
+```{r lp}
+lp_range <- function(w,d,r,k,a,split=FALSE) {
+  p <- length(w)
+  C <- outer(seq_len(p),seq_len(p),">=")*1
+  M <- cbind(-C,-C,a$H)
+  cost <- drop(crossprod(M,w))
+  base <- sum(cost[2*p+seq_along(a$error)]*a$error)
+  mat <- diag(ncol(M))
+  if(split) mat <- rbind(mat,c(rep(0,p),rep(1,p),0*a$error))
+  run <- function(i) {
+    rhs <- c(r*d,if(split) rep(k,p) else k*(seq_len(p)==i),2*a$error)
+    if(split) rhs <- c(rhs,k)
+    vapply(c("min","max"),function(s) {
+      sol <- lpSolve::lp(s,cost,mat,rep("<=",length(rhs)),rhs)
+      stopifnot(sol$status==0)
+      sol$objval-base
+    },0)
+  }
+  if(split) return(run(1))
+  z <- vapply(seq_len(p),run,numeric(2))
+  c(min(z[1,]),max(z[2,]))
+}
+lp_test <- bind(lapply(seq_len(cfg$checks),function(i){
+  p <- sample(2:6,1)
+  d <- runif(p,.1,3)
+  w <- rnorm(p)
+  a <- list(H=cbind(1,cumsum(d)/sum(d),sample(0:1,p,TRUE)),error=runif(3,0,.3))
+  r <- if(i%%7==0) 0 else runif(1)
+  k <- if(i%%5==0) 0 else runif(1,0,1.5)
+  f <- bounds(w,d,r,k,a)
+  u <- lp_range(w,d,r,k,a)
+  v <- lp_range(w,d,r,k,a,TRUE)
+  data.frame(test=i,visits=p,one_error=max(abs(f-u)),split_error=max(abs(f-v)),
+             between=max(abs(u-v)))
+}))
+tab(data.frame(test=c("Direct increment","One jump LP","Divisible LP","LP versus LP"),
+               cases=c(nrow(inc),rep(nrow(lp_test),3)),
+               max_error=format(c(max(inc$error),sapply(lp_test[3:5],max)),scientific=TRUE,digits=4)))
+```
+
+## 26A.4 | Paired comparisons of three reference ratios
+
+Each history supplies log centers and positive marginal log SDs. For contrast w the scale is Σ|wᵢ| SDᵢ. The absolute contrast error divided by this scale gives the score. All procedures use identical within-cell calibration histories and the same independent evaluation histories. The off-grid M4 cell enters evaluation alone.
+
+Direct calibration ranks each history's largest score. Bonferroni ranks each contrast separately at 1−α/3. For each threshold we take the maximum over library cells. Exchangeability within each fixed cell gives marginal error at most α/3 for each Bonferroni contrast. A union bound then protects all three without independence. Level subtraction calibrates the largest standardized level error before differencing. The oracle sees the true generator.
+
+```{r paired}
+v <- diff(years)
+slope <- c(1/v[1],-sum(1/v),1/v[2])
+A4 <- rbind(W,Slope=slope)
+scores <- lapply(seq_len(nrow(jobs)),function(j) {
+  fit <- dat$fits[[j]]
+  stopifnot(nrow(fit)==jobs$B[j],ncol(fit)==2*m,all(is.finite(fit)))
+  err <- sweep(fit[,seq_len(m)],2,dat$truth[j,])
+  sd <- fit[,m+seq_len(m)]
+  stopifnot(all(sd>0))
+  sc <- sd%*%t(abs(A4))
+  z <- abs(err%*%t(A4))/sc
+  list(scale=sc,z=z,joint=matrixStats::rowMaxs(z[,1:3]),
+       level=matrixStats::rowMaxs(abs(err)/sd),four=matrixStats::rowMaxs(z))
+})
+k0 <- ceiling((n+1)*(1-alpha))
+kb <- ceiling((n+1)*(1-alpha/nrow(W)))
+kt <- 1+qbinom(1-beta/G,n,1-alpha)
+kc <- 1+qbinom(1-beta,n,1-alpha)
+stopifnot(kt==e$tolerance_rank,k0==e$calibration_rank,
+          max(k0,kb,kt,kc)<=n,k0<=kc,kc<=kt)
+ord <- function(x,k) sort(x,partial=k)[k]
+cuts <- bind(lapply(cal,function(j) {
+  y <- scores[[j]]
+  b <- apply(y$z[,1:3],2,ord,k=kb)
+  data.frame(cell=jobs$cell[j],Direct=ord(y$joint,k0),Level=ord(y$level,k0),
+             Common=ord(y$joint,kc),Adjusted=ord(y$joint,kt),
+             Four=ord(y$four,k0),Slope=ord(y$z[,4],k0),as.list(b))
+}))
+maxq <- vapply(cuts[-1],max,0)
+rep3 <- function(x) rep(unname(x),3)
+Q <- rbind(Direct=rep3(maxq["Direct"]),Bonferroni=maxq[rownames(W)],
+           Level=rep3(maxq["Level"]),Common=rep3(maxq["Common"]),
+           Adjusted=rep3(maxq["Adjusted"]))
+colnames(Q) <- rownames(W)
+tab(data.frame(method=rownames(Q),rank=c(k0,kb,k0,kc,kt),Q),6)
+scope <- ifelse(grid$off_grid,"M4","Library")
+paired <- list()
+rows <- list()
+srows <- list()
+for(i in seq_along(ev)) {
+  y <- scores[[ev[i]]]
+  cell <- grid$cell[i]
+  q <- Q
+  if(!grid$off_grid[i]) q <- rbind(q,Oracle=rep3(cuts$Direct[match(cell,cuts$cell)]))
+  hit <- function(q) matrixStats::rowMaxs(sweep(y$z[,1:3],2,q,"-"))<=0
+  base_hit <- hit(q[1,])
+  width <- function(q) 2*sweep(y$scale[,1:3],2,q,"*")
+  for(method in rownames(q)) {
+    ok <- hit(q[method,])
+    wid <- width(q[method,])
+    key <- paste(cell,method)
+    rows[[key]] <- data.frame(scope=scope[i],cell=cell,method=method,n=length(ok),
+       coverage=100*mean(ok),mcse=100*sd(ok)/sqrt(length(ok)),
+       as.list(colMeans(wid)),mean_width=mean(wid))
+    delta <- cbind(coverage_pp=100*(ok-base_hit),wid-width(q[1,]))
+    paired[[key]] <- data.frame(scope=scope[i],cell=cell,method=method,
+       metric=colnames(delta),difference=colMeans(delta),
+       mcse=apply(delta,2,sd)/sqrt(nrow(delta)),row.names=NULL)
+  }
+  # For slope derived from simultaneous pair intervals, propagate the two radii.
+  s <- y$scale[,4]
+  rad <- cbind(Standalone=s*maxq["Slope"],Four=s*maxq["Four"],
+               Propagated=maxq["Direct"]*(y$scale[,1]/v[1]+y$scale[,3]/v[2]))
+  for(method in colnames(rad)) {
+    ok <- y$z[,4] <= rad[,method]/s+1e-13
+    joint <- if(method=="Four") y$four<=maxq["Four"] else ok & base_hit
+    srows[[paste(cell,method)]] <- data.frame(scope=scope[i],cell=cell,method=method,
+       slope_coverage=100*mean(ok),four_coverage=100*mean(joint),slope_width=2*mean(rad[,method]))
+  }
+}
+cells <- bind(rows)
+pair_cells <- bind(paired)
+slope_cells <- bind(srows)
+pool <- function(x,keys,metrics) {
+  bind(lapply(split(x,interaction(x[keys],drop=TRUE)),function(a) {
+    data.frame(a[1,keys,drop=FALSE],as.list(colMeans(a[metrics])),
+               minimum=min(a[[metrics[1]]]))
+  }))
+}
+summary3 <- pool(cells,c("scope","method"),c("coverage",rownames(W),"mean_width"))
+summary4 <- pool(slope_cells,c("scope","method"),c("slope_coverage","four_coverage","slope_width"))
+pair_diff <- bind(lapply(split(pair_cells,interaction(pair_cells[c("scope","method","metric")],
+                                                     drop=TRUE)),function(a){
+  data.frame(a[1,c("scope","method","metric")],difference=mean(a$difference),
+             mcse=sqrt(sum(a$mcse^2))/nrow(a))
+}))
+tab(summary3,3)
+```
+
+Coverage and minimum denote simultaneous coverage (%) and its lowest cell estimate. Widths are mean reference log widths before structural shifts. The library weights each of 12 cells equally. The mean-width column averages all three contrasts. Paired differences subtract Direct. Monte Carlo standard errors condition on the realized calibration data. Zero observed errors in a cell do not imply perfect population coverage.
+
+```{r difference}
+tab(subset(pair_diff,method=="Bonferroni"),5)
+```
+
+## 26A.5 | A change in log slope
+
+Consider the later annual log change minus the earlier annual log change. For gaps h₁ and h₂ the weights are (1/h₁, −1/h₁−1/h₂, 1/h₂). The tails are (0, −1/h₁, 1/h₂). Both the intercept and a linear assay drift cancel because the weights annihilate constant and linear time. A jump affects at most one slope.
+
+> Exact structural offsets with affine log drift: [−R−K/h₂, R+K/h₁]. Separate shifts add A to each radius. The contrast measures a change in annual log slope, in inverse years.
+
+```{r second-difference}
+slope_bounds <- bind(lapply(names(e$assays),function(nm) {
+  a <- e$assays[[nm]]
+  bind(lapply(seq_len(nrow(rules)),function(i) {
+    k <- -log(rules$retention[i])
+    r <- rules$rate[i]
+    b <- bounds(slope,dt,r,k,a)
+    opt <- lp_range(slope,dt,r,k,a)
+    A <- sum(a$error*abs(drop(crossprod(a$H,slope))))
+    exact <- c(-r-k/v[2]-A,r+k/v[1]+A)
+    data.frame(assay=nm,rule=rules$rule[i],lower=b[1],upper=b[2],A=A,
+               error=max(abs(opt-b),abs(b-exact)))
+  }))
+}))
+tab(subset(slope_bounds,rule %in% c("combined","full_rate")),6)
+tab(summary4,4)
+```
+
+Standalone calibrates the slope in isolation. Its observed joint coverage with Direct is descriptive. Four recalibrates all four contrasts with a single maximum score. Propagated subtracts annualized pair intervals on the original event. For these weights the propagated radius equals the original cutoff times the slope scale. The normalized slope score is bounded by the maximum pair score by the triangle inequality. Thus adding this slope leaves the maximum score unchanged in exact arithmetic. This argument applies to the stated scale and does not cover arbitrary extra targets.
+
+## 26A.6 | A common tolerance cutoff
+
+Let qᵍ be the population (1−α) score quantile in fixed cell g, defined as the lower generalized inverse. Let g★ be a deterministic maximizer of those quantiles. Within each cell use IID scores under a fixed rule and evaluate an independent new history. For one deployed maximum T of cell order statistics at rank k,
+
+> Pr{minᵍ Fᵍ(T) < 1−α} = Pr{T < qᵍ★} ≤ Pr{Sᵍ★₍ₖ₎ < qᵍ★} ≤ Pr{Bin(n,1−α) ≥ k}.
+
+The count strictly below the population quantile has success probability at most 1−α, including ties. The worst population cell is fixed independently of calibration. No independence between cells is needed. Choose the smallest rank with upper tail ≤ β. A continuous worst cell separated above all other supports attains this bound, proving minimality among common-rank maximum rules over unrestricted score laws. Protecting each cell's own threshold simultaneously is a stronger objective. The original adjusted tolerance rule protects that objective with β/G.
+
+```{r tolerance}
+risk <- function(k) pbinom(k-1,n,1-alpha,lower.tail=FALSE)
+ranks <- data.frame(method=c("Direct","Common","Adjusted"),rank=c(k0,kc,kt),
+                    cutoff=Q[c("Direct","Common","Adjusted"),1],
+                    worst_risk=risk(c(k0,kc,kt)))
+tab(ranks,6)
+```
+
+The worst risk column refers to conditional coverage below target across repeated calibrations. Direct targets coverage averaged over calibration. Its rank serves a different purpose. The risk at the rank just below Common is `r round(risk(kc-1),6)`.
+
+### Independent calibration experiment
+
+Each replication draws the three nested order statistics from the exact uniform order-statistic spacing law. We transform quantiles under four score designs with 12 independent cells. Uniform cells have identical supports, a single separated cell has support [2,3] instead of [0,1], overlapping cells have lognormal scales, and the discrete design puts mass 0.95 at zero. Failure means the minimum population CDF at the realized common threshold falls below 0.95. The discrete quantile is zero, so failure is impossible for nonnegative cutoffs.
+
+```{r repeated}
+B <- as.integer(cfg$repetitions)
+ks <- ranks$rank
+stopifnot(all(diff(ks)>0))
+U <- matrix(0,B,G)
+sim <- list()
+for(j in seq_along(ks)) {
+  gap <- ks[j]-if(j==1) 0 else ks[j-1]
+  U <- U+(1-U)*matrix(rbeta(B*G,gap,n+1-ks[j]),B,G)
+  sig <- seq(.5,1.5,length.out=G)
+  failure <- list(Uniform=matrixStats::rowMaxs(U)<1-alpha,
+      Separated=U[,1]<1-alpha,
+      Overlap=matrixStats::rowMaxs(sweep(qnorm(U),2,log(sig),"+")) <
+        qnorm(1-alpha)+log(max(sig)),
+      Discrete=matrixStats::rowMaxs(1L*(U>1-alpha))<0)
+  for(nm in names(failure)) {
+    p <- mean(failure[[nm]])
+    theory <- switch(nm,Uniform=risk(ks[j])^G,Separated=risk(ks[j]),Discrete=0,
+       Overlap=prod(pbinom(ks[j]-1,n,pnorm(qnorm(1-alpha)+log(max(sig)/sig)),
+                       lower.tail=FALSE)))
+    sim[[paste(j,nm)]] <- data.frame(design=nm,method=ranks$method[j],replications=B,
+       failure=p,exact=theory,se=sqrt(theory*(1-theory)/B),
+       upper95=binom.test(sum(failure[[nm]]),B,alternative="less")$conf.int[2])
+  }
+}
+sim <- bind(sim)
+tab(sim,6)
+```
+
+Failure rates are proportions. The last column gives a one-sided 95% binomial upper limit. The simulation checks the order-statistic argument using synthetic scores. The paired DURA-GT evaluation above addresses performance under the frozen clinical simulation design. Neither guarantee extends to arbitrary off-grid data.
+
+## 26A.7 | Interpretation and reproducibility
+
+```{r audit,include=FALSE}
+# Match by cell and estimator, including the cell-specific oracle.
+old <- tb$reference
+map <- c(direct="Direct",level_box="Level",tolerance="Adjusted",oracle="Oracle")
+idx <- match(paste(old$cell,map[old$method]),paste(cells$cell,cells$method))
+stopifnot(!anyNA(idx),!anyDuplicated(idx))
+replay <- data.frame(cell=old$cell,method=old$method,
+                     gap_coverage=abs(old$simultaneous-cells$coverage[idx]),
+                     gap_width=abs(old$width-cells$Y7_Y5[idx]))
+oldcuts <- tb$calibration[match(cuts$cell,tb$calibration$cell),]
+frozen_gap <- max(abs(cuts$Direct-oldcuts$direct),abs(cuts$Adjusted-oldcuts$tolerance),
+                  abs(cuts$Level-oldcuts$level))
+four_gap <- max(vapply(scores,function(y) max(abs(y$joint-y$four)),0))
+core <- subset(summary3,scope=="Library")
+direct <- subset(core,method=="Direct")
+bonf <- subset(core,method=="Bonferroni")
+common <- subset(core,method=="Common")
+adjusted <- subset(core,method=="Adjusted")
+gain <- function(x,y) 100*(1-y/x)
+mechanism <- subset(summary3,method %in% c("Direct","Bonferroni","Common","Adjusted"))
+mechanism$path <- mechanism$Y7_Y5+R*dt[2]
+mechanism$box <- mechanism$path+2*R*dt[1]
+mechanism$saving <- mechanism$box-mechanism$path
+mechanism$percent <- gain(mechanism$box,mechanism$path)
+refrow <- subset(mechanism,method=="Direct" & scope=="Library")
+check <- function(name,observed,limit=1e-9)
+  data.frame(test=name,observed=observed,limit=limit,pass=is.finite(observed) & observed<=limit)
+audit <- bind(list(
+  check("Calibration thresholds",frozen_gap),
+  check("Cell coverage replay (pp)",max(replay$gap_coverage)),
+  check("Width replay",max(replay$gap_width)),
+  check("Original width reduction",abs(refrow$percent-subset(net,rule=="full_rate")$net_reduction)),
+  check("Width decomposition",max(abs(net$identity-net$box_net+net$width_path))),
+  check("Increment endpoints",max(inc$error)),
+  check("Single jump LP",max(lp_test$one_error),1e-7),
+  check("Divisible LP",max(lp_test$split_error),1e-7),
+  check("Two LP formulations",max(lp_test$between),1e-7),
+  check("Slope extrema",max(slope_bounds$error),1e-7),
+  check("Affine slope cancellation",max(subset(slope_bounds,assay!="separate")$A)),
+  check("All history score differences",four_gap),
+  check("Tolerance rank violations",sum(c(risk(kc)>beta,risk(kc-1)<=beta,
+       risk(kt)>beta/G,risk(kt-1)<=beta/G)),0),
+  check("Cutoff ordering violations",sum(diff(ranks$cutoff)<0),0),
+  check("Simulation deviations above six SE plus discreteness allowance",
+        sum(abs(sim$failure-sim$exact)>6*sim$se+2/B),0)))
+stopifnot(all(audit$pass))
+```
+
+The original Direct result is retained. Across three equally weighted contrasts, Bonferroni reduced mean reference width by `r round(gain(direct$mean_width,bonf$mean_width),2)`% in the library. Bonferroni permits a separate scale multiplier for each contrast. The Y10/Y5 interval widened by `r round(100*(bonf$Y10_Y5/direct$Y10_Y5-1),2)`%. The two shorter contrasts narrowed. This post-freeze comparison uses the previous evaluation histories. An independent comparison would be needed to evaluate a rule chosen after inspecting these results.
+
+The common tolerance threshold reduced mean reference width by `r round(gain(adjusted$mean_width,common$mean_width),3)`% relative to the adjusted tolerance threshold. Its guarantee addresses a single deployed cutoff. Observed worst-cell coverage and repeated-calibration confidence are distinct quantities.
+
+### Structural saving under alternative reference radii
+
+For Y7/Y5 with shared constant bias removed, full rate and no jump, the absolute saving stays fixed. The percentage changes with the reference procedure. The coverage column below concerns all three reference ratios. Path and box denote first-pair mean log widths.
+
+```{r widths}
+tab(mechanism[c("scope","method","coverage","path","box","saving","percent")],4)
+```
+
+```{r chart-code,include=FALSE}
+plot_comparison <- function() {
+  op <- par(mfrow=c(1,2),mar=c(4.7,4.3,3.6,1.1),las=1,fg="#34495e",
+            col.axis="#34495e",col.lab="#34495e",cex.axis=.87)
+  on.exit(par(op))
+  pal <- c("#00695c","#bd5725")
+  w <- as.matrix(rbind(direct,bonf)[rownames(W)])
+  plot(1,1,type="n",xlim=c(.5,3.5),ylim=c(0,1.3*max(w)),xaxt="n",
+       xlab="",ylab="Mean reference log width",main="A   Contrast-specific widths",cex.main=1)
+  for(k in 1:2) {
+    x <- 1:3+(k-1.5)*.33
+    rect(x-.15,0,x+.15,w[k,],border=NA,col=pal[k])
+    text(x,w[k,],sprintf("%.2f",w[k,]),pos=3,cex=.77,col=pal[k])
+  }
+  axis(1,1:3,gsub("_","/",colnames(w)))
+  legend("topleft",c("Direct","Bonferroni"),fill=pal,border=NA,bty="n",horiz=TRUE,cex=.86)
+  j <- seq_len(nrow(grid))
+  plot(j,j,type="n",xlim=c(.5,length(j)+.5),ylim=c(86,101),xaxt="n",
+       xlab="Generating cell",ylab="Simultaneous coverage (%)",
+       main="B   Paired evaluation",cex.main=1)
+  abline(h=95,col="#657883",lty=2)
+  abline(v=G+.5,col="#aab9be")
+  axis(1,j,c(seq_len(G),"M4"),cex.axis=.76)
+  for(k in 1:2) {
+    a <- subset(cells,method==c("Direct","Bonferroni")[k])
+    points(j+(k-1.5)*.26,a$coverage,pch=c(16,17)[k],col=pal[k],cex=1.12)
+  }
+  legend("bottomleft",c("Direct","Bonferroni"),pch=c(16,17),col=pal,bty="n",cex=.86)
+}
+plot_risk <- function() {
+  op <- par(mfrow=c(1,2),mar=c(4.4,4.4,3.6,1.2),las=1,cex.axis=.9)
+  on.exit(par(op))
+  j <- seq(kc-4,kt+2)
+  plot(j,100*risk(j),type="b",pch=16,col="#15675d",xlab="Order statistic rank",
+       ylab="Worst failure probability (%)",main="A   Common cutoff",cex.main=1)
+  abline(h=100*beta,lty=2,col="#bd5725")
+  abline(v=c(kc,kt),lty=3,col="#607080")
+  legend("topright",c(paste("Common",kc),paste("Adjusted",kt)),bty="n",cex=.85)
+  s <- subset(sim,method=="Common")
+  plot(1:4,100*s$failure,ylim=c(0,6),xlim=c(.5,4.5),xaxt="n",pch=16,
+       col="#00695c",xlab="Score distribution",ylab="Failure probability (%)",
+       main="B   Repeated calibration",cex.main=1)
+  axis(1,1:4,s$design,cex.axis=.75)
+  points(1:4,100*s$exact,pch=1,col="#bd5725",cex=1.7,lwd=1.6)
+  abline(h=100*beta,col="#607080",lty=2)
+  legend("topright",c("Simulated","Exact"),pch=c(16,1),col=c("#00695c","#bd5725"),bty="n",cex=.82)
+}
+```
+
+```{r comparison-figure,dev='png',dpi=140}
+plot_comparison()
+```
+
+Cells 1 through 12 belong to the calibration library. M4 changes trajectory, dispersion and correlation together. The 95% line is a reference for interpretation.
+
+```{r risk-figure,dev='png',dpi=140}
+plot_risk()
+```
+
+### Verification
+
+The analysis reused `r sum(jobs$B)` histories across `r nrow(jobs)` independent streams. The original replay compared `r nrow(replay)` method-by-cell results. No participant-level clinical outcomes enter this extension. Stage 23A jobs regenerated when constructing the input: `r dat$rebuilt`.
+
+```{r export}
+tables <- list(audit=audit,paths=paths,path_counts=path_counts,increments=inc,
+               lp_tests=lp_test,calibration=cuts,thresholds=data.frame(method=rownames(Q),Q),
+               cell_results=cells,summary=summary3,paired_cells=pair_cells,paired=pair_diff,
+               slope_bounds=slope_bounds,slope_cells=slope_cells,slope_summary=summary4,
+               tolerance_ranks=ranks,repeated_calibration=sim,structural_width=mechanism,
+               original_replay=replay,grid=grid,jobs=jobs)
+for(nm in names(tables)) write.csv(tables[[nm]],file.path(out,paste0(nm,".csv")),row.names=FALSE)
+for(nm in c("comparison","risk")) {
+  pdf(file.path(out,paste0(nm,".pdf")),width=10,height=5,useDingbats=FALSE)
+  tryCatch(if(nm=="comparison") plot_comparison() else plot_risk(),finally=dev.off())
+}
+obj <- list(parameters=cfg,source_sha256=dat$source_sha,contrasts=A4,tables=tables)
+target <- file.path(out,"refinement.rds")
+saveRDS(obj,target)
+stopifnot(identical(obj,readRDS(target)))
+writeLines(c(paste("Original extension SHA256",dat$source_sha),
+             capture.output(sessionInfo())),file.path(out,"session.txt"))
+files <- c(paste0(names(tables),".csv"),"comparison.pdf","risk.pdf","refinement.rds","session.txt")
+writeLines(paste(vapply(file.path(out,files),sha,""),files,sep="  "),file.path(out,"SHA256SUMS"))
+tab(transform(audit,observed=format(observed,digits=4,scientific=TRUE),
+              limit=format(limit,scientific=TRUE)))
+```
+
+**Reproduction.** Knit 26A_theoretical_refinement.Rmd in the project root, or extract the portable bundle and knit beside the supplied reference input. The portable input takes precedence. The project route reads the verified Stage 23A notebook and uses temporary storage for cache replay. Results are written under results/26A_theoretical_refinement. The archived analysis stays unchanged.
