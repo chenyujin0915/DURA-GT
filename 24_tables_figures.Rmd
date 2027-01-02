@@ -11,7 +11,7 @@ output:
 params:
   release: "v1.0"
   author: "Jin"
-  dpi: 800
+  dpi: 1000
   preview_only: false
 ---
 
@@ -25,21 +25,51 @@ table{border-collapse:collapse;font-variant-numeric:tabular-nums;font-size:14px;
 knitr::opts_chunk$set(echo=FALSE,message=FALSE,error=FALSE)
 library(grid)
 name <- "24_tables_figures"
-book <- knitr::current_input(dir=TRUE)
-if (!length(book) || !nzchar(book)) {
-  paths <- file.path(c("Rmd","."),paste0(name,".Rmd"))
-  book <- paths[file.exists(paths)][1]
-  if (is.na(book)) stop("Place the notebook in the project Rmd directory.")
+input <- knitr::current_input(dir=TRUE)
+knitting <- length(input)==1L && !is.na(input) && nzchar(input)
+ide <- requireNamespace("rstudioapi",quietly=TRUE) && rstudioapi::isAvailable()
+editor <- if(ide) tryCatch(rstudioapi::getSourceEditorContext()$path,error=function(e) NULL)
+project <- if(ide) tryCatch(rstudioapi::getActiveProject(),error=function(e) NULL)
+ancestors <- function(p) {
+  if(!length(p) || is.na(p) || !nzchar(p)) return(character())
+  z <- normalizePath(p,winslash="/",mustWork=FALSE)
+  while(dirname(z[1])!=z[1]) z <- c(dirname(z[1]),z)
+  rev(z)
+}
+if(knitting) {
+  book <- input
+} else {
+  dirs <- unique(c(ancestors(getwd()),project))
+  dirs <- unique(c(dirs,file.path(dirs,"Rmd")))
+  candidates <- unlist(lapply(dirs[dir.exists(dirs)],function(p)
+    list.files(p,pattern="^24.*[.]Rmd$",ignore.case=TRUE,full.names=TRUE)))
+  candidates <- unique(c(Sys.getenv("DURA_GT_NOTEBOOK"),editor,candidates))
+  matches <- function(p) {
+    if(!file.exists(p) || dir.exists(p) || !grepl("[.]Rmd$",p,ignore.case=TRUE)) return(FALSE)
+    any(trimws(readLines(p,n=40,warn=FALSE))==sprintf('name <- "%s"',name))
+  }
+  book <- candidates[vapply(candidates,matches,TRUE)][1]
+  if(is.na(book) && interactive()) {
+    message("Select the saved Stage 24 Rmd file.")
+    book <- file.choose()
+  }
+  if(!matches(book)) stop("Set DURA_GT_NOTEBOOK to the full path of this saved Rmd file.")
   params <- rmarkdown::yaml_front_matter(book)$params
 }
-book <- normalizePath(book,winslash="/")
-root <- dirname(book)
-while (!dir.exists(file.path(root,"data","release"))) {
-  if (dirname(root)==root) stop("Release directory missing.")
-  root <- dirname(root)
-}
+book <- normalizePath(book,winslash="/",mustWork=TRUE)
 id <- params$release
 stopifnot(grepl("^[A-Za-z0-9][A-Za-z0-9._-]*$",id))
+roots <- unique(c(Sys.getenv("DURA_GT_ROOT"),ancestors(dirname(book)),project,ancestors(getwd())))
+roots <- roots[nzchar(roots)]
+has_release <- function(p) file.exists(file.path(p,"data","release",id,"release.rds"))
+root <- roots[has_release(roots)][1]
+if(is.na(root) && interactive()) {
+  message("Select data/release/",id,"/release.rds in the DURA-GT project.")
+  root <- dirname(dirname(dirname(dirname(file.choose()))))
+}
+if(is.na(root) || !has_release(root))
+  stop("Set DURA_GT_ROOT to the project folder containing data/release/",id,"/release.rds.")
+root <- normalizePath(root,winslash="/",mustWork=TRUE)
 d <- file.path(root,"data","release",id)
 sha <- function(p) digest::digest(file=p,algo="sha256")
 sums <- readLines(file.path(d,"SHA256SUMS"),warn=FALSE)
@@ -69,9 +99,9 @@ sources <- bind(list(
   link("F1A","17A","twins","Match future years to both means"),
   link("F1B","23A","worlds stress_comparison","Two half jumps, step_only"),
   link("T1","23A","decomposition rules contrasts","Y7_Y5 shared, all five rules"),
-  link("F2A","23A","reference grid","Direct, separate off-grid"),
-  link("F2B","23A","reference_summary","All estimable methods by domain"),
-  link("T2","23A","worlds stress_summary","All worlds and methods, library only"),
+  link("F2A","23A","reference grid","Cell order and reference verification against 26A"),
+  link("S10a","23A","reference_summary","Original calibration methods by domain"),
+  link("S14b","23A","worlds stress_summary","All worlds and methods, library only"),
   link("T3","18","reported_scores","Lead design reported means, four strategies"),
   link("F3","23A","clinical eligibility","Included splits, primary, Y7_Y5, full_rate and shared reference"),
   link("S1","02","study_map cohort_map","Study and cohort keys for included examples"),
@@ -111,7 +141,7 @@ dpi <- params$dpi
 stopifnot(dpi>=600,dpi<=1600,grepl("^[A-Za-z0-9_-]+$",params$author))
 final <- !params$preview_only
 out <- file.path(root,"results",name,id,if (final) "production" else "preview")
-out <- file.path(out,substr(snap,1,12))
+out <- file.path(out,substr(snap,1,12),paste0("stage27_",substr(sha(book),1,10),"_",params$author,"_",dpi))
 for (folder in c("proof","tables","data","figures","audit"))
   dir.create(file.path(out,folder),recursive=TRUE,showWarnings=FALSE)
 dest <- function(...) file.path(out,...)
@@ -158,17 +188,79 @@ stopifnot(nrow(obs)==12,all(obs$n==obs$n_design),nrow(cl)==6,length(trials)==2,
           all(abs(100*(1-rules$width_path/rules$box_net)-rules$net_reduction)<1e-8),
           all(table(obs$record,obs$strategy)==1),sum(refs$off_grid)==1,
           all(abs(obs$ae-abs(obs$observed-obs$median))<1e-7))
+# The embedded copy contains results only. Local results take precedence.
+ext_dir <- file.path(root,"results","26A_theoretical_refinement")
+ext_file <- file.path(ext_dir,"refinement.rds")
+local26 <- file.exists(ext_file)
+read_extension <- function() {
+  if(local26) {
+    mf <- readLines(file.path(ext_dir,"SHA256SUMS"),warn=FALSE)
+    ix <- which(substring(mf,67)=="refinement.rds")
+    stopifnot(length(ix)==1L,sha(ext_file)==substr(mf[ix],1,64))
+    return(readRDS(ext_file))
+  }
+  payload <- readLines(book,warn=FALSE)
+  payload <- payload[startsWith(payload,"#26A:")]
+  raw <- base64enc::base64decode(paste0(substring(payload,6),collapse=""))
+  stopifnot(digest::digest(raw,"sha256",serialize=FALSE)==
+    "d9a8d77bd5a75ad247675111f596a17d34272f36881c7f0fb13fdee1f087f4fe")
+  unserialize(memDecompress(raw,"gzip"))
+}
+ext <- read_extension()
+z26 <- ext$tables
+origin26 <- if(local26) "Local Stage 26A" else "Embedded Stage 26A"
+same <- function(x,y,tol=1e-8) length(x)==length(y) && all(is.finite(x)) &&
+  all(is.finite(y)) && max(abs(x-y))<tol
+locked26 <- one(m$sha256[m$stage=="23A" & m$role=="output" & basename(m$path)=="extension.rds"])
+ref26 <- z26$cell_results
+base26 <- g("reference")
+lookup <- c(direct="Direct",level_box="Level",tolerance="Adjusted",oracle="Oracle")
+ix26 <- match(paste(base26$cell,lookup[base26$method]),paste(ref26$cell,ref26$method))
+stopifnot(all(z26$audit$pass),!anyNA(ix26),!anyDuplicated(ix26),
+          same(base26$simultaneous,ref26$coverage[ix26]),
+          same(base26$width,ref26$Y7_Y5[ix26]),same(base26$n,ref26$n[ix26]),
+          identical(z26$jobs$stream,g("jobs")$stream),
+          identical(z26$grid$cell,g("grid")$cell),identical(z26$grid$trajectory,g("grid")$trajectory),
+          identical(z26$grid$law,g("grid")$law),
+          same(g("calibration")$direct,z26$calibration$Direct),
+          same(g("calibration")$tolerance,z26$calibration$Adjusted),
+          same(g("calibration")$level,z26$calibration$Level))
+if(!identical(ext$source_sha256,locked26)) {
+  # Metadata and clinical fit objects can differ across machines.
+  # Check all structural endpoints and simulation design fields before combining.
+  j <- g("structural")
+  k <- z26$increments
+  ix <- match(paste(j$pair,j$rule,j$assay),paste(k$pair,k$rule,k$assay))
+  stopifnot(!anyNA(ix),same(k$lower[ix],j$lo),same(k$upper[ix],j$hi),
+            same(g("grid")$cv,z26$grid$cv),same(g("grid")$rho,z26$grid$rho))
+  message("Different 23A archive hash. Matched simulation streams, cutoffs, coverage, widths and bounds.")
+}
+for(nm26 in names(z26)) csv(z26[[nm26]],dest("data",paste0("26A_",nm26,".csv")))
+audit26 <- data.frame(source=origin26,source_hash=ext$source_sha256,
+   release_hash=locked26,identical_archive=ext$source_sha256==locked26,
+   verified_streams=nrow(z26$jobs),verified_reference_rows=length(ix26),
+   result_sha=if(local26) sha(ext_file) else "d9a8d77bd5a75ad247675111f596a17d34272f36881c7f0fb13fdee1f087f4fe")
+csv(audit26,dest("audit","extension_source.csv"))
+ext_map <- data.frame(exhibit=c("Figure 2a","Figure 2b","Table 2","Table S4b","Table S4c",
+     "Table S4d","Table S10b","Table S10c","Table S10d","Table S14b","Table S14c"),
+   stage=c(rep("26A",9),"23A","26A"),
+   inputs=c("cell_results grid","paired","summary","lp_tests increments","paths path_counts",
+      "slope_bounds","thresholds paired tolerance_ranks","slope_summary",
+      "repeated_calibration tolerance_ranks","worlds stress_summary","structural_width"))
+csv(ext_map,dest("audit","publication_links.csv"))
+
 if (file.exists(blueprint)) {
   stopifnot(isTRUE(all.equal(bp$selected$T3,obs)),isTRUE(all.equal(bp$selected$T1,rules)),
             isTRUE(all.equal(bp$selected$F2A,refs)))
 }
 ```
 
-## Production record
+## Publication proofs
 
 This build uses release `r id`. The reader verified `r length(inputs)` original files plus four frozen inputs.
-The source plan was `r if(file.exists(blueprint)) "checked against the local 24A archive" else "reconstructed from the embedded 24A source map"`.
+The original source plan was `r if(file.exists(blueprint)) "checked against the local 24A archive" else "reconstructed from the embedded 24A source map"`.
 Plots use physical coordinates at 7 inches wide. Files are written outside the release.
+The extension uses `r origin26`. Source matching includes all calibration streams and original reference comparisons.
 The captions and tables below are for review. Use the separate figure files and editable Word documents for submission.
 
 ```{r graphics,include=FALSE}
@@ -275,12 +367,12 @@ single <- -as.numeric(jump[1,grep("^offset_",names(jump))])/K
 stopifnot(jump$valid,all(abs(single-c(0,1,1))<1e-9),one(subset(g("stress_comparison"),world==half$world)$inside))
 source_plot("1a",tw)
 source_plot("1b",data.frame(year=twin$year,one_jump=K*single,two_jumps=K*hvals))
-fig("1",219,"Matching early activity and the timing of later loss",
+fig("1",219,"Identical early trajectories and incompatible future losses",
     paste("a, Simulated population means coincide through year",cutoff,
-          "and diverge thereafter. Lines join scheduled means. Labels give year 10 activity in IU/dL.",
+          "and diverge thereafter. Lines join scheduled means. Labels give year 7 activity in IU/dL.",
           "b, Both paths lose K = log(2) between years 5 and 10 without continuous decay.",
           "A single jump at year 7 satisfies the joint restriction. Two half jumps satisfy",
-          "each pairwise bound and violate the one-jump restriction. Both panels show deterministic values."),function(){
+          "all scalar linear bounds and violate the one-jump restriction. Both panels show deterministic values."),function(){
   p <- axes(1,"Mean factor activity",43,237,34,184,c(.7,10.35),c(0,32),ref$year,seq(0,30,10),
             "Years after infusion","Mean activity (IU/dL)")
   x <- p$x; y <- p$y
@@ -298,7 +390,7 @@ fig("1",219,"Matching early activity and the timing of later loss",
     dot(x(a$year),y(a$mean),col,if(first) 21 else 24,5.6,if(first) col else "white")
     h <- if(first) 69 else 131
     tx(234,h,if(first) "Plateau" else "Delayed decline",8,col,"right",TRUE)
-    tx(234,h+11,paste("Year 10 =",fmt(tail(a$mean,1))),8,col,"right")
+    tx(234,h+11,paste("Year 7 =",fmt(one(a$mean[a$year==twin$year[2]]))),8,col,"right")
   }
   p <- axes(2,"Timing of cumulative loss",300,494,34,184,c(4.7,10.3),c(-.09,1.15),twin$year,c(0,.5,1),
        "Years after infusion","Cumulative log loss",yl=c("0","K/2","K"))
@@ -321,61 +413,77 @@ wilson <- function(p,n) {
   b <- a+z^2/(2*n)
   100*cbind(b-h,b+h)/(1+z^2/n)
 }
+# Matched contrasts, with a common order across rows and methods.
 r2 <- g("reference")
 m2 <- c("direct","tolerance","level_box","oracle")
-ref2 <- refs
-ref2$cutoff <- g("calibration")$direct[match(ref2$cell,g("calibration")$cell)]
-ref2 <- ref2[order(ref2$cutoff),]
-ref2$rank <- rank(ref2$cutoff,na.last="keep")
-ref2[c("lower","upper")] <- as.data.frame(wilson(ref2$simultaneous,ref2$n))
-stopifnot(nrow(ref2)==13,all(ref2$n==2000),identical(is.na(ref2$cutoff),ref2$off_grid),
-          all(table(r2$method[!r2$off_grid])==12))
-w2 <- subset(r2,!off_grid)
-w2$rank <- ave(w2$width,w2$method,FUN=function(v) rank(v,ties.method="first"))
 summary2 <- g("reference_summary")
-means2 <- function(flag) sel(subset(summary2,off_grid==flag),"method",m2[seq_len(4-flag)])$width
+ref2 <- subset(ref26,method %in% c("Direct","Bonferroni"))
+ref2$row <- match(ref2$cell,refs$cell)
+ref2[c("lower","upper")] <- as.data.frame(wilson(ref2$coverage,ref2$n))
+dif2 <- sel(subset(z26$paired,method=="Bonferroni" & scope=="Library" &
+                     metric!="coverage_pp"),"metric",pairs)
+dif2$lower <- dif2$difference-qnorm(.975)*dif2$mcse
+dif2$upper <- dif2$difference+qnorm(.975)*dif2$mcse
+cc2 <- sel(subset(z26$summary,scope=="Library"),"method",c("Direct","Bonferroni"))
+stopifnot(nrow(ref2)==26,all(table(ref2$cell,ref2$method)==1),all(ref2$n==2000),
+          all(ref2$lower>=85),all(ref2$upper<=100+1e-8),
+          identical(refs$cell,z26$grid$cell),all(refs$off_grid==c(rep(FALSE,12),TRUE)),
+          same(dif2$difference,as.numeric(cc2[2,pairs])-as.numeric(cc2[1,pairs])))
 source_plot("2a",ref2)
-source_plot("2b",w2)
-source_plot("2_summary",summary2)
-fig("2",246,"Simultaneous coverage and the width of calibrated intervals",
-    paste("a, Simultaneous coverage of the year 7/5, 10/5 and 10/7 log ratios under direct calibration.",
-          "The 12 library settings appear in ascending order of their calibration cutoffs.",
-          "Points and whiskers show coverage and pointwise 95% Wilson intervals for 2,000 test histories per setting,",
-          "conditional on calibration. The separate M4 setting also changes variation and correlation.",
-          "b, Each curve orders the 12 cell means independently by year 7/5 log width.",
-          "The legend gives equally weighted library means. Outside the library, mean widths for direct,",
-          "tolerance and level-box calibration were",paste0(paste(fmt(means2(TRUE),3),collapse=", "),","),
-          "respectively. The oracle requires the generating cell."),function(){
-  p <- axes(1,"Joint coverage",43,237,60,210,c(.45,15.1),c(85,101),c(1,4,8,12,14.2),seq(85,100,5),
-            "Rank of calibration cutoff","Simultaneous coverage (%)",xl=c(1,4,8,12,"M4"),headgap=48)
+source_plot("2b",dif2)
+source_plot("2_summary",z26$summary)
+fig("2",325,"Simultaneous coverage and paired differences in reference width",
+    paste("a, Coverage of all three log ratios together. Each cell uses 2,000 evaluation histories.",
+          "Blue circles denote Direct and open triangles denote Bonferroni. Bars are pointwise 95% Wilson intervals",
+          "conditional on the calibration sample. C01 to C12 belong to the library. M4 lies outside the library and changes the trajectory,",
+          "dispersion and correlation. The vertical dashed line marks 95%.",
+          "b, Bonferroni minus Direct mean log width across 24,000 paired library histories, with equal cell weights.",
+          "Labels and whiskers give 95% normal Monte Carlo intervals conditional on calibration.",
+          "Whiskers narrower than the symbols are reported numerically. Negative differences favor Bonferroni.",
+          "The added comparison reuses the original evaluation histories."),function(){
+  L <- 44; R <- 238; T <- 55; B <- 285
+  p <- axes(1,"Coverage by generating cell",L,R,T,B,c(85,100.6),c(0,14.7),
+       seq(85,100,5),numeric(),"Simultaneous coverage (%)",headgap=42,axis_y=FALSE)
   x <- p$x; y <- p$y
-  key(43,35,"Library",blue,1,21)
-  key(118,35,"Outside library",warm,1,24,"white")
-  ln(43,y(95),237,y(95),grey,1,"43")
-  ln(x(13.1),60,x(13.1),210,hair,.8,"22")
-  a <- ref2[!ref2$off_grid,]
-  path(x(a$rank),y(a$simultaneous),blue,1.45)
-  for(k in 1:2) {
-    b <- if(k==1) a else subset(ref2,off_grid)
-    u <- x(if(k==1) b$rank else 14.2)
-    col <- c(blue,warm)[k]
-    ci_line(u,y(b$lower),y(b$upper),col)
-    dot(u,y(b$simultaneous),col,c(21,24)[k],5,if(k==1)col else "white")
+  dot(48,34,blue,21,5.6); tx(56,34,"Direct",8)
+  dot(117,34,warm,24,6,"white"); tx(125,34,"Bonferroni",8)
+  ln(x(95),T,x(95),B,muted,.95,"44")
+  rows <- c(14:3,.85)
+  for(j in seq_along(rows)) {
+    yy <- y(rows[j])
+    if(j==13) {
+      tx(L-7,yy-5,"M4",7.8,ink,"right",TRUE)
+      tx(L-7,yy+5,"Off-grid",7.4,muted,"right")
+    } else tx(L-7,yy,refs$cell[j],7.6,ink,"right")
+    if(j %in% c(4,8,12)) ln(L,y(rows[j]-.52),R,y(rows[j]-.52),hair,.65)
+    for(k in 1:2) {
+      b <- ref2[ref2$row==j & ref2$method==c("Direct","Bonferroni")[k],]
+      stopifnot(nrow(b)==1)
+      pos <- yy+(k-1.5)*7.1
+      col <- c(blue,warm)[k]
+      ln(x(b$lower),pos,x(b$upper),pos,col,1.3)
+      for(end in c("lower","upper")) ln(x(b[[end]]),pos-1.45,x(b[[end]]),pos+1.45,col,.9)
+      dot(x(b$coverage),pos,col,c(21,24)[k],c(4.7,5.1)[k],if(k==1)col else "white")
+    }
   }
-  tx(x(12),y(min(a$simultaneous))+18,paste0(fmt(min(a$simultaneous),1),"%"),8,blue,"right",TRUE)
-  tx(x(12),y(b$simultaneous),paste0(fmt(b$simultaneous,1),"%"),8,warm,"right",TRUE)
-  p <- axes(2,"Interval width across settings",300,494,60,210,c(.65,12.35),c(0,7),c(1,4,8,12),0:3*2,
-            "Rank within method","Mean log width",headgap=48)
+  L <- 300; R <- 494
+  p <- axes(2,"Change in reference width",L,R,T,B,c(-1.24,.55),c(0,3),
+            c(-1,-.5,0,.5),numeric(),"Difference in mean log width",
+            xl=c("-1.0","-0.5","0","+0.5"),headgap=42,axis_y=FALSE)
+  tx(L,34,"Bonferroni minus Direct",8,muted)
   x <- p$x; y <- p$y
-  colors <- c(blue,warm,ink,grey)
-  types <- c("solid","22","53","42")
-  names2 <- c("Direct","Tolerance","Level box","Oracle")
-  for(k in c(3,4,1,2)) {
-    a <- sel(subset(w2,method==m2[k]),"rank",1:12)
-    key(c(297,392,297,392)[k],c(29,29,43,43)[k],
-        paste(names2[k],fmt(means2(FALSE)[k],3),sep="  "),colors[k],types[k],if(k==2)24 else NA,"white")
-    path(x(a$rank),y(a$width),colors[k],c(2.1,1.35,1.45,1.5)[k],types[k])
-    if(k==2) dot(x(a$rank),y(a$width),warm,24,4.7,"white")
+  for(j in 1:3) {
+    a <- dif2[j,]
+    h <- y(3.5-j)
+    col <- if(a$difference<0) warm else blue
+    if(j>1) ln(L,h-230/6,R,h-230/6,"#D2DADF",.65)
+    tx(L,h-20,sub(" / "," / year ",plab[j]),8.4,ink,bold=TRUE)
+    ln(x(0),h-12,x(0),h+10,muted,1,"32")
+    ln(x(0),h,x(a$difference),h,col,1.8)
+    dot(x(a$difference),h,col,if(a$difference<0)23 else 21,7.5,"white")
+    ln(x(a$lower),h,x(a$upper),h,ink,1.6)
+    tx(L,h+17,sprintf("%+.3f  (%+.3f to %+.3f)",a$difference,a$lower,a$upper),
+       8.2,col,bold=TRUE)
   }
 })
 # The structural log shift widens both ends. The loss rate affects the lower end.
@@ -391,35 +499,32 @@ cind <- lapply(trials,function(tr) {
   data.frame(a,delta=shift,lower_no_loss=b$lo)
 })
 source_plot("3",bind(cind))
-fig("3",252,"Projected year 7 to year 5 activity ratios under assay uncertainty",
-    paste("a, HOPE-B, one-stage assay. b, ALTA, chromogenic assay. N gives the last training count.",
-          "The horizontal axis measures the maximum absolute difference in residual log assay shifts.",
-          "From left to right, markers indicate a shared shift, linear drift and separate shifts.",
-          "The blue limits expand the central 95% paired posterior interval for assay uncertainty and",
-          "up to",fmt(focus$rate),"additional log loss per year. The dashed lower limit excludes additional loss.",
-          "The upper limit is common to both rules. The dotted line marks a ratio of one.",
-          "These projections use no observed year 7 outcomes or simulation calibration."),function(){
-  key(46,35,"Expanded limits",blue,1,21)
-  key(193,35,"Lower limit without loss",muted,"52",21,"white")
-  key(377,35,"No change",grey,"22")
+fig("3",252,"Projected year 7 to year 5 mean activity ratios under residual assay shifts",
+    paste("a, HOPE-B, one-stage assay. b, ALTA, chromogenic assay. The last training visit and its count appear above each panel.",
+          "The circle marks the paired posterior reference median. Thick blue segments show the central 95% reference",
+          "range expanded by the indicated assay shifts. The thin extension allows annual log loss up to",
+          fmt(focus$rate),"with no jump. Labels give the expanded limits. The dashed line marks unity.",
+          "All three designs use the same paired draws. These projections carry no simulation coverage guarantee",
+          "and use no observed year 7 outcomes."),function(){
   for(i in 1:2) {
     a <- cind[[i]]
-    L <- c(43,300)[i]; R <- L+194
-    title <- paste0(trials[i],"    N = ",a$training_n[1],"    Median = ",fmt(a$ref_median[1],3))
-    p <- axes(i,title,L,R,57,211,c(-.012,.442),c(0,2.25),shift,0:4/2,
-              "Bound on log assay difference","Year 7 / year 5 mean ratio",
-              xl=c("0",fmt(shift[-1],3)),headgap=45)
-    x <- p$x; y <- p$y
-    t <- seq(0,max(shift),length.out=121)
-    hi <- a$hi[1]*exp(t); lo <- a$lo[1]*exp(-t)
-    area(x(t),y(hi),y(lo),"#EDF4F7")
-    ln(L,y(1),R,y(1),grey,1,"22")
-    path(x(t),y(a$lower_no_loss[1]*exp(-t)),muted,1.3,"52")
-    dot(x(shift),y(a$lower_no_loss),muted,21,5,"white")
-    for(v in c("lo","hi")) {
-      path(x(t),y(if(v=="lo")lo else hi),blue,1.75)
-      dot(x(shift),y(a[[v]]),blue,21,5.5)
-      tx(x(max(shift))+6,y(a[[v]][3]),fmt(a[[v]][3],3),7.5,blue,bold=TRUE)
+    L <- c(44,300)[i]; R <- L+194
+    title <- paste0(trials[i],"    Year ",a$last_year[1]," training     n = ",a$training_n[1])
+    ticks <- c(.1,.2,.5,1,2)
+    p <- axes(i,title,L,R,53,214,log(c(.09,2.35)),c(0,3),log(ticks),numeric(),
+              "Year 7 / year 5 mean ratio (log scale)",xl=ticks,headgap=40,axis_y=FALSE)
+    x <- function(v) p$x(log(v))
+    tx(L,33,paste("Reference median",fmt(a$ref_median[1],3)),8,muted)
+    for(j in 1:3) {
+      h <- p$y(3.5-j)+6
+      if(j>1) ln(L,h-33,R,h-33,"#D7E0E4",.7)
+      tx(L,h-16,alab[j],8.1,ink,bold=TRUE)
+      tx(R,h-16,paste(fmt(a$lo[j],3),"to",fmt(a$hi[j],3)),8.1,blue,"right",TRUE)
+      ln(x(1),h-9,x(1),h+10,ink,1,"32")
+      ln(x(a$lo[j]),h,x(a$lower_no_loss[j]),h,blue,1.4)
+      ln(x(a$lower_no_loss[j]),h,x(a$hi[j]),h,blue,4.3)
+      ln(x(a$lo[j]),h-4,x(a$lo[j]),h+4,blue,1.35)
+      dot(x(a$ref_median[j]),h,ink,21,7.2,"white")
     }
   }
 })
@@ -498,9 +603,9 @@ fig("S1",350,"Reduction in log width under joint path restrictions",
     paste("a to c, Continuous loss alone. d to f, Continuous loss with one permitted jump",
           "of up to log(2). The percentage reduction equals 100 times one minus the ratio",
           "of mean path width to mean marginal-box width. Each comparison uses the same 24,000",
-          "test histories across 12 settings. The box retains marginal assay allowances.",
+          "test histories across 12 settings. The marginal box allows separate extremes.",
           "Symbols mark the 45 evaluated settings. Lines follow the affine widths between rate limits.",
-          "Table 1 removes the common shift before calculating its net reduction."),function(){
+          "The shared-shift box here retains both marginal assay allowances. Tables 1 and S14c remove them first."),function(){
   for(k in 1:3) key(c(99,214,317)[k],13,alab[k],pal[k],pat[k],marks[k],if(k==1) blue else "white")
   for(i in 1:6) {
     j <- (i-1)%%3+1; row <- as.integer(i>3)
@@ -531,7 +636,7 @@ fig("S2",389,"Posterior quantiles and sensitivity to additional loss",
           "equals the 2.5th percentile multiplied by the exponential of minus the maximum cumulative",
           "log loss. Symbols mark no loss, half rate, jump only, full rate and combined loss.",
           "The upper endpoint stays at the 97.5th percentile. ALTA excludes M3 and M4 in the",
-          "flagged-model analysis. HOPE-B has no flagged models. No observed year 7 ratio enters these curves."),function(){
+          "flagged-model analysis. HOPE-B has no flagged models. These are projections. See Table S17 for assay-specific ranges."),function(){
   for(k in 1:3) key(c(73,186,302)[k],13,c("Primary","Omit M4","Exclude flagged models")[k],
                      pal[k],pat[k],marks[k],if(k==1)blue else "white")
   for(i in 1:4) {
@@ -570,7 +675,7 @@ fig("S3",242,"Assay transfer and reagent choice",
           "7 after excluding AFFINE and 6 after excluding ALTA. Fixed conversion uses a factor of 1.6.",
           "b, Rolling factor IX calibration uses earlier visits for each product, with a chromogenic",
           "reference and three comparisons per reagent. Bars give mean absolute log errors across",
-          "visits. The summaries describe repeated visits without assuming independent participants."),function(){
+          "visits. No cross-product factor IX holdout met eligibility criteria. The summaries describe repeated visits without assuming independent participants."),function(){
   for(i in 1:2) {
     L <- c(43,300)[i]
     labs <- if(i==1)c("All visits","No AFFINE","No ALTA") else c("Actin FSL","SynthASil")
@@ -589,11 +694,11 @@ fig("S3",242,"Assay transfer and reagent choice",
       if(i==2) f <- sel(b3[startsWith(b3$contrast,labs[j]),],"rule",c("Specific","Mismatched"))
       v <- if(i==1) c(a3$mae_raw[j],a3$mae_cal[j],a3$mae_fixed[j]) else c(f$raw_mae[1],f$mae)
       stopifnot(all(v>=0 & v<=.8))
-      u <- x(j)+c(-1,0,1)*if(i==1)18 else 25
+      u <- x(j)+c(-1,0,1)*if(i==1)21 else 25
       for(k in 1:3) {
         grid.rect(u[k],(y(v[k])+y(0))/2,11,y(0)-y(v[k]),default.units="native",
                   gp=gpar(col=edge[k],fill=fill[k],lwd=.85))
-        tx(u[k],y(v[k])-8.5,fmt(v[k],2),6.8,ink,"centre")
+        tx(u[k],y(v[k])-11.5,fmt(v[k],2),7.2,ink,"centre")
       }
     }
   }
@@ -602,31 +707,49 @@ sbc <- subset(g("sbc","23"),parameter=="log_year5")
 sbc <- sbc[order(sbc$fit,sbc$side,sbc$model),]
 stopifnot(nrow(sbc)==13,all(sbc$n==100))
 source_plot("S4",sbc)
-fig("S4",310,"Rank frequencies and coverage for year 5 log activity",
+fig("S4",250,"Rank frequencies and coverage for year 5 log activity",
     paste("a, Independent fits. b and c, The two sides of joint fits share simulated data.",
-          "Each profile gives rank frequencies from four terminal draws in 100 simulations per model",
-          "and side. The horizontal reference marks the uniform expectation of 20%.",
-          "Below each profile, coverage of nominal 95% intervals appears with exact 95% binomial limits.",
-          "These checks assess the reference sampler."),function(){
-  colors <- c(muted,blue,ink,warm,"#717C86")
-  styles <- c("13","solid","62","32","6212")
+          "Each row gives rank frequencies from four terminal draws in 100 simulations per model and side.",
+          "Blue denotes frequencies below the uniform expectation of 20%, orange above. Numbers give percentages.",
+          "M0 enters independent fits only. Below each matrix, nominal 95% interval coverage appears with exact",
+          "95% binomial limits. These checks assess the reference sampler."),function(){
+  # Fixed scale, identical model order and labelled cells preserve values in greyscale.
+  ramp <- grDevices::colorRampPalette(c("#94C0D6","#F6F8F9","#E9AA87"))(21)
   for(i in 1:3) {
     a <- sbc[ifelse(sbc$fit=="Independent",1,1+sbc$side)==i,]
-    L <- 43+168*(i-1)
-    p <- axes(i,c("Independent","Joint, side 1","Joint, side 2")[i],L,L+119,36,166,
-          c(-.13,4.13),c(10,30),0:4,seq(10,30,5),"Rank",if(i==1)"Rank frequency (%)" else "")
-    x <- p$x; y <- p$y
-    ln(L,y(20),L+119,y(20),hair,1,"42")
-    tx(L-29,210,"Model",7.5,ink,bold=TRUE)
-    tx(L+118,210,"Coverage (95% CI), %",7.5,muted,"right",TRUE)
-    for(j in seq_len(nrow(a))) {
-      k <- match(a$model[j],paste0("M",0:4))
+    L <- 34+168*(i-1)
+    p <- axes(i,c("Independent","Joint, side 1","Joint, side 2")[i],L,L+125,50,140,
+              c(-.5,4.5),c(-.5,4.5),numeric(),numeric(),headgap=37,margin=28,axis_y=FALSE)
+    tx(L+62.5,28,"Rank frequency (%)",7.8,muted,"centre",TRUE)
+    for(b in 0:4) {
+      tx(p$x(b),40,b,7.7,ink,"centre")
+      ln(p$x(b)-10,47,p$x(b)+10,47,hair,.7)
+    }
+    for(k in 0:4) {
+      j <- match(paste0("M",k),a$model)
+      y <- p$y(4-k)
+      tx(L-6,y,paste0("M",k),7.8,ink,"right",TRUE)
+      if(is.na(j)) {
+        stopifnot(k==0,i>1)
+        tx(L+62.5,y,"Not fitted",7.6,muted,"centre")
+        next
+      }
       v <- 100*as.numeric(a[j,paste0("r",0:4)])/a$n[j]
-      u <- 225+(k-1)*16
-      path(x(0:4),y(v),colors[k],1.3,styles[k])
-      dot(x(0:4),y(v),colors[k],c(21,21,24,23,25)[k],4.3,if(k==2)blue else "white")
-      key(L-28,u,a$model[j],colors[k],styles[k],c(21,21,24,23,25)[k],if(k==2)blue else "white")
-      tx(L+118,u,sprintf("%.0f  (%.1f to %.1f)",100*a$coverage[j],100*a$lo[j],100*a$hi[j]),7.7,ink,"right")
+      stopifnot(all(v>=10 & v<=30),all(abs(v-round(v))<1e-8))
+      for(b in 0:4) {
+        grid.rect(p$x(b),y,24.2,17.2,default.units="native",gp=gpar(col=NA,fill=ramp[round(v[b+1])-9]))
+        tx(p$x(b),y,v[b+1],8,ink,"centre")
+      }
+    }
+    tx(L-26,153,"Model",7.5,ink,bold=TRUE)
+    tx(L+125,153,"Coverage (95% CI), %",7.5,muted,"right",TRUE)
+    ln(L-26,160,L+125,160,hair,.7)
+    for(k in 0:4) {
+      j <- match(paste0("M",k),a$model)
+      u <- 170+k*17
+      tx(L-26,u,paste0("M",k),7.8,ink,bold=TRUE)
+      if(is.na(j)) tx(L+125,u,"Not fitted",7.6,muted,"right")
+      else tx(L+125,u,sprintf("%.0f  (%.1f to %.1f)",100*a$coverage[j],100*a$lo[j],100*a$hi[j]),7.8,ink,"right")
     }
   }
 })
@@ -684,13 +807,13 @@ fig("S6",241,"Forecast origin and coverage under late departures",
     L <- 43+168*(i-1)
     yr <- twin$year[i]
     ori <- sort(unique(s6$origin[s6$year==yr]))
-    p <- axes(i,paste("Target year",yr),L,L+119,55,205,range(ori)+c(-.16,.16),c(-4,105),
+    p <- axes(i,paste("Target year",yr),L,L+119,55,205,range(ori)+c(-.26,.26),c(-4,105),
               ori,seq(0,100,25),"Last training year",if(i==1)"Coverage (%)" else "")
     x <- p$x; y <- p$y
     ln(L,y(95),L+119,y(95),grey,.85,"43")
     for(k in 1:3) {
       a <- sel(subset(s6,year==yr & world==c("plateau","delayed","step")[k]),"origin",ori)
-      xx <- x(ori)+(k-2)*3.3
+      xx <- x(ori)+(k-2)*5.9
       path(xx,y(a$cover),pal[k],1.5,pat[k])
       ci_line(xx,y(a$lower),y(a$upper),pal[k])
       dot(xx,y(a$cover),pal[k],marks[k],5,if(k==1)blue else "white")
@@ -777,9 +900,10 @@ render_one <- function(no,format) {
 # Use native data coordinates for every primitive.
 fmts <- if(final) c("png","pdf","eps","tiff") else c("png","pdf")
 if(final && requireNamespace("svglite",quietly=TRUE)) fmts <- c(fmts,"svg")
-plot_files <- lapply(names(charts),function(no)
-  setNames(vapply(fmts,function(f) render_one(no,f),""),fmts))
-names(plot_files) <- names(charts)
+# Render one format at a time so preview devices run in the same order in both modes.
+exports <- setNames(lapply(fmts,function(f) vapply(names(charts),render_one,"",format=f)),fmts)
+plot_files <- setNames(lapply(names(charts),function(no)
+  vapply(exports,function(z) unname(z[no]),"")),names(charts))
 stopifnot(all(file.size(unlist(plot_files))>1000))
 ```
 ```{r tables,include=FALSE}
@@ -806,7 +930,7 @@ put("1","Mean log width of the year 7 to year 5 ratio under persistent loss",
                f3(a$time_saved),fmt(a$net_reduction)),
     c("Loss rule","Rate R","Retention J","Adjusted box","Path","Difference","Reduction (%)"),
     c(19,10,13,15,12,14,17),
-    paste("Both constructions remove the shared assay multiplier and use the same reference uncertainty.",
+    paste("Direct calibration supplies the reference radius. Both constructions remove the shared assay multiplier and use the same reference uncertainty.",
           "R bounds additional annual log loss. J is the minimum retained fraction after one jump.",
           "Difference equals adjusted box width minus path width. Reduction uses the adjusted box as denominator.",
           "Widths average the 12 library cells equally. Changes in width do not measure forecast error."))
@@ -818,15 +942,43 @@ cell_score <- function(k) {
   stopifnot(all(b$valid==w$valid),all(b$histories==sum(refs$n[!refs$off_grid])))
   err(b$simultaneous,b$mcse)
 }
-put("2","Simultaneous coverage of three true contrasts under future perturbations",
+methods26 <- c("Direct","Bonferroni","Common","Adjusted","Level","Oracle")
+method_label <- c("Direct","Bonferroni","Common","Adjusted","Level box","Oracle")
+lib <- sel(subset(z26$summary,scope=="Library"),"method",methods26)
+outside <- subset(z26$summary,scope=="M4")
+ext_cov <- outside$coverage[match(methods26,outside$method)]
+stopifnot(all(is.na(ext_cov)==(methods26=="Oracle")),same(rowMeans(lib[pairs]),lib$mean_width))
+for(k in methods26) {
+  zz <- subset(ref26,method==k & scope=="Library")
+  u0 <- lib[lib$method==k,]
+  stopifnot(nrow(zz)==12,same(mean(zz$coverage),u0$coverage),
+            same(min(zz$coverage),u0$minimum),same(colMeans(zz[pairs]),as.numeric(u0[pairs])))
+}
+put("2","Simultaneous reference coverage and contrast-specific log widths",
+    data.frame(method_label,fmt(lib$coverage),fmt(lib$minimum),f3(lib$Y7_Y5),
+       f3(lib$Y10_Y5),f3(lib$Y10_Y7),f3(lib$mean_width),ifelse(is.na(ext_cov),"N/A",fmt(ext_cov))),
+    c("Method","Mean (%)","Min (%)","Y7/5","Y10/5","Y10/7","Mean width","M4 (%)"),
+    c(18,12,11,11,11,11,14,12),
+    paste("Mean and minimum refer to simultaneous coverage of the three reference log ratios across 12 library cells.",
+          "Widths precede structural offsets. Each pair has equal weight in the mean width.",
+          "Each cell has 2,000 calibration and 2,000 independent evaluation histories.",
+          "M4 uses 2,000 additional evaluation histories outside the library. Oracle requires a known library cell.",
+          "Common and Adjusted are tolerance rules. Bonferroni and Common were added after the original analysis",
+          "and evaluated on the same histories. See Tables S10a to S10d."))
+stress_table <- local({
+  w <- w; p <- p; v <- v; environment(cell_score) <- environment()
+  function() {
+put("S14b","Simultaneous coverage of three true contrasts under future perturbations",
     data.frame(w$world,yes(v$inside),cell_score("reference_only"),cell_score("box"),cell_score("path")),
     c("Future mechanism","Inside","Reference only","Marginal box","Path"),
     c(29,10,21,20,20),
     paste("Values are percentages with Monte Carlo standard errors in percentage points in parentheses.",
           "Inside indicates membership in all three scalar projections. The group label concerns the entire path.",
-          "The same library histories recur across mechanisms. Zero estimated Monte Carlo error at a boundary",
+          "Each method reuses 24,000 library histories across mechanisms. Zero estimated Monte Carlo error at a boundary",
           "does not imply certainty. The box uses separate marginal offsets."),
     ifelse(w$valid,"Admissible path","Outside the assumed path class"))
+  }
+})
 display_name <- function(x) {
   i <- match(x,strategies)
   ifelse(is.na(i),x,strategy[i])
@@ -841,10 +993,13 @@ put("3","Retrospective predictions of reported factor activity means",
     paste("Each predictive distribution uses the design sample size. HOPE-B provides the main retrospective test.",
           "ALTA comparisons use nominal visits. CRPS denotes continuous ranked probability score.",
           "Lower scores are preferable within the same outcome and unit. Stable is M0. Omit M4 excludes the spline.",
-          "The two ALTA visits share a cohort. The observations concern individual visit means, not ratios."),
+          "The last HOPE-B training visit was year 2. The two ALTA visits share a cohort. The observations concern individual visit means, not ratios."),
     block(obs))
 main_n <- length(tables)
-sup <- function(...) put(paste0("S",length(tables)-main_n+1L),...)
+sup <- function(...) {
+  index <- length(tables)-main_n+1L
+  put(paste0("S",index,if(index %in% c(4,10,14)) "a" else ""),...)
+}
 elig <- g("eligibility","18A")
 leads <- g("lead_forecasts","18")
 co <- g("cohort_map","02")
@@ -927,7 +1082,7 @@ sup("Comparison of simultaneous calibration rules",
     c("Method","Cells","Histories","Joint (%)","First (%)","Log width"),c(19,10,15,23,15,18),
     paste("Joint refers to simultaneous coverage of all three reference contrasts. Parentheses show conditional Monte Carlo standard errors.",
           "First and log width refer to year 7 versus year 5. Oracle uses the true generating cell.",
-          "Level box calibrates marginal levels before subtraction. Tolerance uses a higher order statistic."),
+          "Level box calibrates marginal levels before subtraction. Tolerance corresponds to Adjusted in Table 2."),
     ifelse(a$off_grid,"Outside library","Reference library"))
 for(k in seq_along(pairs)) {
   a <- subset(g("contrasts"),pair==pairs[k])
@@ -1005,6 +1160,111 @@ sup("Effect of time-varying assay drift on population mean prediction",
     c("Method","Flat bias","Drift bias","Flat RMSE","Drift RMSE","Change","MCSE"),c(20,13,13,14,14,13,13),
     "Change equals root mean squared error (RMSE) with drift minus RMSE without drift. Monte Carlo standard errors preserve pairing. The exponent in the assay mapping is fixed at 0.75.",
     paste("Year",a$year))
+# Preserve the original exhibit identifiers and insert the new panels beside their anchors.
+sci <- function(x) ifelse(x==0,"0",sprintf("%.2e",x))
+u <- z26$lp_tests
+b <- z26$increments
+put("S4b","Agreement of analytic extrema with independent calculations",
+    data.frame(test=c("Direct increments","One-jump LP","Divisible-budget LP","LP versus LP"),
+               n=c(nrow(b),rep(nrow(u),3)),
+               max=sci(c(max(b$error),max(u$one_error),max(u$split_error),max(u$between)))),
+    c("Comparison","Cases","Max. absolute difference"),c(46,19,35),
+    paste("Each case compares both endpoints on the log scale. The direct calculation uses three visit pairs,",
+          "five loss rules and three assay designs. The two linear programs (LPs) share the same signed contrasts.",
+          "The earlier numerical experiment appears in Table S4a."))
+a <- sel(z26$path_counts,"rule",ord)
+paths <- z26$paths
+count <- function(y) as.numeric(tapply(y,paths$rule,sum)[ord])
+valid <- is.finite(paths$min_rate)
+check_rate <- paths$min_rate<=rules$rate[match(paths$rule,ord)]+1e-10
+stopifnot(all(check_rate==paths$one),same(count(paths$split_only),a$split_only),
+          all(a$one+a$split_only==a$divisible))
+put("S4c","Feasible paths under a single jump and a divisible jump budget",
+    data.frame(loss,count(rep(1,nrow(paths))),count(valid),a$one,a$divisible,a$split_only,
+               count(check_rate!=paths$one)),
+    c("Loss rule","Tested","Finite rate","One jump","Divisible","Split only","Rate errors"),
+    c(21,11,14,13,14,13,14),
+    paste("The grid uses six deviations from each of three rate caps. Counts describe designed configurations.",
+          "Finite rate excludes negative increments. Split only counts paths admitted by the divisible budget",
+          "that violate the single-jump restriction. Rate errors compare the minimum-rate criterion with path feasibility."))
+a <- z26$slope_bounds
+a <- a[order(match(a$assay,assays),match(a$rule,ord)),]
+put("S4d","Structural offsets for the change in annual log slope",
+    data.frame(loss[match(a$rule,ord)],f3(a$A),f3(ifelse(abs(a$lower)<1e-12,0,a$lower)),
+               f3(a$upper),sci(a$error)),
+    c("Loss rule","Assay term","Lower","Upper","Max. LP error"),c(26,20,16,16,22),
+    paste("The year 7 to 10 log slope minus the year 5 to 7 log slope uses weights (1/2, -5/6, 1/3).",
+          "Offsets are per year. A constant or linear log assay effect cancels. LP denotes linear programming."),
+    alab[match(a$assay,assays)])
+a <- z26$thresholds
+rr <- z26$tolerance_ranks
+pd <- z26$paired
+lookup26 <- function(scope_id,metric_id,field) {
+  y <- pd[pd$scope==scope_id & pd$metric==metric_id,]
+  y[[field]][match(a$method,y$method)]
+}
+show_d <- function(s,p) {
+  x <- lookup26(s,p,"difference")
+  se <- lookup26(s,p,"mcse")
+  ifelse(a$method=="Direct","Ref.",paste0(f3(x)," (",fmt(se,5),")"))
+}
+# One numeric block per scope and a separate line for each deployed threshold.
+block26 <- function(s) {
+  q <- a
+  data.frame(method_label[match(q$method,methods26)],show_d(s,"coverage_pp"),
+    show_d(s,pairs[1]),show_d(s,pairs[2]),show_d(s,pairs[3]))
+}
+hdr <- c("Method","Joint (pp)","Y7/5","Y10/5","Y10/7")
+ncal <- one(unique(z26$jobs$B[z26$jobs$phase=="calibration"]))
+rk <- rr$rank[match(ifelse(a$method=="Level","Direct",a$method),rr$method)]
+rk[a$method=="Bonferroni"] <- ceiling((ncal+1)*(1-.05/length(pairs)))
+cutblock <- data.frame(method_label[match(a$method,methods26)],paste("Rank",rk),
+                       f3(a$Y7_Y5),f3(a$Y10_Y5),f3(a$Y10_Y7))
+z <- bind(lapply(list(cutblock,block26("Library"),block26("M4")),function(x) setNames(x,hdr)))
+put("S10b","Deployed cutoffs and paired differences from Direct",
+    z,c("Method","Rank or joint","Y7/5","Y10/5","Y10/7"),c(17,20,21,21,21),
+    paste("The first block gives the within-cell rank and deployed multipliers. The following blocks give",
+          "joint coverage differences in percentage points (pp) and log-width differences for each pair.",
+          "Parentheses give paired Monte Carlo standard errors conditional on calibration. Each difference subtracts Direct.",
+          "Level box uses a level-score cutoff. The oracle has no deployable common cutoff."),
+    rep(c("Calibration rank and multipliers","Library differences (24,000 histories)",
+          "M4 differences (2,000 histories)"),each=nrow(a)))
+a <- z26$slope_summary
+a <- a[order(a$scope,match(a$method,c("Standalone","Four","Propagated"))),]
+put("S10c","Calibration of the change in annual log slope",
+    data.frame(a$method,fmt(a$slope_coverage),fmt(a$minimum),fmt(a$four_coverage),f3(a$slope_width)),
+    c("Rule","Slope (%)","Min (%)","Joint (%)","Mean width"),c(24,17,16,20,23),
+    paste("Min denotes the lowest slope coverage across cells. Joint covers the three reference log ratios and slope change.",
+          "Standalone calibrates the slope alone, so its joint result is descriptive. Four uses one maximum over four scores.",
+          "Propagated subtracts the annualized pair intervals. The two latter methods share a radius under sum-of-scales weighting.",
+          "Width is in annual log units."),ifelse(a$scope=="M4","Outside library (M4)","Reference library"))
+a <- z26$repeated_calibration
+a <- a[order(match(a$design,c("Uniform","Separated","Overlap","Discrete")),match(a$method,rr$method)),]
+prob <- function(x) ifelse(x>0 & x<.000001,sci(x),fmt(x,6))
+put("S10d","Conditional coverage failures across repeated calibrations",
+    data.frame(a$method,rr$rank[match(a$method,rr$method)],prob(a$failure),prob(a$exact),prob(a$se),prob(a$upper95)),
+    c("Rule","Rank","Observed","Exact","MCSE","Upper 95%"),c(18,10,17,18,18,19),
+    paste("Failure occurs when the common threshold gives population coverage below 95% in any cell.",
+          "Entries are proportions from",one(unique(a$replications)),"replications per design.",
+          "MCSE uses the exact probability. Upper 95% is a one-sided exact binomial limit.",
+          "Direct targets coverage averaged over calibration. Common and Adjusted target conditional protection."),
+    a$design)
+stress_table()
+a <- z26$structural_width
+a <- a[order(a$scope,match(a$method,methods26)),]
+stopifnot(same(a$box-a$path,a$saving),same(100*a$saving/a$box,a$percent),
+   max(abs(a$saving-focus$time_saved))<1e-8)
+put("S14c","Year 7 to year 5 width decomposition under alternative calibration rules",
+    data.frame(a$method,f3(a$Y7_Y5),f3(a$box),f3(a$path),f3(a$saving),fmt(a$percent)),
+    c("Rule","Reference","Adjusted box","Path","Saving","Reduction (%)"),c(19,16,19,13,14,19),
+    paste("All widths use natural logs. Both methods remove the shared constant shift and use the same reference radius.",
+          "The annual rate cap is",fmt(focus$rate),"with no jump. The adjusted box is the reduction denominator.",
+          "The library Direct row reproduces Table 1. The M4 analysis uses the library cutoffs."),
+    ifelse(a$scope=="M4","Outside library (M4)","Reference library"))
+ids27 <- c(as.character(1:3),unlist(lapply(1:23,function(i)
+  paste0("S",i,if(i %in% c(4,10)) letters[1:4] else if(i==14) letters[1:3] else ""))))
+stopifnot(setequal(names(tables),ids27),length(tables)==length(ids27))
+tables <- tables[ids27]
 ```
 ```{r editable-documents,include=FALSE}
 # Generate native editable Word tables without an office installation.
@@ -1112,7 +1372,7 @@ supmap <- data.frame(
           "Reference likelihood and weights","Calibration experiment","Sensitivity and declarations",
           "Clinical comparisons","Transport and assay choice","Sampling and predictive checks",
           "Robustness of the reference model"),
-  tables=c("S1 to S3","S4","S5 to S8","S9 to S10","S11 to S14","S15 to S17",
+  tables=c("S1 to S3","S4a to S4d","S5 to S8","S9 to S10d","S11 to S14c","S15 to S17",
            "S18 to S19","S20 to S21","S22 to S23"),
   figures=c("","","","","S1","S2","S3","S4","S5 and S6"))
 csv(supmap,dest("audit","supplement_map.csv"))
@@ -1127,7 +1387,7 @@ stopifnot(all(abs(rowSums(as.matrix(sbc[paste0("r",0:4)]))-sbc$n)<1e-8),
           identical(sha(file.path(d,"SHA256SUMS")),snap))
 stopifnot(file.copy(book,dest("audit",paste0(name,".Rmd")),overwrite=TRUE))
 writeLines(capture.output(sessionInfo()),dest("audit","session.txt"))
-saveRDS(list(tables=tables,figures=caption_rows,source=sources,code=code,release=snap),
+saveRDS(list(tables=tables,figures=caption_rows,source=sources,extension=audit26,links=ext_map,code=code,release=snap),
         dest("audit","publication.rds"))
 artifacts <- setdiff(list.files(out,recursive=TRUE),"SHA256SUMS")
 hash <- vapply(dest(artifacts),sha,"")
@@ -1185,3 +1445,267 @@ The output directory is `r substring(out,nchar(root)+2L)`. For each figure submi
 The source map, figure index, supplementary section map, rendered table values and file checksums
 support the final manuscript audit. The audit folder is for internal use.
 
+
+```{r embedded-results,eval=FALSE,include=FALSE}
+#26A:H4sIAAAAAAAAA+19B1wUufv3Dh2xYK8o9q7bi4oZe+8NPRS2wiqwsDS72LtiL6ce9nLqYe8u6tl774iKYhcBGyq+zzKZYRnYAyz/
+#26A:n3fv5MPDM0meJE+e5JvJk92d8SzA4/FseXb28B+Ix7Pv1bN1fTmPZ1McInaY2wIVAiLgLzXzurM7c237wQXEbTKu7XjO5ooClQHa
+#26A:ELhwpVrISHRQ+2nVg0JwzMWoDdKG6kP1hkA6yS5Eq9UAT8cF6dpInZyv1clUaolGKRWqNCKRVM3XSqRaLV/KF0uESolALhCoBHKx
+#26A:SCCRKIVqvkYp0Mk1Wr5GrVOIRDLoSWGop6ApiZcRaE4HFI85K52Rf7YhIzDySSx+tVdGYFnBVqMPwEayoQxqNmYWEScQoW1VHMu5
+#26A:ZshiQ/aVefeV0AbsK+CzYzJasIe/IUiLjZeOh64ENIiHMqPWIli4VAulv15lVJqN7x7qZ9SG+Bn8NfQwlG2h9fd3VxvCtUalr9Yd
+#26A:xslfOcS9VlBQbSxQsI9eE+qHM3BamS5Gva8+UOnvHoEzNWFqc/04vzhVRqNVGwKCDCF6y6x2gWqjNkAbGOquDdQEGfSBobQqhXvo
+#26A:A339te4DwwKC3Dt2pdtvqQ/Xh+hVkMGkFe8ZYYCYu85gDAjzV1pOq0IZpnHXDg6FVpR0J5vpdPpArXtIRp5aGaiGTisttHJrBkbw
+#26A:04eEGoxD3EPUBqPWXaPX6bRGLYgypupp8AcrQYo7/B/kHq43ZG27XIuwUINO524warRG6Et2iaY99LTCYJ1wPZXprlSB/d1D9IPd
+#26A:e7RyD/IPC4HWQ8BModpAbQhk+/sbIsztmo2UMbJWggfmTWJZ6TH+WTmd3mskJR/Ru2vRhPlh1uq1CBntNy3awOVJjWvz8syHXk9e
+#26A:vP+vtlY5S/4f2i+A+098O5kxSXzlZcWeXag2JJTGqUEVojWGw/KE4eavD9DTmXZBypAQFrCdjYaIBjSyM1aASPj39evXN+ylUu2f
+#26A:UTrLildAowxVNtAZoTwvA84ZMHaA5QGk7OR00QCDRuvPRbgIF+EiXISLcBEuwkW4yH874uyn9Nd5g/uq5RK4BC6BS+ASuAQugUvg
+#26A:ErgELoFL4BK4hG9I0IX5+3MJXAKXwCVwCVwCl8AlcAlcApfAJXAJXMK3JoSEaoO8DYH+Q7gELoFL4BK4BC6BS+ASuAQugUvgErgE
+#26A:LiH/CU5qQ4BKH8j8KI2Lc3EuzsW5OBfn4lyci3NxLs7FufiPjtuYH+lhJ+dRDxAxP87D/JQk82N2zM9RcgByNMsDmcuZH1DiAlSQ
+#26A:Rz0KhH5giytQUaBiPOrhPyWASgKVAioNVAaoLFA5oPJAFYDcgCoCVQJyB6oMVAWoKlA1oOpANYBqAtUCqg1UB6guUD2g+kANgBoC
+#26A:8YEEQEIgEZAYSAIkBZIBmfunAGoE1BioCY96TkxTIAREAjUDag7UAqglUCug1kBtgNoCtQNqD9QBqCNQJ6DOQF2AugJ1A+oO1AOo
+#26A:J1AvoN5AfYA8gfoC9QP6DcgLqD/QACBvIB8gJZAKSA1kfnaU+XkpOiBfID8gPdBAoEFA5ifdmB/IFAhkAAoCCgYyApmfwBIKZH7g
+#26A:TThQBNBgoCFAQ4GGAQ0HGgFkfkLOKKBIoNFAY4DGAo0DGg80AWgi0CSgyUBTgKYCTQOaDjQDaCZQFNAsoNlAc4DmApkfdDMfaAHQ
+#26A:QqBFQIuBfgdaArQUaBnQH0DRQMuBVgCtBFoFtBpoDdBaoHVA64HMz636E2gj0CagzUB/AcUAbQHaCrQNaDvQDqCdQLuAdgPtAdoL
+#26A:tA9oP9ABoINAJqBYoENAh4GOAP0NdBToGNBxoBNAJ4FOAZ0GOgN0Fugc0HmgC0AXgS4BXQa6AnQV6BrQdaAbPA5fHL44fHH44vDF
+#26A:4YvDF4cvDl8cvjh8cfji8PV/gy8bM3Yyzjn+TYH4XyvABS7kM9API85r+s8Ov5o+XODC94RfbT7/avpwgQv/vwT2CwAs063J5yf9
+#26A:W/T5lQKnz68XcnpxRV7SrdWT1/R/mz7fW8+PCpw+/6bAnXNwgQv/F+FXW4d+NX24wIXvCb/afP7V9OECF/5/Cf90zpET/v4p/Ufr
+#26A:k5/0nxXy2+7PXq+49fDbzxX+aY7nlP5f0edHpH9P+FHt/iisc/uNfwr/znMOLnCBC1zgAhe4wAUucCGv4X/lD/xK5xy56ZOTLBd+
+#26A:zfCr+bc/W5+81v+zzzm+R5+8lOfCjww25t942clHJVFRjv9YTge0s0Hz9DTFa3QM82uY395z+eDuE4NoeUYur/LHWHK5yV9j5bM5
+#26A:Wx7Hc+Pfah+0aY5t+or3Tzn7WLHPAWwfmuemf37l/+32OYv7yebW9PnZ8r+afS4NezCq+q3kbNyaPj9b/ifZB21zveyyePB+dKLb
+#26A:8/EVd3dHF7dPGNPp2Wp0nSzdvOAQd3S/7hKfv08XRA/faGJXFWvPyOVVns5nc2vydLo1zpan47lxWj6/nOpnD4bnzT55l/+32+f8
+#26A:zo3jjod3Ynhu+udX/t9un8vTdx6Wl6uWjVvT52fL/2r2uZUccSj+hptVzq7/V5P/2faJW3Wj2Q5ZeaucXf+vJv+z7XPhZZ3xYWme
+#26A:6Aa+H929O7zl3dbn0H28TiTief3M/t7y57EDGLm8ytP5bG5Nnk63xtnydDw3Tsvnl9/A9yGa580+eZf/t9vnjl1Hu5TSXRmem/75
+#26A:lf+32+cevk+zuTV9frb8r2afh/h+a42z6//V5H+2fR7pEm2qtFtplbPr/9Xkf7J9/tfnbP9VnlvA52BJVs8bc+bW5a2cB+X5PPNa
+#26A:Vnm6PYbncr70zeer9Dkim7P6m+28MRf7WD2ftGKfXM8z/1f2ofVhnw9ibvV8NTd5a+eN1uyT2/kk2z75PM/8YefzrPO+XM+frclb
+#26A:O1+1Jp/beSPbPvk8n/zG8/nn2frLOu/L1T7W5K3Zx5p8bueNbPvk8XwSnQqb69JCuoPxw9ic8iO64X3v2Wz+mjVuTd7afprmufmD
+#26A:bE7rl5s/SHNar6zc+n6etk/W/vWw4medtWKP3OSz+2vWeG7+Xc72yd0f/D777GL6y/avsvpZ2e2Tm7w1f80az82/Y/O8+oPfah9q
+#26A:PvfNNj+t+U3WzjesyVuzgzX53Pw1Ns+rf0fz/PqDuc1Ptv+TX/nc/He2fG7+aW7+mTV/jeb59e9ym59s/ye/8rnZhy2fm31y88+s
+#26A:+Ws0z6d/x+PZ2fB4xFce9axeB/weFjtjmL+WvlYrQ+hrW0Mgfems0YfrQ/QqRq5ASJC/PjTL2zMD9IHeRmWolmrFztyK+enANpHw
+#26A:7+vXTyeodHu6dYKuSaMMVTbQGZUB5mfdpkOz5mcH22EpeyvvjnHWhfn7U83hBD+lv84ywT7AoNH607mZ7/qktDI/19j8/GAnTObv
+#26A:EBWwyGvLyitnkVeBlzW4suxql4Nd82rLHG339VO+bOfAs8mQqk9boq/Mu68ERxz6CvjsmIwT5AS/Q5A13SyBZz2SDbB5SMgG+twT
+#26A:fv5rgLn+/lf7m3VeO4T4KY2M1H8hZq8x6nWh/+qIU4g2SGkxH/678Yzv4Ga87yDHYMI+kOmVLiOYHngErbxeoKnpCU5Px+nJOP0x
+#26A:dbaRjb+n9oyxdgePJL859JfpS8/ZVXvWlJo2/HlSYd+0iSn2z/5HVrZ+bNrOu/bsyKvNpttrNRuRTznTm7bLnq9d4mpKODB1dMNJ
+#26A:JUxPP68r81dBaSzP42mRAN/lppQRI4uNbVfblHjj6+wp0y+bnvUtZ3joss70ZHP/O913HTV9KBk29crKYrH2J4ecr/vOzZQ+94/Z
+#26A:PF1l0/XeXYsmzA/LxhOvuJ0evVZjeut0XLbR84Lp5ZOFG0/2Gmx6kz75uNPoY7E2bl8khmM2pg/F7dZ1bXjblPRix9h3zedl419K
+#26A:/tl6/LIDsY7rp79t0HNkLDGvePHHawbmZu+fHRC2N8L2RtjePz0d2/f/mv+v7f3/X8jZFwxS6o30tYX/Yq8MCVHSd1B7f0OElpay
+#26A:DwsKyoxojUaD0YoXczlfXow99VZQIpVHeWDcW2m4t9Jwb6X5OW99ugl0C+g20B2gu0BxQPeA4oHuAz0AegiUAPQI6DFQItAToKdA
+#26A:z4CeA70Aegn0Cug1UBLQG6BkoBQgM57fAr0Deg/0AegjUBrQJ6DPQF94GesA7yv+gRf8I8yrFeCfAPwTgH8C8E8A/gnAPwH4JwD/
+#26A:BOCfAPwT5nUD8E8A/glXIMA/AfgnAP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLwT7gDAf4JwD8B+CcA/wTgnwD8E4B/
+#26A:AvBPAP4JwD8B+CcA/wTgnwD8E4B/gg8E+CcA/wTgnwD8E4B/AvBPAP4JwD8B+CcA/wTgnwD8E4B/AvBPAP4JEgjwTwD+CcA/Afgn
+#26A:AP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BNdgQD/BOCfAPwTgH8C8E8A/gnAPwH4JwD/BOCfAPwTgH8C8E8A/gnAP+EDBPgn
+#26A:AP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLwTwD+iSAgwD8B+CcA/wTgnwD8E4B/AvBPAP4JwD8B+CcA/wTgnwD8E4B/
+#26A:AvBPRAIB/gnAPwH4JwD/BOCfAPwTgH8C8E8A/gnAPwH4JwD/BOCfAPwTgH8iCgjwTwD+CcA/AfgnAP8E4J8A/BOAfwLwTwD+CcA/
+#26A:AfgnAP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOA
+#26A:fwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLwTwD+CcA/Afgn
+#26A:AP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLwTwD+CcA/AfgnAP8E4J8A/BOAfwLw
+#26A:TwD+CcA/3M8z7+vme7j5nm6+n5vv73YW3MEibo/JzkLeHl87WKQ7YHkbVnkbC3kbVr2Wsnasuu1YZKmbg4W8ZR0OFnXYsOqyYbVr
+#26A:KU/XScvYWvTVgVWH5bU9S9Yyz84ij+67pb1om1q2bWlful0Hi/I2FvIOrHrZY2M5jnT9drys+zj2mFjayLLfdqx6bFl5thbptE3p
+#26A:Oi3rsRw7tn7W9M6pXcv27Fnl2Xpb2s7WIo0uY1mvZTtse1iSHStuOa7suWppZ8vylv2jr9k6sO1pbc5azkHLPbplm7Y51GvLy64f
+#26A:G68OvKy2stTbliXvwMtZF/Ya4ZCDrGW/bHnZ7WE5hpbziI2RnOYKG6OWuLXhZZ8L7HWFPQfseNnnn6Ut7HjZ5wmtf07jyJ5DObVv
+#26A:OZ5s+1iSZVs5rSuWOLQcJ/b6azlOlrrn1G/2GFnWyU6zXF8s7WC5PlniylLect5bpuXUB8v111IPS1ux12jL+c/WwcZKe5YYZa/H
+#26A:bCyw554tL3ufLcc3p/uo5fhmYiLjBIdI9YDdoTl4/BZD8Rh/HC9BcU8/ijfGct1bUpyP45WfUFyB5ZdPo3i4HcX7Yzm1E8UDUik+
+#26A:6Q6Od6V4VFuKe8VTPKwKxUcWwOU1FCdxfTN9KF4nkuKBuykuiqK42wmKd8bxbmUoPtgd928wxXvg/oypRXFDAsVnN6L4uDMUb091
+#26A:2GMg1k87l+IT1lF81AWKh9D6JWN9+1E8ErfXyZPi03B7vh1xOapjHhMXU3wotmMdXN8CbJ8W3XE5V4orH1DcC7c/kfrA22MstsuQ
+#26A:gdgunSneFdtDG0Tx6bg/PXF8WAzuf3vcDtXvJk+SqHgwHjcfPJ7t3HH6Fdwerqc/bmfMJIq3xv3t85niLXH+ANyP6bi/vQ5jPStT
+#26A:vDnWbxbWy4jnmx7btXsNrA8eb70DxQfhcfTC+kRiO0RifVridn13UlxDAcFjQjmKB3hRvDfmQ25RPAzHO9ejePVY3D8excdvxXpi
+#26A:uxjHULwf1ns4luuC4z4XKO5NUrwZtq8Wl9fifgTidrpg+RlYbiXG0wQ87j34FA/CvBKuRy+muGohxRW4nuBiFP+tK07HPDQa6yXH
+#26A:9cZTfCiex4s3UHwwlvPD8/M33G5nrLcGt9May3XF818SSXED1n/hUVzPdoobKUN5hJFZy4VjvGjx/IzA82oYLicviMsdxP11zWoP
+#26A:gw/F1TjeDePfKzZr/6dh/brj/itx/cqeFO+Ly1PLI8+jHtazTxLFI/F6FITx2RfX54/1GTKO4rWwXXqvofgkXD4U46sVzm8ahO3i
+#26A:TfFBhXF7MVh/bK8/cDuR6RTv34Ti7U5RfCxe3wfh+eeP+zVzI+4fLu+3l+JD8byZ9TfFPbG9B+P22mG91Da4frxutsP16B5TvBfu
+#26A:93R8X/DFeo/A64FsJMXH4fo0HygeUY3iKh7FQ9wp7oPrE+B1fRC2lxrbayCOd4rF9eL+9sJ6ac/h9rEebfG6QI+PL77fBF+guNd+
+#26A:ig/xoXhDrOdY3J9GeP1bivsfjvWKxOuBDNsrEOMkLIni3ZviduIo3jEe9w/L9cPjF4blInH7oXjchmE8dyAp3grjsz7WT36D4i1x
+#26A:3BP31wvf1xvh9iLwfJRHUbwzXu+64HWuCx738BEUn4bLk9g+rXE7EUMp7reE4uMbUFz/AqfzcX8x7mfi/nXAenXDuBmB+9kb603v
+#26A:J2iceoVSfBTWY0Yktg++H4dh+a7zKG7oSvEB+H7u7UpxFUnxytEU74/HqS3GQ/glbBdsV+r2C+OE51cE7v9EXO9ofB9S4vksdad4
+#26A:yyTcLh63YDzvR+LxG4rXNx3GZ3vcvhbrE6mkeF287vrgenR8io/HduiJ9yUk7pcuiOIL8PwMxnYbifvbGuupxPfb3njdHBaP+4/X
+#26A:mdZ4fnSk68X32f7YDm1xfeH4fkLvxwIiKa7xwfwZxdVYXyNef6fj/aMWy/XF7Y3G7fjifDWeV/Wwfp1wPRq8TkXg+jphPPfD9vTD
+#26A:+4UAfN8cg+drIzwP6Xnmh+dPOLbj6ChcD55P7bpSfFwSbnc+xQe5Unwqbj8A7zd643nfH++/PHD/erhTPGgVbg+P//g0ig/HerXD
+#26A:49UHrys98Drsgcu3xOPqRY97NMWNYRSPxOtnd7wedcD3MzXuR11cjx6vt0as70w+bo/ep+B+LsTl+uB2BuD78Zggik/B4yTB83cA
+#26A:xs0YbC9PvL/1xHoNi6J48GaKd8H66XG6IJ7i7TGu+uP8P/C6EYnnXz88bhqcPwyPb1t6vcXlw3F/6f0rvS/3xu1F4PEIxPX/hu1O
+#26A:YrvXjsX2wfgdj/sVjPHYD8en87PWp8Z2GkhSfCye39TyCuPjivXC83Qw1qcn3m/Q9+VAvK+i99PBeH3qjPN74vaN2B6/YTt0xOOq
+#26A:DMT6dMXpGCdeuHwwHm9639YPj1dXH4oXxe2F4Hn5G8bjBLyOjcH9I/E+rBa283CsbxC+H/hTjo1HOO53Y9zfcfg+5x+D86NxeXw/
+#26A:no79KiW+H+twuhLP/z+w39gJ19cD96M7xpU/7m9XrL8P1pvE86A5tlsIHs9u8RSPwHiecJfiPbHfMYSPy5WiuArPs+4Yz0HHMMf1
+#26A:jMX7jiDKLk2+4nWS3heEYLu0j8zgjJ+uSaLSrfrpOorn2U/Hdgin13F3iqvxuH2zn66mOIqlOOOnY55nP70i7h9lB48euN1sfjrG
+#26A:KeOnY/xb9dPxepnNT8fj9cP9dDz/8+yn43YYPx3P07z66U+xHsEY9/Q+uR3WO89+Or4ftIymOOOnY7lc/XS879djO1r10/H8otcf
+#26A:xk/H62M2P92X4oyf7kPx3gNwv3B92fx0rF82Px2PA9tPH4bX9y5JWG9cnvHTsX0ZPx2vr4H4PsH46ViO8dPxvLbqp0spzvjpsRRn
+#26A:/HQ8PxRYD8ZPx/UwfjqeN9n8dDxfsvnpWM/WuN1v9tOx3cPx+qOlDJ53Px2PF+On431dN3rdwfZg/HQ8btn89N4U74vTGT8d96cP
+#26A:7k8k9nPz7KevoPgkPN559tOx3l54ffkD42g01iubn47rGZSE9cHr5ky8juXqp2M7WvXT8Tyz6qdjvRg/Ha8H2fx0bMdsfjq+L/i4
+#26A:Uzybn76M4oyfjvtn1U/H/Wb8dFyvL97/59lPx/N8Ke6/VT8dz99sfjpeXzrS56BsP53el+L2Q2MoPgzvkxg/HetVH+vP+Om43554
+#26A:/2zVT8d2yLOfjsszfjruJ+On4/K5+ul4nKz56WF43czmp+N9mlU/fQHFrfrpuP3KURS36qfj/tL7tmx+OsZXrn46nkdW/XTcL8ZP
+#26A:x7hm/HTcv2x+OrZXT9wPsjnOD6L4AtyP4MFZ22X8dDeK59lPp89NMH4ZP92V4oyfjueTBo8T46fjfaYR6zkd40WL5Rg/HdvZF+er
+#26A:sd74O8LZ/XSMG8ZPx/mMn47n6ZhrFG+E9bfqp8/G9dB+ug/FGT8dyzF+Om4/Vz+dT/Fsfvo7ijN+OtaL8dNjcT3uFGf89CiKf7ef
+#26A:jtfJXP10bCerfjreHwzAeGL8dLwu0PeRYXify/jpGI9W/XSc/wd9bkn76RgvjJ9+geJW/XRXXJ7206MpHoHPy7P56XjdYPx0bK/x
+#26A:eJ8fjNf5fjh9Ol4vGT8d220g1iebn07rZc1Px/KB+H5q1U/H45VnPx2Xo+dPNj+d3reRFC9K+zlBuH7cv3z76Xj8GT89muLjsN39
+#26A:aRzi9OEYx4yfHktxHU5X4nn0B57vefbT8XwkwynO+OkxFP9hfjreD4/F+uTqp1N60n56E0qNbKFJFObRmMdiHsPi0VnLedDlafn4
+#26A:rHGmfrreGFY6K86k0/VdyJs8kx9lpR6ax1jRI54VZ7WbrR2cb81e7PaZeEzO3Go7tBzdHt1OdC7lIv9ZD3Z6Nu7DapfFs+kXlEs+
+#26A:XW8U5vEsuahc9IvJOZ+Rs6Yfq51serH1i2bFY3Mux8RvsNpn58ez2mHHo1nydD3sduNzlsvWTnTO9VvDnbX5yowTrQ9bT1Y5tl5M
+#26A:/VFW2o1lpVuTi7ciz46z9Mlmn1grcnR6LvLW2mfj01pgxiGIVS4+Z72s1nMhq7yHlXRGPp6Vf4GVHpM1PVt77PqiWeXi/0HZHPKt
+#26A:thObc362+0p0Vrl8r6dsfeh6relFtxfE0icK86Rc2qPlY1jxC1nrt1aOicezysWweBRLniWXrX66HKt9pl/WysVmLWcNB3ldR63i
+#26A:Md5K/oWc9WLyo3PJp+tnyVldH79Vj6is7bHbt1ZPtvxIzKNZ6UlZ9co2/vFZ688279ntRGdNZ7drbZ2w1h+r6yXN41lxVv3W9m3s
+#26A:kNv+MBve4rPKWVufsuE1xgpn1xedNz2ZdHb7uLw1HOaKTyvy1kI2e7PLx2blVtuJtJIezarnQs75VvXD9VmdL5GsfHb7F6y0S6fH
+#26A:5tJuFKt+VjmGJ7HKxWaVZ+qNspIew4rHWkmPzlmOXY/V/TSdf8FKfjyL+2SVz81ebL1yxdOFrJwpT6dH59x+Xte1bHrS5aNybi+/
+#26A:Idt4RGetL7f9Xfb7YJZf0tNPLLML1YbQTylxMD/wKzQEx5wNgVpv6ofyVIIL9QAwyyRHlTY0QqsNzPmn9OkF8/VT+gJYqiCWsm3B
+#26A:F2ReCjMvRZmX4sxLSealNPNSlnkpz7xUMJcCfuZlZmsCIY/6aX5BlHj+ryGo7E70Wm1zZ+8wMYqbdLzL9rE+6LFo1lnTdG/0aECH
+#26A:xvXEgehV/wnlGzW7jOJuNtCn19agx6pxt95/kKBbD//08+YFotROy+a+fBuMbjk++LNyhXkoARlGrPDuRrdD2pYMWlLnZTzJGzS4
+#26A:xqEHzuj91kaeoeJdKLX0mrBE9RWSt3jKUjeNieSNXjLML+Agerdux8Vbk7ehlDGKa9Mq+KLUwnFdD/11lnS4unpxnTGd0TvTxf4z
+#26A:Z85A6XsqpOlvT2T686T3A1SlyBaUVHT9m5EGFbo3dH1qhQkb0OMNNXyLn5uDHm2q4SPk70evXZ4f7ln+Gbo34U7UXtFS9Pj4qKVR
+#26A:ZfahOxVqy0YOdEepB8bPblF6Abq1xHV4uwdilLDTrXC36rLMdsacnvN7dSFKal3KMYHYguJtJ3kd3ZmKHn9Y/9Vwuhp6XPK+6GGn
+#26A:o+j1SNHhTUVqoHvXZtTYJrFHj1NkmxZN3ITufO0ZnD6wLkp9abfV5XYpdOtdr6IX2pdDCV/e7xJ+avp/PT4oamtT1ZAv59Dvry+N
+#26A:8lo6Ga05I9IpnjVGUem17zvv24Omzrr8ct28OWhRQmdPaVQMWl2s1JiZq/1QlLhCVOmzg1HoxKgVtz7PQlFPGjYutfMRWuH/1Lts
+#26A:sTVo/pt+M0dmfIeKaufO0oNfnw1NQg+VY5LLVWiJLr10vXNw6BkUd/J2qeN/lUS3mnaYF9p0KEqQeBXrlnoCXYrvLivYtieKa3il
+#26A:bPz2nuhSG5f647fcRomyLUtKe3igi9HyDjVF0K9NYvWnmb2Ydp4+sXuaNKkmSl7Y2aVTXQI9cF8xNrpYT/SUSDg0ZLoMJU5SXF90
+#26A:yYRSPB4kjQt8he7/Xb7njCARevKn75A9vV6geN9108scH4nevZYM26R6heImFnfoXLYNSiybUOTBn9eYdm4VGnQ+amoyehiS/DTm
+#26A:zX10uaPIcKBxdXRzxsHNPiEP0fWj3kMKrz+FEgqsd3g++Q26dGXT466iseimuNNzW0McuhCt2Tu3yyv0RPukSUiZ4+hc8ueaL+c6
+#26A:oWuXp7QpFhjOWtYK0MuaWutPP+LLoaXeqFUzz2XqqA1nnv7l0MIQEGAIpJ9i1EwzMCwklHnwlF1rQxjzyJAe/oYg5jEjuT9sLudn
+#26A:i6R+19Mls3akQHNDoM68GAfq89M1alzsmfmO5wmzbtC4xrjLJo/HO8/yeNysy+f4UEqHAG2on0GTT3v/s12ZEfkJNs28h1FPY+tE
+#26A:3yA76lVGpXEIF+WiXJSL5jVq00mc56usK07WXfM3Xgq/+1L03Zfi776UfPel9LsvZd99Kf/uS8X3Xlo6Sd94KfjuS+F3X4rydZkV
+#26A:Vj9kn4BzuxiVauaRdVzFXMVcxVzF7IozHj9lfkSi4wWO8knUQ1o7kX15GSFX7um8CMJi0vPOGQhnSc8UkTlk5j/F+Zj3uZbxkOI8
+#26A:198nKm9yjPxGsx5n8i5/hpL3PIn1jGf170JW3mc/1c881/8in/LvzObxzbd9+tw067+I9FxpNr84U/+CeFyqUuNCy+W5/pi8yTHy
+#26A:K6l2ehfHnGXP3q2p8e/tQyXg+cbLY0C3pwztUaBxHDpar29A37LT0J65m8WJTb2Z/Ngn7R7I2v3B8Lhq1YscTX6X5/rj16t6l3x1
+#26A:IO/yTteX1pqSd/3jFgXXGXAsHJ1qKym0m9yG/hboFBXx76jM+Se2NZluc+cVw+95tt85bdqJPNd/13nTlAiybJ7l70xb0Ex69mqe
+#26A:5bF90N3PMz37BVZAFyuMX+L3eRmTf3tA/5fLkm6hW+4uf534vRItl+f67710aLvJs2He9UGK95odXVAiIXEYWX0bevj29GFlWncm
+#26A:/3Gn9JCCn0+jR0nnO6wvtJWeb+jZ6cUFTj4UorhVHj3WrItB6VWuK8+2ckbPvdtV19WToOdLP5ARL+6ie/5X3jwIb4+SXTbVLbjn
+#26A:HUpYcWq/S/Bt0q7D6i11g6+gZEOVU93rPUTJi/o+khAf0fNHs7xKNr+OXvh0vVJ4WQSKV4xPv7v2L/T1mW301gqL0YvPOyevPncF
+#26A:vURlBu4YEY+u9g5zvte+BMkbWKPKfFVDlHy054f9pdeTxcJdFWdVaSTv72UTFzftSfKe2z04V7YmepPi6DbT9Ai9eO7vUP/lPhQ/
+#26A:uYjhYNfnJK9FY+95S/ehl1Mu+H+NXYZenovYsyT6bxRnuHC39W2EUuo5nHt3PRE9ejGp1YPaX0j7mcmmlVXXo5R5W2JmHtOilMNT
+#26A:+55oVRi92KivOed2R/Qqeq7XoTnT0f2xtis/3VhDEgpXx2fF1qHX7VQNy15ORq9nOdUc6NkSXW8ZoHD7eJXkHUsuM3JVKkppaHzc
+#26A:UruaLBYX6DDfC8pV1b9JrHeEJNqvVyXXRih5VIcrsoky9EWe6J5WozdK2uE169KVzaRr4Fn/8KCt6MvNd7NrxRxE6RV7uHca9RU9
+#26A:7Hv+/ZMJG9GXpR96COw1KOl1jfKqVY1J17UrXgZLfFB6M/E5Z+UllD5hxGnCUJyR+1R13cCkhGLotdPrwS2GXCULj49v33hDE/Rp
+#26A:T5ObwvhC6NOHPSmlVZvQfe250wN6LyQdpbsv9559GqVNNd0VdV1Bliu/eu2dyhtIx50bRrxf9oR0fPFh87rFfPS+xmhRxD5nlBb3
+#26A:d/8aDYzo1d6aTy7fL0AWlmv1fz15gD4Z75ZtOqMK+rRlj/PncbOZ+fZme7GZaxJFKOWr32uXobdI26cVP0/uJ0bJJVf37aNZh5JR
+#26A:kXGNor1QwpFqI/f2SUAf59ZuudH3CvqccCyocc9RZMG/Z4snTFGhtMpVb2pGTkNpXmnKqyHPUMpRv/Ep9/goRdJR/2jBZ/R260yP
+#26A:tK1OpP1in/ZufWuilD/qaA+fsEUpZ8qadnSVozsPRWXPDidJ52TS8Hf7fmShLkVEKwrUJd0aaEZfIo6SBUY3W9x3ey+ywIFUZJy1
+#26A:GH32bhn426o2KIX/ZsuqY93Q202rikg2pJH284bOP934NUpZvGvT+ovzUMrxJdfj3RahBOFfFecnNkKfSveo36bNEpS+2K1UUl8D
+#26A:WXgwoe81uwH6tHHlCpmNA/r0wvZB3ZQiKLW5tP3sAQVR6sG4xY36rULvDVVMAs1E0rGXXdv2Ca3QW4Hk2Pmtx9Fb5YGrw5e6onvj
+#26A:SUPTOSFkgR5HTnrX3kAWOiDZKgqKIN2WuDau+boLWSAhTpc86yHpUiWsjt8cHvricOzW5g0nSNsNu5737+lNOsiEvcq6hJClKhqm
+#26A:3m09k7Qr7Vb08/I+pF2rShWKHOGjZy4v7jZ16EDafl6suR3Xg3SYsyU0pOUkstTQiXOqT19B2g08fNsvsTFpt2hcqGe55oycjehq
+#26A:neYVj5N2M/fWO70zliwx+LxPg3VC0mZhrQqeIV1Jm8MHaj50PoESe6vd3j4dQLq2uy9ZPLY0WUzXpt3auclklW5HPXc3WUy6rlwb
+#26A:67QlkHQ9eXjpixF3SV7TyHJrwg+SNnPenhj1YQ5p97nL+8ZjOpIlEl5U/XpzEmmT1m9KaMHbpG31C+Fjkhox8y11VPUi49wqoifL
+#26A:B5088UdP0rGQ57lyZ6qj1CQ32wIhKvTWvUi6b8WJ6Inz3wumbYhC6dXX9Ps4qSJKdiuzoUj586RrymuFy4laKP30uVWjHj1CX4v1
+#26A:crY5tRy979R/VXDILvTuN98BU29XRM/u7q9ibOVLOlf7XCFUtxa9uxZNVm/5Eb0v8NKnXowExZ8/tH/UrMNkEZ8wvnGkD2lzC5Wf
+#26A:VvMWWXnVu7lH2viRrg5b28xt/4F0ravdNryemCRq7lk18NF29K6pR7lg8hV6tjfGYe+kA6SzXYP3Z8edR+92X/VoZTChdy/iqnzu
+#26A:n4wS/d77DbnTBNbXI8W3DRiPUup7jugxchZZNHl/TLm/Ecnr1NvL2ecsyTP+OX12zEj0Pq5oz8oVZ6APtep/doteil46BvdfOWMZ
+#26A:6VJXMqWO4jH6sKl72LrwVPTh0dXRV6unoQf9ii3am7iNLHJxyeTEJbNI24qNk5rP9CMrJyws2CBxHOlKjjj+5uEL0lW7Y0ZQty8k
+#26A:MUU5NNltH+nwZNiptHqp6NPElge6dWhAlj2y1njDMY501B1sqnMQk45LevkmOExHr3rfVoendiQdO/ltqvl5EPrMmxbV962ELCep
+#26A:vfRwh36k49nrqnK8QNLJrt/qwYaqtBxpX3tA3Js/T6GPAWkre8+uTJY+c/pMpzkepP0ywqlu9emk/fkxjROOitDzystdbg/ik8Vl
+#26A:uxNM7SuSjqXfNdv1XEhWX1qucuUjBcniy1c18e82jSx+blGzx+VLkbZ1OryJ7CUj7S8W2nbjY1+UJhsma1XfjywzWbWm/5tqpEO7
+#26A:joXvtqtBOgzvNan4MiJzfRMR0xp+Xomeral49HGn06Rtn3cjxy5sj97MOpPm1UWF3ux1lrZLLI8S6h4bX8wkQh8W1F74WL4SpZQ/
+#26A:NCKo0EHSZZ2jceG4+uhjxS2H99+ugD56yoPsBl5HKcStttW7BaPkecv2jZjvhl5ccRf7B6lIu8eninVuuR0lfy64cs6asyil5oTg
+#26A:g89C0e2UwpNnrGxLOs1tR74u3Jm0bbCuxU19Cll+1emOyk+3SOfyh6IG3BCRzr2ajS1OFEZp8XPfzNs7ESUvX75Y03M7enFvk2C5
+#26A:VkzapXbsojlVG6U4ddtxfsd9lCJKXCp/tQo9/P1Wt8f7HFFaEW/7rqM8USrySNzfhQfraLWxRQa6obQ/eJvbju2D0m6/N/a/uw2l
+#26A:DL/iemVwLEotZmw2+4Unel3lydXerhVgXSmzrNLeNyh1dPEKxJYmKDXG8Vyf1YVR3KjW7VpXTCCdPgadW1B1L2k7bI+jcN8sskKp
+#26A:mSEDtq0nnceWWvH0+ijS+cBY+cEwP/Rp0pv7C8/XJG2LPPB/M+Eq+jKjT48K+5+TJYM6Vt2DdpC2g5NFNTesJG1XT3HYNhahp03v
+#26A:+okj/Unb/hv04ko1ULrjljtSn2tkyePHtp/oV4m0PaG7P2YSn7R9u31D0MA0Wo4kVtuYZhyMQ59+6/ik39yGZPEbDYImxTQkbRya
+#26A:j9/u2ZG0aTg5NLjOMfT4j9bd9s5QkUX8VnnaanxJJ3X483hUhay8PurvhfYjSdcC8frqvw8lXRsu9d21wg597b6tbLNj3UjiTYT8
+#26A:o6cSfbq5d0DBnfXIEg3q1vFF20mbnl7KtHsOpM3I3nXvtBpj5TNr+xB15kfMWT7AzvJhKMGcFagN4Vqj0pcpEqAOyccn1Ph0IkCr
+#26A:DPSO0GtC/ax8Zr0tX59ZO2EpFyxl9XON/9OMrDqxT2/Y8ewnNtlTsh7bsGJZzn/+4esHWQ+C8BkS9QG6C+mZuA/CftrJJD1TJ0GY
+#26A:zDijno/uQohjnFHa6aed1mxO7dEMebp+9FE4SOAQ3Z3e5KHnqdfmV4wy0ZtB9OFjo677Vg9hNoMfjMM7zm4yj940ki4jj4/to/7A
+#26A:bBqfl3h668ASA6M/cXFjgULX9tA3ddJ24vgZ+wIGMDd/Yn2jWorFw5ibP9EuqWd8uz+YTULx4EONU/o3ojcJKKVB3QsLZg1l6re3
+#26A:nVBLfWQXvYijD5HVt3a52Z1Z7O0uX04Z6bCVWezt1KFLlJOU9E2BLPVKPM972Dv6poDeRZ/xbTsnJlP/amdbrPkQR4MWfbwxeUCb
+#26A:ntUZcPO+PDzkNewDA27eCmn/Bl3L0osAWWyH2+0NDTT0IoCSQ6opTWvCM8cXH2Yw44sPPZjxxYce9PjShx5WxzcKu4tZFhennBaX
+#26A:rAsKex35prUDAy5AH6gPCAuwspS8zddSgl8QSliBORflolyUi3JRLspFuSgX5aJclItyUS7KRbnovy6an+98/5pXWc9rfsg30f8b
+#26A:l9//ffr/xuX3/yrgv3H5/b9t+G9cfv8vNP4bl9//O5P/xuX3/1rmv3H5/b/5+W9cKrhL8+UP+P3Vf+Py+39F9t+4/P7fwv03LvP3
+#26A:i75/xWVWH+qfvkryT7G8fIUlLynWv67yD19k+aevxvxDLLev5eQWZ/0IK+8xzsacjTkbczbmbMzZmLMxZ2POxpyNORtzNuZszNmY
+#26A:szFn4x9u46xnPC707y+8g4Jo/fL6EwyuLFeWK8uV5cpyZbmyXFmuLFeWK8uV5cpyZbmyXFmu7L+lLPUabTEvj8F0LfndoZdu29Hh
+#26A:fls/VVva1BTvFdcLLU6k81HSgQJefj2C0LuKdfWDzkrRx9+nTdsyrB6TPzvsYY/J7v3QQs1W/0r9e6ElHp/vz5vViMlf3OHYjkOS
+#26A:AWi597LZEdXlaJVb/zs+9avGFs541OxZ07U63lW3dC1nutueaFbjpa0pPnX8xGEz/8xNb0Q9OldnintaSVzBrjI6Ne6pV4S2t+lJ
+#26A:0fLKKzeWofsZTzlZjN5NXSZrX3sr+pr6qZrPxiTS5qpLy8VnmqGTOH/hXd+LXvuMaPkf3RfYXLdDq44680/vfsXkL9+xoJUzT4/W
+#26A:l6u6uvKY3WjTvKuHanX1jXXF7V9Qz0p1UtUyXW9sk/agykzTbWWVW+7dFufZ/jc6zdugfBmFjjwrFb3ugtZ0/2axxauDrjH9fLPn
+#26A:tnTDWW/0/mtonV7luqNPr6JueSXzmfw503ZufeyyBS2OGPm+I3EULTsn1/ULv8jk/34j+crtlzXQipsb9rx3HIFWJ8WKy624Elsa
+#26A:t39/R6kuFT8GmBI/fG2dEHzD9DyxEG9htaF51v+F26uF9/sOQrceh1d8mT7W9LGgf+0zmwrR+aTd6LRuduqjpKukZbvXdxaQxRdt
+#26A:ndWpSzSj35plZcn3zvXQlvjq3Teh7mjH0ufXDicXZvJjyt9weBf3Hu0JH/L2ROILdPDUsQv7mpWMLZnx9BqR6eXhKV0aOaWY3o9v
+#26A:ElwvKdD0OTiiTBGBZ97t//eeevcU0ejIo9kvJlZvbbp/6FSDmh8rMe0nu8buL9FyEXqfZjvszZbp6NMp96u1T2zJtP+Labcaefmg
+#26A:xcGjiOYXXqJla5x2uGxvw+QvUYYHXFNWQiuuao4PfPIOrb5Suag6ekZscaz/bV/HhiV5MtODhuKWW1frTY+Kjznjtzqal0tg5n/8
+#26A:oPGeLuMvojOlunRqO2OB6enQq/VMpkT0nKofvU+Ji+liGETyXvS5tOWVD2mbVPrabzeboD14fi8euFvX+I8QtGJD4aXvO7VDq7+I
+#26A:p75QLWXyV1yY1a/+qvtow/xSS+YF9kV/dY98RXYhYl0xfi/3afti23pb0+2eIVMuryFN8WXVo6qNepln+99qXDl4ath5dHRM5Zq7
+#26A:u5Q1PWz7bPGCrUuYfqZUvno/5Lcp6OPz2u9+C3iM0ht4lJFebsDkzyu7t4NTwQVoybzT1Xs7rUXRq2YK+p1inuGLlhUe0qvM/DNo
+#26A:1W+Jfm07GdDa7Uk7k/6cG1sU2/9Bev9Y4fyVpqf7Kny+Omim6eW7dgMi+05i62lV/xf7H8wLPjEJ3e4ws/UKqZ/po+6QqH25bnQ+
+#26A:aff2aermEn1IV2OD3oP7DSWLxysvD+TFMvqtdXvXr3LKJrS1ao+tAY6l0Y7n8abxfoz9UEz4085Bk1uiPdfqVa5f5wAyKS55u78U
+#26A:xbpS42N65cbfM3W8xvQ+OnZ3kXXTTJ9nhLs9+7Ixz/o/dSxZsfPKruiK+nKnu7uXmJLbbb2xsvAeRn+bZjXbGs7JSafZNev1l5vI
+#26A:gssul9vxgHkGM1pV+VX1ix1T0Z9l26297BGH/opacutd17JM/sZNo54NkpRA2zo+LtXpVnG0c5hoaWNRFWb9SZn6tbr9Q54prcsQ
+#26A:v/KrF5nSV09OkN87nJvepDMev6f9VxmWHO6GruzePXyfYK0peXHLk+9sV5DFKHyQNpHttrR7UoR0+hB6yNDkDVmowrMZXovboqd4
+#26A:fq/ynfmby/Td6M8pbiubK06imELXlpGRnVAyVR5tct2cVkhyE21b2uz1xBF30M44VKBw7+d5tW+u9k9squy/rHMXdOlerRIdTedM
+#26A:SQlHyk07GsL0k5dasMQRuYh0OHByfnnBMrJAkHzP+qF/MfZdsXX6CTRqAFpfYv/4eVX6ok21pnQeELSayd+wQmB3/rIRbbnzdbub
+#26A:jzva/vegZer6brElcfvJQYfsm+0+Zvqwf/DRyW3jTJ8PvZS9Xf45z/qn3N9ycsiVFBT/kB/tN+OGKX3z+yLTu5dk9C/Emz1cGTOF
+#26A:LNF3/bCr79zIMjbD+o9r/JHR76/PA9e1cOyBdgav+H3qvH1o79Crz5vd9mfydx7/NJB8sR+ZPvQrMXIL7FPuuKy6VfFxbEm8/rxv
+#26A:nRQiGTgtlteredcZMw2xtq2qX09HDrnpTTpj/CTa+lwcPOwWutz8YtidTsdMbwZG8/2PtiNr4vnDO2nbuMLF9aSj5MGoUXuHky7N
+#26A:di188CSJmT8rxpYe6/KuAlq/iD/CvuhztLnI/EPFU7xQCl5/NwyYt/jU3+XQ1sa9YgekPkA7/NIm9pxXOr/7NNTH+UmBxiUfoZbN
+#26A:XRasMw5Cqnslpevu1WDyg84eq3fuaAk0WG9sOtH7FhoxaUkVj6fNmfxik/rcWXTsNSr3QrN08FESubdTLKxWaieTX07nOrPxgzOo
+#26A:ar0XQ0Y49UQ1hdfi7ja8wDxjvjc58WHxSV2RT+0bB8KMjZB6+udZ5xODctWbfvZ8r9M3eujLHECt6jqWHHRsF1Kfm1SxYt8GzLPr
+#26A:DafnXKrc3YiGjBGtl9byQSO/eg4VuRrpZ9qjopNGbA0c9hZVqOKkNwRWQpVLx01/83drJr/Mx6WJj6Y7oGrOobdLHN6HavUVDLlz
+#26A:uBW6o+phE1nkOWpT4RmvecFo1H2qTR1VuUuo96SQRarNfnm2f4/9i3u6+o5GzUvEdJ7PK4x8rl5e8LZ4Zr7/qQj7jcv8UdjJs39p
+#26A:T5RGQz1vvF1yZzmTXyT2YPWZYw+hMo5rdvg/nIncCh9+2b7OGia/1NJh7j4rg1Flt75LPWJSUbWtRVQPNgbhZ8zvR16Hd9s4xn9E
+#26A:2iNJn946b0UDux1u2f5l3p8l71tz+DZhhzOoF488tbJgJRRa42DrjqvnMvmRD/sOrnFPhCZ3XkeseOOEZk7Wql+PEzH5VaKranur
+#26A:F6K6Txs2EFwpgwTq9Let7sQz+XUmvo1u8bEiEsW/317+lR2SH13+55FL9DsBOiK/0bcjJadlyOh19FSlSS1Q+P37i/ptPpZn/fvV
+#26A:uVO4sWwBav2gyQPj9qZI2zGo/+CHn5j8kJLvD7fcdQINmzP4wdSlTihyw9gp3Q/3YfJLFlz5+3iPpaii/lBzo+12VEUZOnNfx/FM
+#26A:vtunK2HDmihQ9fXCgNSJZ1CdBn8eCZvXlXlHgVcKWarfkwSkeVb467zGx5G+zYq1Q0vH5qo3Pf/7XA848nd0YdTG0zjZqcUrpH1C
+#26A:uid/DGDefRCs3iSZcmcKGl75+bYRp0ei0dUMs72a1kRby7yeHtl2Fipef8MbmV6OKjncPruzYDVUJfH59mnOL5j88t1mTt7w5zJU
+#26A:o2xpu91jeqE6ryTbNg83oDs7Zy0IW14fdSxZ59zWoLOo966uj3gBS9FvfzkvMjZ+lWf793y8ZnXQxgaohRd/brShFFIVfxKc/LIj
+#26A:kx84wuNihXW7UETPMGOJqmloePtVE+ZrBjP5rhcqPTf0FKKye59s6lz+IaokOlr1xYwhTH7p5K8NvLc+RVV69D3jneqEaiiKx9y/
+#26A:MoN+hwMa0HJX9JrjlZFvbYnrCMk45F9K0GdO5LA86+836NniOgktUO9ZQR/PxF1BYcsaVS/sI2TyR59PM50PlaGpwvL7agcEoqhn
+#26A:Y9sUEJ5l8quurpDo5H8X1U/3PjVqTgkkXOcc59DiJJNf99N2WUDKVyTx2nWy9cavqNEc6cTgqPX0OyWQfkHnZQN5R1DIZNlXwZrH
+#26A:aHCnFcX6Fi2WZ/3DHVpGaWpfQ+pKVfzntOmPRm/zdxjT4hSTH+Wqmz+8vxgtKPCgW6TLLvT7tlVTP/6V+S4Kwa7hG/RlJiGF/sjx
+#26A:K3UOoabTm0hdtw5n8hVNZipnLb2JmpedcSuhXjHU6nDEeLndGmb9GS2aqjf83gpN2jha4f26Jpq+fvuzP2YXyFXvm7xZN1Dp8SjA
+#26A:9MiGXN8D9esRfa1IY1s0eGRSp+r1ljDvzhi/9UrxdcW+oJl7FiyIHf8Fzanzee0bvxPoZOT7atdirqOar7p8lTcciwQjZx8YXK09
+#26A:klS9VEY64C46N6GK45pu95DApVN0l2J9kfz5iA7v64WiphVuXvziGJ1X++baj+B1hEspv4bIu1hot8YD76Hhdx+tPLu6GZM/+dDk
+#26A:Oy+8CqPZuw8P+rOjD5o/f5bX1uJVmPx6vg8OLK6wGIlXX9dN7HIHyZ8O6xd0rD2TL24sKbp15G7kodcNOlWiOmp2UFBF0tUBvwOk
+#26A:ARpu+3zlGaRE4/rXn35v5iQ0adb5S08U6jzrHyaPqDx3aRhSljsxQPswEY36LVDl+9WGyZ+ROj/ysTEZzV2yNmR0rRS0cLJhaZpz
+#26A:5rtYBEVfP05fNBNJ94372LPecdS4yMaxH1+nM/nyrgebLJUvRyT/TIfgNsGoRetC4j+abmbeSTL4BllqlSwSRU51uLzhtzg0dkt4
+#26A:nYWbV+Wq901B5LJFg0oifcm4KcW3uaPeMX0Cjnv4orBCvmkFroxn3nUypkNSS++TiWhqH09F4u3HKGoI/9498WRm/lSrf7nBl9rp
+#26A:qEHNoPSYm+uRsG7h2930jdD5evUvtyv+O6p3MNivbZtQJBnyfnKbsL+R4n7D3spu/VmPwXWgD+Ly9oxtc8yoV+NYAY1ep9MatYFq
+#26A:pmTGo7Zzfun9mXw95NYev2ewHpay+kyY/0EGp8uvrEvWefNrP9Oc0/H/Hx2zzsscPgz5dyfl9OnNrxST/YKxLB9//S8j1Ite6qGD
+#26A:rzICc9hzZVJGoA+X0K4IcxhMHxbxWAHFU5w+bIotuqKKOaCY9+Grt6yUMIdGF1+sP3fT7QN9SIXWXgq91lP6lD50YtdL2i+aXdUh
+#26A:6Cp9aGV6dVq/tbvtRLTdRhDZZmAsfQhlSmp9ZEKILIg+9EIbS189Xmmugj7Eylav8+DUGf0N0+hDMFNyjQoXh44oitZ+uTNjWsQs
+#26A:+rDLlJBUxdb+ySDmcC36euz4+hXG0odl2eyQPrXY3gpTvejDNtOjC4UP6u7sY+w8/97C4eHlg5jN2oohx+c0+30+szmckzrAy2bZ
+#26A:R3qzl63+NUkDXVOvnmE2i7HPTz1uNy0ElWl84u6E+CWZm77FRDWvO07MJrOoraKl/moHetOYrd7Am4nvlrsSzKaz36pRznatPZFb
+#26A:F+9rz3wW0JtIcP5POY1UEsymtcSc2aVOxVSnN6HZ6jWuE/jfWf8Hs4n1KX74/qlWx5Dr9cmFP60uyWxWO2knD1QU82E2x46rozed
+#26A:iW9Jb3az1asNejH2jqMds1nuvnBv1VpRV1mbXHt6slt/18N3bGy/Xsnn2xsoqSJ0yyF+SmPm70u+MWavMep1od8RcQrRBimNylDt
+#26A:d8ezds8+wKBhboXOfkp/nbdFKWddmL9/lgS4XQd5GwL96Q2ek9oQoNIHZnb0l62Pen9Jkf2+vbsWTZgfZjrR7fn4iru7m25gfnaO
+#26A:bfqK909ND6fvPCwvV3V/RBa5Hiy5Z7Sc6bJxYeGntQqa7v0+/eLgcRLTowfNTtkmNTTdr1jI0a07z/Syjc3JjZtr0+03we0jqt5u
+#26A:6Abm1xo0T09TvEKJZOnmBYe4N4nIItfdmhzC7SOqfTGi2m+AEi4ETHgT8wUlDd+yKnbCHHb7ufKIvHGm/Vw40z4u59Fob8Ya4dEe
+#26A:c5L67MCj18gM3mRi3uQ8mpWjuMCd4qK2WePtEvBqlLNjrQwJUdKTxc4YxmxW7f0NEVojHQkLCmIiRDM61bwzNVpZdd58yztjeDWx
+#26A:1C/yaFcu+gtG//EptswMsv0Rj3f9/geCSnK7/P5nK3730/h+wPPbvvmJX1kHrUCPUGWgRulvCGQ2Nq0NYfTCU6Cr0RCk9FVaeMyc
+#26A:PCf/TfKUp1Mzz6+Wp3mfhzm/xe1Hcc+N1Nvjflb9P4jnaj/PO1Q/2PxH2c8z4/uii7PzH2Q/+q19bJ7feui3/rE4bT+0TF1kU8X7
+#26A:Ceh5kUd7ff/aiPkmtHqgR2j1IWtRSjH1gHESO8ztUXQv7f5CZV6il6UPry8iXYX5arT97dpX0eeGkzYbZoYfi5lOcxQdPPF8Z3Fd
+#26A:9LJdnEkVMZzha3bsfrO0XiJKVSw6oow/xfDlK6Pr/PnZGb0eVHx0JfEthu/oWb5Pn7YtSJv0TY1kgl40RzHHeaj/uUHoy4PyAVVv
+#26A:n8X8HNriXH31g7ERKL3Pi6VOkZ0x74L+Kv7iuimtO/q0ye9U2ZmNGL5vkHDK4c2BpNOg+jZ1LlSjOfpr4NHuzeNboE9psWuGFDtJ
+#26A:8+/7mKhwiD+IebPen1hIB0sFO9GFEv2nF63e/Cb/mlb5h3zEkLVKyzUvl/UyDyuoZQrlwzjkjs77vcyBWS3ocux3nWaLH6LK0SjB
+#26A:5dDHC/cV4nNTmVnAjm/8fLPvtehD9GzJs56s1Sgvs+rHzCQ8kv/82s20fE0sOyxlSyua9dMAK4/AoCxlSy7dTllkaSrFl5WxHDlb
+#26A:lNpp2dyXb4NR6oHxs1uUXoBSX9ptdbldism/V7L9pInVhGj1hpYqT7f1aOCtApP+3pbAsqhdjka0MyoDB9E56rBQg05H9zTCYAwJ
+#26A:9TbqQwblxRaMFb/FDrQdHXH5gvQg9QrU6wzGABx17oEPkmjtHbvAMPsr6c8ZnFrqQ9RGLXMi878qnrUT3/p8l//7Z6xQECjI43V2
+#26A:zx9lTMSCqJz0wfMKLeqje1613h6e6YVu+0Z/dB60l8cKaPU1+YS+7d+iiSFlPndtWzpbfmCXcO8bmzaiquvr8HsJlRZZVDs15kz1
+#26A:6sIfyUz82+d1kre/M7/jaTImPWVPjZlDGUBMmE+kVSljR+crTMIuTd7X7UkDBZUeVCPGucK7bO2U6dGhpu3Oicg/ZUypDuPDkf/O
+#26A:3de7rdpDC3kc67pZGq2PR326+4xps7QvaivcubDAy7KMHhr5yvSEwZtQo+FXPT/xRqKi416+dkirlK0dcfRewfxK9dC9fTdsjOG9
+#26A:0e1jIR/LxiWgqsujb/v6VGH42hJFXo1tzkNTqvc7lLyCly3fqDwg3DjnGVL4RvD71N5Pp7MWAkd61mi0IXpfZg5lWRYKGrVB/nq1
+#26A:MlRvCAyhp7tOqfcPMzKHVNrBSmau2jBvUXfMOK5SSKysq6n5WlcL8rK+kfnnflkga1v/m0+MqSnh9L1vMqfr+d43ljP6fOebyZl6
+#26A:vvMN5Jn6fN+bxjPt/H1vFGfqsdkUM+RUelPS9mUfXaukASitqrLQslWT0KcJzjs/dtxM2swq47w68iJpe/ZpwOO3NUibTnsco854
+#26A:k7Zj7xa5dbQzU0/ha2ua9OvnS7q61Jg7cE1L0rnRmnYDNgeQzs/TlhW0iSQL7y10RnwnjSzy7h4/vFsXsnD45lPutSaRRTZeujSw
+#26A:cgQz7h/wyT3Fe7LiuXJGnxa7RKv1nS+RzZNPq/+WaMm2ZVXNmhUUkG1Cx99bNKoB2eLktEPntx0kW9gHOIa6GskWb7v0b3yJIFsI
+#26A:EsaIyp1gLT30LfH/+M3qeKsTpGSybFWGwXQtIcpwfaAvXQYWL7U2MDSn5StjcfiWbaHFoeXPegPWz3qTUq5nqPk5Tv3Gt9b8pLef
+#26A:/LS3aPyItzFknTgOGst7hbO/+StE3plT2DnU4A+YyfxI2sGQ5QGDXGmu9H+sNHV/Yn6yw4VfLnDj80uHHM+GrB/bFvRVBrFP1ZzN
+#26A:aRans3k8ILJ0B82/OWIf/hTCpW068ZkrAXMlZK5EP01OzNLEuaPBN9BgDFD6f3uCfRtlQIAyfxHHTvrBoZked76iFgpQWCyEEqif
+#26A:Ef80nsRMLqq9h/iboj+LXxbRPlgBPK3yGwha128omyWgC//MLYIrL3NiWd3v57xbz3mvnfNOOed9bs67VJGVE6ICoUblQLgfG5hj
+#26A:Elt/ZQQNE3U4nWj0M+BLJ4NO5+1r1GsYeQMtT60tGQ0xC4SzISy0gTI01BgC9ZnXAMi0KURxntl7smVpZvPPmmUsJnRFWVa2QpkF
+#26A:PJh1IEuiIKdEYU6J9O6cPuUuBE17ZFsAzImWYHYxJ9AYzX+vcixgq9HT3q0TXAbCQhuSKZ5ttU3J58+sqNJleRRQbKjxyBgXc54D
+#26A:j1qzncy95VEgdOFRh3b5lS+ENSpLG0ut9Defz5nPH/+rSQW04Ur/sP92StZR/TWWu19BhwwPH4PL8cLPpyzDQGo1IpVAIxSL5Eqx
+#26A:XKcTq6VitVYmVKn4Qr5YqFPwhVKRSCdRqlUyiUQi0/GlYoFaLhZpBEqFVKimF3dSqlRAaQVfo5KIhRqNTCFVCRUqlUSqkYKsVK0U
+#26A:axValUgt16mFaoFWqBVLFTqxRqFTCbQitYjeqpBqjVCiFiuVMqFWrlSKBWK+nC/UQmsanUSjkCg1atBYK5Io5UopX8BXKhRCtUoj
+#26A:5fMFUqlMJWbqUUiEcoFWJ1fJlVqlWKrUyaRSjVark2llWkiDOrR8uVahUijUEolcBJ1RyMRiqEsqFAiEfD7TLy1fI5KqBEKlQqMS
+#26A:SmQyqVAlUWmUEp1QrBEL5SKRGtpX6oQitVat1IkgUaJUqMV8pVAqVzEzidSplDqVTCEX6XQCHaiuFKhBSiQU6iRSiVokg3YlGrCP
+#26A:SCfSSAQ6tUioE4ugLQFfJ5HJmQMhUiwX6BRKiUwkUwgFMoVaBwIagUAulqt1GqVKLtAooU6NFAZLKVYp5TI1X8OXqWBo4FLHfKJL
+#26A:8mUCtUSm4IP5NRqlSMwXSwUiBV/EF6jkUhgdnVAj54sUYqVMJBSL5TCSWrWKzxfCCGh0CqGUGS+5CAZBJVcLVTqtTqwTyLQSoQDU
+#26A:1kLHdBqYNTIpX6GDgQdjg3l0cr4OjKkTy2VanUJHo4dUCWRyHYyGFKpQCWViFWgrV4sVSqVUpFZoxWK+RiaTKGASyDVyhUgiEMok
+#26A:0DOpViORauVaNVMPDKyQDxYWavgqjVAhEMv5Cj60JhWLVQqtFswk0vA1ci2YWwJzQCARaOUwZ6F+vlojkDD2ESu0IhgQDR9mrRKg
+#26A:oBKoRSLoDl+n1kg0QqVaqJXItFKVVC6QQEswTRVqoUai0yqFcrVMxdSjU+sUULVOxYdxFkhk0AhfCLNJp5UrYD7BlFGIJTqRSieA
+#26A:gYPRUGiFGpFAIlZINBq5nJnPMNVlQqlOphRo5Eq1gC/SKKAlMQyGVClSaDVqmUKkFWiVOp0KcCBTyFRylQ6mGVQtEem09DJGypV8
+#26A:uRTmjUInhWkkVoDVRQBjNdhLBfVJRFqpSKmVC8VaqVoOxuKLtWK5VASd1shARQWDL5ixChgEEV8lVMr4MoUAJrRMJNHAPJIrpHIl
+#26A:zCUxzAGoUi7RAN5Ae7VSC/3VqFVKLdMvmBBamUoLmIPVRgoQgYmmUSpFoBcfFhClTq4EfII2QhFfnTGFtQo1/EkFfLCQiMEFoBb6
+#26A:wVeZdVFq+SqxTAwrGaxV0DGAvlglhNFTCIVqSBSJ5HwArkQqk2tgsZEItSrGPrBgCWVSNQBKJBDL5LD48GUykVQuAuDJYSWQi9Vy
+#26A:vgoGUiSUahVKjUKsA72E0IIMpopUwPRLIlbBYgfQlKjVsAbCDILVRQhTSqmRqFSw5kq0IoFMCvjg8zVKPnQYkC5SS5QCqUwtVTLr
+#26A:M18gAyyKofcakRJgJVOpxLAAyTUw80QSlU4okao1cokYpgxfoxGKlABqEUBVqhLDCiFkcCqAbsCiotFqZEIYWakcjAQoAVsqhAqJ
+#26A:TszXyWF+CvlKvgyGHJSAKSkV6ARqNVxm2hmWAJguMDOEgA/zUCsEKqkURk+mFollQvN8AsSLlFJYE8CCMGP4YliXYaapFAK+mLGz
+#26A:DkqqoF3zJ2w6AaymWrVQIBKDORUCmMJwd5BptVqpBKAtlANI1BrzZIBZpoFJJpEz9uGroTsyWAxhIVcJoG2xVKqTC0DIjHotX63l
+#26A:w61JDPgU6aSwYEs1SpnMvKZJ5XINLGlWfgNGMG/ECfJTMh9oW56JEM3xhUNIqFGrZH956Ft2yhk/TMGKFAUyPyXFvPsuAWR+spj5
+#26A:az7mb0iUwfWXy+sePksXS9A9U4Zp9MyPvMwfiNGf7ruYI95qQ1hgKJ1UQB+oNmoDtJkpTv5B3qHaECae06421M+oDfEz+GtooYJm
+#26A:A3pDYpg/U9AxJAw8I8bNKRik1Bu1Gm+zJC3iQKXREtQ3uFSgH1Mx/laXZaFCVFLW2oswx8be5m870bIljNogrfnrPN7Ze+EK4xum
+#26A:BldN6Z/lI8UiBqPeVx+oNPcnyD/zxzsWLq/dQIMqJIchoD3RAuYvEQVoQ7XGTKUNYUZQLsRPCcCm/Ue1IRDcwUxbO4QqVf6Ue/f/
+#26A:ANeNjbWPvgEA
+```
